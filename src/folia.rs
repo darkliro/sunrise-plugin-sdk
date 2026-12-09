@@ -417,8 +417,10 @@ impl TestFoliaScheduler {
                 }
                 TaskCallback::Repeating(cb) => {
                     cb();
-                    if let Some(period) = task.period {
-                        task.next_run_at = run_at.saturating_add(period);
+                    if let Some(next_run) =
+                        task.period.and_then(|period| run_at.checked_add(period))
+                    {
+                        task.next_run_at = next_run;
                         self.states.insert(id, TaskExecutionState::Idle);
                         self.async_tasks.insert(id, task);
                     } else {

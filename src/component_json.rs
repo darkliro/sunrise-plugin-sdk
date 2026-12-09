@@ -279,6 +279,7 @@ enum JsonValue {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -286,6 +287,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -494,15 +496,20 @@ impl<'a> JsonParser<'a> {
                     "unescaped control character in JSON string".to_string(),
                 ));
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                    SdkError::ParseError("invalid UTF-8 in JSON string".to_string())
-                })?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| SdkError::ParseError("unexpected EOF in string".to_string()))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let start = self.pos;
+                while let Some(&next) = self.bytes.get(self.pos) {
+                    if next == b'"' || next == b'\\' || next < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if let Some(chunk) = self.input.get(start..self.pos) {
+                    out.push_str(chunk);
+                } else {
+                    return Err(SdkError::ParseError(
+                        "invalid UTF-8 boundary in JSON string".to_string(),
+                    ));
+                }
             }
         }
         Err(SdkError::ParseError("unterminated JSON string".to_string()))
