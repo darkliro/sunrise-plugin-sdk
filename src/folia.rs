@@ -64,8 +64,9 @@ impl FoliaTaskHandle {
 
 pub type OnceTask = Box<dyn FnOnce(&mut dyn ServerContext) + Send>;
 pub type RepeatingTask = Box<dyn FnMut(&mut dyn ServerContext, &mut FoliaTaskHandle) + Send>;
-pub type AsyncOnceTask = Box<dyn FnOnce() + Send>;
-pub type AsyncRepeatingTask = Box<dyn FnMut(&mut FoliaTaskHandle) + Send>;
+/// Runs on an async worker thread; the handle submits work back to a scheduler thread.
+pub type AsyncOnceTask = Box<dyn FnOnce(&FoliaSchedulerHandle) + Send>;
+pub type AsyncRepeatingTask = Box<dyn FnMut(&mut FoliaTaskHandle, &FoliaSchedulerHandle) + Send>;
 
 /// Scheduler a task submitted through [`FoliaSchedulerHandle`] is destined for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +334,7 @@ struct AsyncTask {
 }
 
 pub struct TestFoliaScheduler {
+    handle: FoliaSchedulerHandle,
     current_tick: u64,
     async_clock: Duration,
     next_id: u64,
@@ -352,6 +354,7 @@ impl Default for TestFoliaScheduler {
 impl TestFoliaScheduler {
     pub fn new() -> Self {
         Self {
+            handle: FoliaSchedulerHandle::new(),
             current_tick: 0,
             async_clock: Duration::ZERO,
             next_id: 1,
@@ -365,6 +368,11 @@ impl TestFoliaScheduler {
 
     pub const fn current_tick(&self) -> u64 {
         self.current_tick
+    }
+
+    /// Handle async tasks use to queue work back onto this scheduler.
+    pub fn folia_handle(&self) -> FoliaSchedulerHandle {
+        self.handle.clone()
     }
 
     pub const fn elapsed_async(&self) -> Duration {
@@ -533,6 +541,7 @@ impl TestFoliaScheduler {
     }
 
     pub fn tick_with(&mut self, ctx: &mut dyn ServerContext) {
+        let submitted = self.handle.drain();
         let (now, retired, due_tasks) = self.drain_due_tick_tasks();
 
         for cb in retired {
@@ -543,7 +552,7 @@ impl TestFoliaScheduler {
             match task.callback {
                 TickTaskCallback::Once(cb) => {
                     cb(ctx);
-                    self.states.remove(&id);
+                    self.finish_once_task(id);
                 }
                 TickTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
@@ -552,6 +561,23 @@ impl TestFoliaScheduler {
                     self.finish_tick_task(id, task, now, handle.is_cancelled());
                 }
             }
+        }
+
+        self.run_submitted(submitted, ctx);
+    }
+
+    fn run_submitted(&mut self, submitted: Vec<PendingFoliaTask>, ctx: &mut dyn ServerContext) {
+        for task in submitted {
+            let id = task.id();
+            if let FoliaTaskTarget::Entity(entity) = task.target()
+                && self.retired_entities.contains(entity)
+            {
+                self.states.insert(id, TaskExecutionState::Cancelled);
+                continue;
+            }
+            self.states.insert(id, TaskExecutionState::Running);
+            task.run(ctx);
+            self.finish_once_task(id);
         }
     }
 
@@ -581,12 +607,12 @@ impl TestFoliaScheduler {
             self.states.insert(id, TaskExecutionState::Running);
             match task.callback {
                 AsyncTaskCallback::Once(cb) => {
-                    cb();
-                    self.states.remove(&id);
+                    cb(&self.handle);
+                    self.finish_once_task(id);
                 }
                 AsyncTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
-                    cb(&mut handle);
+                    cb(&mut handle, &self.handle);
                     if handle.is_cancelled() {
                         self.states.insert(id, TaskExecutionState::Cancelled);
                     } else if let Some(next_run) =
@@ -869,7 +895,7 @@ impl AsyncScheduler for TestFoliaScheduler {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::*;
     use crate::component::Component;
@@ -957,7 +983,7 @@ mod tests {
             "demo",
             Duration::from_millis(10),
             Duration::from_millis(10),
-            Box::new(move |handle| {
+            Box::new(move |handle, _scheduler| {
                 let n = t.fetch_add(1, Ordering::SeqCst) + 1;
                 if n >= 2 {
                     handle.cancel();
@@ -1006,6 +1032,158 @@ mod tests {
         for task in drained {
             task.run(&mut host);
         }
+        assert!(handle.is_empty());
+    }
+
+    #[test]
+    fn async_task_submits_work_that_runs_on_the_scheduler_thread() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let hits = Arc::new(AtomicU32::new(0));
+        let on_scheduler_thread = Arc::new(AtomicBool::new(false));
+
+        let submitted_hits = Arc::clone(&hits);
+        let submitted_thread = Arc::clone(&on_scheduler_thread);
+        AsyncScheduler::run_now(
+            &mut sched,
+            "demo",
+            Box::new(move |scheduler| {
+                let worker = scheduler.clone();
+                let scheduler_thread = std::thread::current().id();
+                let joined = std::thread::spawn(move || {
+                    worker.submit(
+                        FoliaTaskTarget::Global,
+                        Box::new(move |_ctx| {
+                            submitted_hits.fetch_add(1, Ordering::SeqCst);
+                            submitted_thread.store(
+                                std::thread::current().id() == scheduler_thread,
+                                Ordering::SeqCst,
+                            );
+                        }),
+                    )
+                })
+                .join();
+                if joined.is_err() {
+                    panic!("submission thread panicked");
+                }
+            }),
+        )?;
+
+        sched.advance_async(Duration::from_millis(1));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sched.folia_handle().pending_len(), 1);
+
+        sched.tick_with(&mut host);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(on_scheduler_thread.load(Ordering::SeqCst));
+        assert!(sched.folia_handle().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn submitted_tasks_run_in_fifo_order() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let handle = sched.folia_handle();
+        let world = WorldId::new("world")?;
+
+        for (n, target) in [
+            FoliaTaskTarget::Global,
+            FoliaTaskTarget::Region {
+                world: world.clone(),
+                chunk: ChunkPos::new(0, 0),
+            },
+            FoliaTaskTarget::Global,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seen = Arc::clone(&order);
+            handle.submit(
+                target,
+                Box::new(move |_ctx| {
+                    if let Ok(mut seen) = seen.lock() {
+                        seen.push(n);
+                    }
+                }),
+            );
+        }
+
+        sched.tick_with(&mut host);
+        let seen = order.lock().map(|seen| seen.clone()).unwrap_or_default();
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert!(handle.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn submitted_entity_tasks_for_retired_entities_are_dropped() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let entity = EntityId::new(41);
+        let entity_hits = Arc::new(AtomicU32::new(0));
+        let global_hits = Arc::new(AtomicU32::new(0));
+        let handle = sched.folia_handle();
+
+        let e = Arc::clone(&entity_hits);
+        let entity_task = handle.submit(
+            FoliaTaskTarget::Entity(entity),
+            Box::new(move |_ctx| {
+                e.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let g = Arc::clone(&global_hits);
+        handle.submit(
+            FoliaTaskTarget::Global,
+            Box::new(move |_ctx| {
+                g.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert_eq!(sched.retire_entity(entity), 0);
+        sched.tick_with(&mut host);
+
+        assert_eq!(entity_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(global_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sched.task_state(entity_task),
+            Some(TaskExecutionState::Cancelled)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tasks_submitted_during_a_tick_run_on_a_later_tick() {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let first = Arc::new(AtomicU32::new(0));
+        let second = Arc::new(AtomicU32::new(0));
+        let handle = sched.folia_handle();
+
+        let f = Arc::clone(&first);
+        let s = Arc::clone(&second);
+        let nested = handle.clone();
+        handle.submit(
+            FoliaTaskTarget::Global,
+            Box::new(move |_ctx| {
+                f.fetch_add(1, Ordering::SeqCst);
+                nested.submit(
+                    FoliaTaskTarget::Global,
+                    Box::new(move |_ctx| {
+                        s.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+            }),
+        );
+
+        sched.tick_with(&mut host);
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
+        assert_eq!(handle.pending_len(), 1);
+
+        sched.tick_with(&mut host);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
         assert!(handle.is_empty());
     }
 }

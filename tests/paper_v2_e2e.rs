@@ -376,7 +376,7 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
         host.folia_mut(),
         "core",
         Duration::from_millis(50),
-        Box::new(move || {
+        Box::new(move |_scheduler| {
             a.fetch_add(1, Ordering::SeqCst);
         }),
     )?;

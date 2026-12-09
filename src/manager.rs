@@ -468,7 +468,7 @@ mod tests {
         )?;
         let async_id = host
             .async_scheduler_mut()
-            .run_now("core", Box::new(|| {}))?;
+            .run_now("core", Box::new(|_scheduler| {}))?;
         let scheduler_id =
             host.scheduler_mut()
                 .schedule("core", TaskSchedule::Immediate, Box::new(|_| {}))?;
