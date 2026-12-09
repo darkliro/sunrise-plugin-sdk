@@ -51,11 +51,15 @@ impl<'a> PluginContext<'a> {
         self.server.data_dir().join(self.plugin_name)
     }
 
-    pub fn register_command(&mut self, spec: CommandSpec, handler: CommandHandler) {
+    pub fn register_command(
+        &mut self,
+        spec: CommandSpec,
+        handler: CommandHandler,
+    ) -> SdkResult<()> {
         let plugin_name = self.plugin_name;
         self.server
             .commands_mut()
-            .register_for(plugin_name, spec, handler);
+            .register_for(plugin_name, spec, handler)
     }
 
     pub fn register_command_with_completer(
@@ -63,14 +67,14 @@ impl<'a> PluginContext<'a> {
         spec: CommandSpec,
         handler: CommandHandler,
         completer: TabCompleter,
-    ) {
+    ) -> SdkResult<()> {
         let plugin_name = self.plugin_name;
         self.server.commands_mut().register_for_with_completer(
             plugin_name,
             spec,
             handler,
             completer,
-        );
+        )
     }
 
     pub fn subscribe<E: 'static>(
@@ -182,19 +186,6 @@ impl PluginManager {
                     }
                 }
             }
-
-            for soft_dep in &entry.plugin.meta().soft_depends {
-                if self.entries.contains_key(soft_dep.as_str())
-                    && seen_deps.insert(soft_dep.as_str())
-                {
-                    if let Some(list) = dependents.get_mut(soft_dep.as_str()) {
-                        list.push(name.as_str());
-                    }
-                    if let Some(deg) = in_degree.get_mut(name.as_str()) {
-                        *deg += 1;
-                    }
-                }
-            }
         }
 
         let mut ready: BTreeSet<&str> = in_degree
@@ -204,7 +195,9 @@ impl PluginManager {
 
         let mut order = Vec::with_capacity(self.entries.len());
 
-        while let Some(current) = ready.pop_first() {
+        while !ready.is_empty() {
+            let current = self.pick_ready(&ready);
+            ready.remove(current);
             order.push(current.to_string());
             if let Some(children) = dependents.get(current) {
                 for &child in children {
@@ -227,6 +220,23 @@ impl PluginManager {
         }
 
         Ok(order)
+    }
+
+    fn pick_ready<'a>(&'a self, ready: &BTreeSet<&'a str>) -> &'a str {
+        let preferred = ready.iter().copied().find(|name| {
+            self.entries.get(*name).is_none_or(|entry| {
+                entry
+                    .plugin
+                    .meta()
+                    .soft_depends
+                    .iter()
+                    .all(|dep| dep.as_str() == *name || !ready.contains(dep.as_str()))
+            })
+        });
+        match preferred {
+            Some(name) => name,
+            None => ready.iter().copied().next().unwrap_or_default(),
+        }
     }
 
     pub fn enable_all(&mut self, server: &mut dyn ServerContext) -> SdkResult<Vec<String>> {
@@ -410,7 +420,7 @@ mod tests {
                 ctx.register_command(
                     CommandSpec::new(name.as_str()),
                     Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
-                );
+                )?;
             }
             Ok(())
         }
@@ -556,6 +566,22 @@ mod tests {
 
         let err = manager.resolve_load_order();
         assert!(matches!(err, Err(SdkError::CycleDetected(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn soft_depends_do_not_create_cycles() -> SdkResult<()> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(RecordingPlugin::new(
+            "a",
+            &[],
+            &["b"],
+            Arc::clone(&log),
+        )))?;
+        manager.register(Box::new(RecordingPlugin::new("b", &["a"], &[], log)))?;
+
+        assert_eq!(manager.resolve_load_order()?, vec!["a", "b"]);
         Ok(())
     }
 }

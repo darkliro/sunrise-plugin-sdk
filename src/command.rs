@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::actor::{CommandActor, MessageSink};
-use crate::brigadier::ArgumentType;
+use crate::brigadier::{ArgumentType, parse_arg};
 use crate::error::{SdkError, SdkResult};
 use crate::permission::PermissionProvider;
 use crate::plugin::CommandResult;
@@ -202,8 +202,8 @@ impl CommandDispatcher {
         plugin: impl Into<String>,
         spec: CommandSpec,
         handler: CommandHandler,
-    ) {
-        self.insert(Some(plugin.into()), spec, handler, None);
+    ) -> SdkResult<()> {
+        self.insert_for(plugin.into(), spec, handler, None)
     }
 
     pub fn register_for_with_completer(
@@ -212,8 +212,8 @@ impl CommandDispatcher {
         spec: CommandSpec,
         handler: CommandHandler,
         completer: TabCompleter,
-    ) {
-        self.insert(Some(plugin.into()), spec, handler, Some(completer));
+    ) -> SdkResult<()> {
+        self.insert_for(plugin.into(), spec, handler, Some(completer))
     }
 
     pub fn unregister_plugin(&mut self, plugin: &str) -> usize {
@@ -230,6 +230,45 @@ impl CommandDispatcher {
 
     pub fn command_count(&self) -> usize {
         self.commands.len()
+    }
+
+    fn insert_for(
+        &mut self,
+        owner: String,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: Option<TabCompleter>,
+    ) -> SdkResult<()> {
+        self.ensure_available(&spec, &owner)?;
+        self.insert(Some(owner), spec, handler, completer);
+        Ok(())
+    }
+
+    fn ensure_available(&self, spec: &CommandSpec, owner: &str) -> SdkResult<()> {
+        self.ensure_name_available(&spec.name.to_ascii_lowercase(), owner)?;
+        for alias in &spec.aliases {
+            self.ensure_name_available(&alias.to_ascii_lowercase(), owner)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_name_available(&self, key: &str, owner: &str) -> SdkResult<()> {
+        if let Some(existing) = self.owner_of(key)
+            && existing != owner
+        {
+            return Err(SdkError::PluginError(format!(
+                "command '{key}' is already owned by plugin '{existing}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn owner_of(&self, key: &str) -> Option<&str> {
+        if let Some(owner) = self.owners.get(key) {
+            return Some(owner.as_str());
+        }
+        let primary = self.aliases.get(key)?;
+        self.owners.get(primary).map(String::as_str)
     }
 
     fn insert(
@@ -457,7 +496,59 @@ fn validate_spec_chain(
     if args.len() < spec.min_required_args() {
         return Ok(Some(spec.usage_or_default()));
     }
+    validate_arg_types(spec, args)?;
     Ok(None)
+}
+
+fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<()> {
+    let mut index = 0;
+    while index < spec.args.len() && index < args.len() {
+        let arg = &spec.args[index];
+        let Some(arg_type) = arg.arg_type.as_ref() else {
+            index += 1;
+            continue;
+        };
+        match arg_type {
+            ArgumentType::BlockPosition => {
+                let Some(tokens) = args.get(index..index + 3) else {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "argument '{}': expected three coordinates",
+                        arg.name
+                    )));
+                };
+                parse_typed_arg(arg_type, arg, &tokens.join(" "))?;
+                index += 3;
+            }
+            ArgumentType::GreedyString => {
+                parse_typed_arg(arg_type, arg, &args[index..].join(" "))?;
+                index = args.len();
+            }
+            ArgumentType::QuotedString => {
+                let escaped = args[index].replace('\\', "\\\\").replace('"', "\\\"");
+                parse_typed_arg(arg_type, arg, &format!("\"{escaped}\""))?;
+                index += 1;
+            }
+            _ => {
+                parse_typed_arg(arg_type, arg, &args[index])?;
+                index += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_typed_arg(arg_type: &ArgumentType, arg: &ArgSpec, input: &str) -> SdkResult<()> {
+    match parse_arg(arg_type, input, 0) {
+        Ok((_, end)) if end == input.len() => Ok(()),
+        Ok(_) => Err(SdkError::InvalidArgument(format!(
+            "argument '{}': unexpected trailing input",
+            arg.name
+        ))),
+        Err(err) => Err(SdkError::InvalidArgument(format!(
+            "argument '{}': {}",
+            arg.name, err.message
+        ))),
+    }
 }
 
 fn denial_message(err: &SdkError) -> String {
@@ -885,20 +976,32 @@ mod tests {
     #[test]
     fn unregister_plugin_removes_owned_commands_and_aliases() {
         let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register_for(
-            "shop",
-            CommandSpec::new("shop").alias("s"),
-            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        assert!(
+            dispatcher
+                .register_for(
+                    "shop",
+                    CommandSpec::new("shop").alias("s"),
+                    Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+                )
+                .is_ok()
         );
-        dispatcher.register_for(
-            "shop",
-            CommandSpec::new("balance"),
-            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        assert!(
+            dispatcher
+                .register_for(
+                    "shop",
+                    CommandSpec::new("balance"),
+                    Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+                )
+                .is_ok()
         );
-        dispatcher.register_for(
-            "core",
-            CommandSpec::new("spawn"),
-            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        assert!(
+            dispatcher
+                .register_for(
+                    "core",
+                    CommandSpec::new("spawn"),
+                    Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+                )
+                .is_ok()
         );
         assert_eq!(dispatcher.command_count(), 3);
         assert_eq!(dispatcher.unregister_plugin("shop"), 2);

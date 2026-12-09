@@ -133,7 +133,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
                 .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
                 .collect()
         }),
-    );
+    )?;
 
     dispatcher.register_for(
         "admin-tools",
@@ -183,7 +183,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
                 CommandResult::Ok(Some(format!("Gave {amount} {raw_item}")))
             }
         }),
-    );
+    )?;
 
     dispatcher.register_for(
         "admin-tools",
@@ -207,7 +207,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
             sink.send_message(&format!("Banned {target}"));
             CommandResult::Ok(Some(target))
         }),
-    );
+    )?;
 
     assert_eq!(dispatcher.command_count(), 3);
 
@@ -577,7 +577,7 @@ impl Plugin for CleanupPlugin {
         ctx.register_command(
             CommandSpec::new("cleanup").permission("cleanup.use"),
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
-        );
+        )?;
         Ok(())
     }
 }
