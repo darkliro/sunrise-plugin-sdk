@@ -1,0 +1,13 @@
+[package]
+name = "new-sunrise-plugin"
+version = "0.1.0"
+edition = "2024"
+description = "Starter template for a Sunrise Minecraft server plugin"
+license = "MIT"
+
+[dependencies]
+sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
