@@ -26,6 +26,7 @@ impl InventoryKind {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawInventory"))]
 pub struct Inventory {
     kind: InventoryKind,
     title: Option<Component>,
@@ -144,6 +145,35 @@ impl Inventory {
         }
 
         removed
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RawInventory {
+    kind: InventoryKind,
+    title: Option<Component>,
+    slots: Vec<Option<ItemStack>>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawInventory> for Inventory {
+    type Error = SdkError;
+
+    fn try_from(raw: RawInventory) -> Result<Self, Self::Error> {
+        let expected = raw.kind.size();
+        if raw.slots.len() != expected {
+            return Err(SdkError::InvalidArgument(format!(
+                "inventory slots length {} does not match kind size {}",
+                raw.slots.len(),
+                expected
+            )));
+        }
+        Ok(Self {
+            kind: raw.kind,
+            title: raw.title,
+            slots: raw.slots,
+        })
     }
 }
 

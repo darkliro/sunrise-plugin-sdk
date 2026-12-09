@@ -4,6 +4,7 @@ use crate::spatial::BlockPos;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "RawBoundingBox"))]
 pub struct BoundingBox {
     min: BlockPos,
     max: BlockPos,
@@ -107,6 +108,20 @@ pub trait EconomyProvider: Send + Sync {
 
 pub trait PlaceholderResolver: Send + Sync {
     fn resolve(&self, player: Option<PlayerId>, input: &str) -> String;
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RawBoundingBox {
+    min: BlockPos,
+    max: BlockPos,
+}
+
+#[cfg(feature = "serde")]
+impl From<RawBoundingBox> for BoundingBox {
+    fn from(raw: RawBoundingBox) -> Self {
+        Self::new(raw.min, raw.max)
+    }
 }
 
 #[cfg(test)]

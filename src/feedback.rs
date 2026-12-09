@@ -137,6 +137,7 @@ pub enum BossBarStyle {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawBossBar"))]
 pub struct BossBar {
     title: Component,
     color: BossBarColor,
@@ -301,6 +302,24 @@ impl FeedbackSink for RecordingFeedbackSink {
             player,
             bar: bar.clone(),
         });
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RawBossBar {
+    title: Component,
+    color: BossBarColor,
+    style: BossBarStyle,
+    progress: f32,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawBossBar> for BossBar {
+    type Error = SdkError;
+
+    fn try_from(raw: RawBossBar) -> Result<Self, Self::Error> {
+        Self::new(raw.title, raw.color, raw.style, raw.progress)
     }
 }
 
