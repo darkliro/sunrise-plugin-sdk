@@ -346,7 +346,8 @@ impl RaidFinishEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
     use crate::item::MaterialId;
 
     fn world(name: &str) -> WorldId {
@@ -373,58 +374,58 @@ mod tests {
 
     #[test]
     fn vehicle_and_hanging_events_dispatch_and_cancel() {
-        let mut bus = EventBus::new();
-        bus.subscribe_cancellable(
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut VehicleEnterEvent| {
+            |e: &mut VehicleEnterEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut VehicleExitEvent| {
+            |e: &mut VehicleExitEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut VehicleDestroyEvent| {
+            |e: &mut VehicleDestroyEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut HangingBreakEvent| {
+            |e: &mut HangingBreakEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut HangingPlaceEvent| {
+            |e: &mut HangingPlaceEvent, _| {
                 e.set_cancelled(true);
             },
         );
 
         let mut enter = VehicleEnterEvent::new(EntityId(1), EntityId(2));
-        bus.dispatch(&mut enter);
+        let _ = dispatch_event(&mut host, &mut enter);
         assert!(enter.is_cancelled());
 
         let mut exit = VehicleExitEvent::new(EntityId(1), EntityId(2));
-        bus.dispatch(&mut exit);
+        let _ = dispatch_event(&mut host, &mut exit);
         assert!(exit.is_cancelled());
 
         let mut destroy = VehicleDestroyEvent::new(EntityId(1), Some(EntityId(3)));
-        bus.dispatch(&mut destroy);
+        let _ = dispatch_event(&mut host, &mut destroy);
         assert!(destroy.is_cancelled());
 
         let from = Location::new(world("overworld"), 0.0, 64.0, 0.0, 0.0, 0.0);
@@ -439,7 +440,7 @@ mod tests {
             HangingBreakCause::Entity,
             Some(EntityId(2)),
         );
-        bus.dispatch(&mut hbreak);
+        let _ = dispatch_event(&mut host, &mut hbreak);
         assert!(hbreak.is_cancelled());
 
         let mut hplace = HangingPlaceEvent::new(
@@ -448,35 +449,35 @@ mod tests {
             BlockPos::new(1, 65, 1),
             world("overworld"),
         );
-        bus.dispatch(&mut hplace);
+        let _ = dispatch_event(&mut host, &mut hplace);
         assert!(hplace.is_cancelled());
     }
 
     #[test]
     fn enchant_and_raid_events_dispatch_and_cancel() {
-        let mut bus = EventBus::new();
-        bus.subscribe_cancellable(
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut EnchantItemEvent| {
+            |e: &mut EnchantItemEvent, _| {
                 e.exp_level_cost = 15;
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut PrepareItemEnchantEvent| {
+            |e: &mut PrepareItemEnchantEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
-            |e: &mut RaidTriggerEvent| {
+            |e: &mut RaidTriggerEvent, _| {
                 e.set_cancelled(true);
             },
         );
@@ -491,7 +492,7 @@ mod tests {
             vec![(sharpness.clone(), 5)],
             2,
         );
-        bus.dispatch(&mut enchant);
+        let _ = dispatch_event(&mut host, &mut enchant);
         assert_eq!(enchant.exp_level_cost, 15);
         assert!(enchant.is_cancelled());
 
@@ -504,12 +505,12 @@ mod tests {
             15,
             [Some(offer), None, None],
         );
-        bus.dispatch(&mut prepare);
+        let _ = dispatch_event(&mut host, &mut prepare);
         assert!(prepare.is_cancelled());
 
         let loc = Location::new(world("overworld"), 100.0, 64.0, -50.0, 0.0, 0.0);
         let mut trigger = RaidTriggerEvent::new(world("overworld"), PlayerId(1), loc.clone());
-        bus.dispatch(&mut trigger);
+        let _ = dispatch_event(&mut host, &mut trigger);
         assert!(trigger.is_cancelled());
 
         let finish = RaidFinishEvent::new(world("overworld"), vec![PlayerId(1)], loc);

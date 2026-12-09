@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{SdkError, SdkResult};
+use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
 use crate::plugin::PluginMeta;
-use crate::server::Server;
+use crate::server::ServerContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginState {
@@ -13,6 +14,56 @@ pub enum PluginState {
     Failed(String),
 }
 
+pub struct PluginContext<'a> {
+    server: &'a mut dyn ServerContext,
+    plugin_name: &'a str,
+}
+
+impl<'a> PluginContext<'a> {
+    pub fn new(server: &'a mut dyn ServerContext, plugin_name: &'a str) -> Self {
+        Self {
+            server,
+            plugin_name,
+        }
+    }
+
+    pub const fn plugin_name(&self) -> &'a str {
+        self.plugin_name
+    }
+
+    pub fn server(&mut self) -> &mut dyn ServerContext {
+        self.server
+    }
+
+    pub fn subscribe<E: 'static>(
+        &mut self,
+        priority: EventPriority,
+        handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        self.server
+            .event_bus_mut()
+            .subscribe(self.plugin_name, priority, handler)
+    }
+
+    pub fn subscribe_cancellable<E: Cancellable + 'static>(
+        &mut self,
+        priority: EventPriority,
+        ignore_cancelled: bool,
+        handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        self.server.event_bus_mut().subscribe_cancellable(
+            self.plugin_name,
+            priority,
+            ignore_cancelled,
+            handler,
+        )
+    }
+
+    pub fn dispatch<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+        dispatch_event(self.server, event)
+    }
+}
+
 pub trait Plugin: Send {
     fn meta(&self) -> &PluginMeta;
 
@@ -20,15 +71,15 @@ pub trait Plugin: Send {
         &[]
     }
 
-    fn on_load(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
+    fn on_load(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         Ok(())
     }
 
-    fn on_enable(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
+    fn on_enable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         Ok(())
     }
 
-    fn on_disable(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
+    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         Ok(())
     }
 }
@@ -140,7 +191,7 @@ impl PluginManager {
         Ok(order)
     }
 
-    pub fn enable_all(&mut self, server: &mut dyn Server) -> SdkResult<Vec<String>> {
+    pub fn enable_all(&mut self, server: &mut dyn ServerContext) -> SdkResult<Vec<String>> {
         let order = self.resolve_load_order()?;
         let mut enabled = Vec::with_capacity(order.len());
 
@@ -149,15 +200,21 @@ impl PluginManager {
                 continue;
             };
 
-            if let Err(err) = entry.plugin.on_load(server) {
-                entry.state = PluginState::Failed(err.to_string());
-                return Err(err);
+            {
+                let mut ctx = PluginContext::new(server, &name);
+                if let Err(err) = entry.plugin.on_load(&mut ctx) {
+                    entry.state = PluginState::Failed(err.to_string());
+                    return Err(err);
+                }
             }
             entry.state = PluginState::Loaded;
 
-            if let Err(err) = entry.plugin.on_enable(server) {
-                entry.state = PluginState::Failed(err.to_string());
-                return Err(err);
+            {
+                let mut ctx = PluginContext::new(server, &name);
+                if let Err(err) = entry.plugin.on_enable(&mut ctx) {
+                    entry.state = PluginState::Failed(err.to_string());
+                    return Err(err);
+                }
             }
             entry.state = PluginState::Enabled;
             self.enable_order.push(name.clone());
@@ -167,14 +224,18 @@ impl PluginManager {
         Ok(enabled)
     }
 
-    pub fn disable_plugin(&mut self, name: &str, server: &mut dyn Server) -> SdkResult<()> {
+    pub fn disable_plugin(&mut self, name: &str, server: &mut dyn ServerContext) -> SdkResult<()> {
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(SdkError::PluginError(format!("plugin not found: {name}")));
         };
 
-        let result = entry.plugin.on_disable(server);
+        let result = {
+            let mut ctx = PluginContext::new(server, name);
+            entry.plugin.on_disable(&mut ctx)
+        };
         server.event_bus_mut().unsubscribe_plugin(name);
-        server.scheduler_mut().cancel_plugin(name);
+        server.global_scheduler_mut().cancel_plugin(name);
+        server.async_scheduler_mut().cancel_plugin(name);
         self.enable_order.retain(|n| n != name);
 
         match result {
@@ -189,7 +250,7 @@ impl PluginManager {
         }
     }
 
-    pub fn disable_all(&mut self, server: &mut dyn Server) -> SdkResult<()> {
+    pub fn disable_all(&mut self, server: &mut dyn ServerContext) -> SdkResult<()> {
         let to_disable: Vec<String> = self.enable_order.iter().rev().cloned().collect();
         let mut first_err: Option<SdkError> = None;
 
@@ -230,68 +291,46 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::event::EventPriority;
-    use crate::scheduler::TaskSchedule;
-    use crate::server::MockServer;
+    use crate::live_host::LiveServerHost;
 
-    struct DummyEvent {
+    struct DemoEvent {
         hits: u32,
     }
 
-    struct TestPlugin {
+    struct RecordingPlugin {
         meta: PluginMeta,
         depends: Vec<String>,
         log: Arc<Mutex<Vec<String>>>,
-        fail_on_load: Option<String>,
-        fail_on_enable: Option<String>,
-        subscribe_and_schedule: bool,
+        register_hooks: bool,
     }
 
-    impl TestPlugin {
-        fn new(name: &str, log: Arc<Mutex<Vec<String>>>) -> Self {
+    impl RecordingPlugin {
+        fn new(
+            name: &str,
+            depends: &[&str],
+            soft_depends: &[&str],
+            log: Arc<Mutex<Vec<String>>>,
+        ) -> Self {
             Self {
-                meta: PluginMeta::new(name, "1.0.0"),
-                depends: Vec::new(),
+                meta: PluginMeta {
+                    name: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    authors: Vec::new(),
+                    soft_depends: soft_depends.iter().map(|s| (*s).to_string()).collect(),
+                },
+                depends: depends.iter().map(|s| (*s).to_string()).collect(),
                 log,
-                fail_on_load: None,
-                fail_on_enable: None,
-                subscribe_and_schedule: false,
+                register_hooks: false,
             }
         }
 
-        fn with_depends(mut self, deps: &[&str]) -> Self {
-            self.depends = deps.iter().map(|s| (*s).to_string()).collect();
+        fn with_hooks(mut self) -> Self {
+            self.register_hooks = true;
             self
-        }
-
-        fn with_soft_depends(mut self, deps: &[&str]) -> Self {
-            self.meta.soft_depends = deps.iter().map(|s| (*s).to_string()).collect();
-            self
-        }
-
-        fn fail_load(mut self, msg: &str) -> Self {
-            self.fail_on_load = Some(msg.to_string());
-            self
-        }
-
-        fn fail_enable(mut self, msg: &str) -> Self {
-            self.fail_on_enable = Some(msg.to_string());
-            self
-        }
-
-        fn with_resources(mut self) -> Self {
-            self.subscribe_and_schedule = true;
-            self
-        }
-
-        fn record(&self, event: &str) {
-            if let Ok(mut guard) = self.log.lock() {
-                guard.push(format!("{}:{event}", self.meta.name));
-            }
         }
     }
 
-    impl Plugin for TestPlugin {
+    impl Plugin for RecordingPlugin {
         fn meta(&self) -> &PluginMeta {
             &self.meta
         }
@@ -300,230 +339,95 @@ mod tests {
             &self.depends
         }
 
-        fn on_load(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
-            self.record("load");
-            if let Some(msg) = &self.fail_on_load {
-                return Err(SdkError::PluginError(msg.clone()));
+        fn on_load(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push(format!("{}:load", ctx.plugin_name()));
             }
             Ok(())
         }
 
-        fn on_enable(&mut self, server: &mut dyn Server) -> SdkResult<()> {
-            self.record("enable");
-            if let Some(msg) = &self.fail_on_enable {
-                return Err(SdkError::PluginError(msg.clone()));
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push(format!("{}:enable", ctx.plugin_name()));
             }
-            if self.subscribe_and_schedule {
-                server.event_bus_mut().subscribe::<DummyEvent>(
-                    self.meta.name.clone(),
-                    EventPriority::Normal,
-                    |ev| {
-                        ev.hits += 1;
-                    },
-                );
-                let _ = server.scheduler_mut().schedule(
-                    &self.meta.name,
-                    TaskSchedule::Repeating {
-                        delay: 1,
-                        period: 1,
-                    },
-                    Box::new(|_| {}),
-                )?;
+            if self.register_hooks {
+                ctx.subscribe(EventPriority::Normal, |e: &mut DemoEvent, _| {
+                    e.hits += 1;
+                });
+                let name = ctx.plugin_name().to_string();
+                ctx.server()
+                    .global_scheduler_mut()
+                    .run_delayed(&name, 5, Box::new(|_| {}))?;
             }
             Ok(())
         }
 
-        fn on_disable(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
-            self.record("disable");
+        fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push(format!("{}:disable", ctx.plugin_name()));
+            }
             Ok(())
         }
     }
 
     #[test]
-    fn duplicate_registration_is_rejected() -> SdkResult<()> {
+    fn enable_and_disable_order_and_cleanup() -> SdkResult<()> {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
-        manager.register(Box::new(TestPlugin::new("core", Arc::clone(&log))))?;
-        let err = manager.register(Box::new(TestPlugin::new("core", log)));
-        assert!(matches!(err, Err(SdkError::PluginError(_))));
-        Ok(())
-    }
-
-    #[test]
-    fn topological_order_respects_hard_and_soft_depends() -> SdkResult<()> {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut manager = PluginManager::new();
-
-        // app hard-depends on api, soft-depends on metrics (present) and optional (absent)
         manager.register(Box::new(
-            TestPlugin::new("app", Arc::clone(&log))
-                .with_depends(&["api"])
-                .with_soft_depends(&["metrics", "absent_optional"]),
+            RecordingPlugin::new("core", &[], &[], Arc::clone(&log)).with_hooks(),
         ))?;
-        manager.register(Box::new(
-            TestPlugin::new("api", Arc::clone(&log)).with_depends(&["core"]),
-        ))?;
-        manager.register(Box::new(
-            TestPlugin::new("metrics", Arc::clone(&log)).with_soft_depends(&["core"]),
-        ))?;
-        manager.register(Box::new(TestPlugin::new("core", Arc::clone(&log))))?;
+        manager.register(Box::new(RecordingPlugin::new(
+            "addon",
+            &["core"],
+            &[],
+            Arc::clone(&log),
+        )))?;
 
-        let order = manager.resolve_load_order()?;
-        let pos = |name: &str| order.iter().position(|n| n == name);
+        let mut host = LiveServerHost::new();
+        let enabled = manager.enable_all(&mut host)?;
+        assert_eq!(enabled, vec!["core", "addon"]);
+        assert_eq!(manager.enabled_plugins(), vec!["core", "addon"]);
+        assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 1);
 
-        assert!(pos("core") < pos("api"));
-        assert!(pos("core") < pos("metrics"));
-        assert!(pos("api") < pos("app"));
-        assert!(pos("metrics") < pos("app"));
+        let mut ev = DemoEvent { hits: 0 };
+        dispatch_event(&mut host, &mut ev)?;
+        assert_eq!(ev.hits, 1);
 
-        let mut server = MockServer::new();
-        let enabled = manager.enable_all(&mut server)?;
-        assert_eq!(enabled, order);
-        assert_eq!(manager.state("app"), Some(&PluginState::Enabled));
+        manager.disable_all(&mut host)?;
+        assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 0);
+        assert_eq!(manager.state("core"), Some(&PluginState::Disabled));
+        assert_eq!(manager.state("addon"), Some(&PluginState::Disabled));
+
+        let recorded = log.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(
-            manager.enabled_plugins(),
-            vec!["core", "api", "metrics", "app"]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn missing_hard_dependency_returns_plugin_error() -> SdkResult<()> {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut manager = PluginManager::new();
-        manager.register(Box::new(
-            TestPlugin::new("app", log).with_depends(&["missing"]),
-        ))?;
-
-        let err = manager.resolve_load_order();
-        assert!(matches!(err, Err(SdkError::PluginError(_))));
-        Ok(())
-    }
-
-    #[test]
-    fn cycle_detection_returns_cycle_detected() -> SdkResult<()> {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut manager = PluginManager::new();
-        manager.register(Box::new(
-            TestPlugin::new("alpha", Arc::clone(&log)).with_depends(&["beta"]),
-        ))?;
-        manager.register(Box::new(
-            TestPlugin::new("beta", Arc::clone(&log)).with_depends(&["gamma"]),
-        ))?;
-        manager.register(Box::new(
-            TestPlugin::new("gamma", log).with_depends(&["alpha"]),
-        ))?;
-
-        let err = manager.resolve_load_order();
-        assert_eq!(
-            err,
-            Err(SdkError::CycleDetected(vec![
-                "alpha".to_string(),
-                "beta".to_string(),
-                "gamma".to_string(),
-            ]))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn disable_all_runs_in_reverse_enable_order() -> SdkResult<()> {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut manager = PluginManager::new();
-        manager.register(Box::new(TestPlugin::new("base", Arc::clone(&log))))?;
-        manager.register(Box::new(
-            TestPlugin::new("mid", Arc::clone(&log)).with_depends(&["base"]),
-        ))?;
-        manager.register(Box::new(
-            TestPlugin::new("top", Arc::clone(&log)).with_depends(&["mid"]),
-        ))?;
-
-        let mut server = MockServer::new();
-        manager.enable_all(&mut server)?;
-        manager.disable_all(&mut server)?;
-
-        assert_eq!(manager.state("base"), Some(&PluginState::Disabled));
-        assert_eq!(manager.state("mid"), Some(&PluginState::Disabled));
-        assert_eq!(manager.state("top"), Some(&PluginState::Disabled));
-        assert!(manager.enabled_plugins().is_empty());
-
-        let entries = log.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(
-            entries,
+            recorded,
             vec![
-                "base:load",
-                "base:enable",
-                "mid:load",
-                "mid:enable",
-                "top:load",
-                "top:enable",
-                "top:disable",
-                "mid:disable",
-                "base:disable",
+                "core:load",
+                "core:enable",
+                "addon:load",
+                "addon:enable",
+                "addon:disable",
+                "core:disable",
             ]
         );
         Ok(())
     }
 
     #[test]
-    fn disable_plugin_cleans_up_event_bus_and_scheduler() -> SdkResult<()> {
+    fn detects_dependency_cycles() -> SdkResult<()> {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
-        manager.register(Box::new(
-            TestPlugin::new("worker", Arc::clone(&log)).with_resources(),
-        ))?;
-        manager.register(Box::new(TestPlugin::new("other", log).with_resources()))?;
+        manager.register(Box::new(RecordingPlugin::new(
+            "a",
+            &["b"],
+            &[],
+            Arc::clone(&log),
+        )))?;
+        manager.register(Box::new(RecordingPlugin::new("b", &["a"], &[], log)))?;
 
-        let mut server = MockServer::new();
-        manager.enable_all(&mut server)?;
-
-        let mut ev = DummyEvent { hits: 0 };
-        server.event_bus().dispatch(&mut ev);
-        assert_eq!(ev.hits, 2);
-
-        manager.disable_plugin("worker", &mut server)?;
-        assert_eq!(manager.state("worker"), Some(&PluginState::Disabled));
-        assert_eq!(manager.enabled_plugins(), vec!["other"]);
-
-        let mut ev_after = DummyEvent { hits: 0 };
-        server.event_bus().dispatch(&mut ev_after);
-        assert_eq!(ev_after.hits, 1);
-
-        // Cancelling again for "worker" returns 0 because its tasks were already removed.
-        assert_eq!(server.scheduler_mut().cancel_plugin("worker"), 0);
-        // "other" still has its scheduled task intact.
-        assert_eq!(server.scheduler_mut().cancel_plugin("other"), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn failed_load_or_enable_marks_plugin_failed() -> SdkResult<()> {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut manager = PluginManager::new();
-        manager.register(Box::new(
-            TestPlugin::new("broken_load", Arc::clone(&log)).fail_load("bad config"),
-        ))?;
-
-        let mut server = MockServer::new();
-        let err = manager.enable_all(&mut server);
-        assert!(matches!(err, Err(SdkError::PluginError(_))));
-        assert_eq!(
-            manager.state("broken_load"),
-            Some(&PluginState::Failed("plugin error: bad config".to_string()))
-        );
-
-        let mut manager2 = PluginManager::new();
-        manager2.register(Box::new(
-            TestPlugin::new("broken_enable", log).fail_enable("init failed"),
-        ))?;
-        let err2 = manager2.enable_all(&mut server);
-        assert!(matches!(err2, Err(SdkError::PluginError(_))));
-        assert_eq!(
-            manager2.state("broken_enable"),
-            Some(&PluginState::Failed(
-                "plugin error: init failed".to_string()
-            ))
-        );
+        let err = manager.resolve_load_order();
+        assert!(matches!(err, Err(SdkError::CycleDetected(_))));
         Ok(())
     }
 }

@@ -164,12 +164,13 @@ impl Cancellable for BroadcastMessageEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
 
     #[test]
     fn server_lifecycle_and_ping_events() {
-        let mut bus = EventBus::new();
-        bus.subscribe("s", EventPriority::Normal, |e: &mut ServerListPingEvent| {
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe("s", EventPriority::Normal, |e: &mut ServerListPingEvent, _| {
             e.motd = Component::text("Welcome to Sunrise");
             e.max_players = 200;
         });
@@ -184,7 +185,7 @@ mod tests {
         assert_eq!(disable.plugin_name, "essentials");
 
         let mut ping = ServerListPingEvent::new("127.0.0.1", Component::text("Default"), 100, 12);
-        bus.dispatch(&mut ping);
+        let _ = dispatch_event(&mut host, &mut ping);
         assert_eq!(ping.motd, Component::text("Welcome to Sunrise"));
         assert_eq!(ping.max_players, 200);
         assert_eq!(ping.online_players, 12);
@@ -192,46 +193,46 @@ mod tests {
 
     #[test]
     fn cancellable_server_events_and_tab_complete_mutation() {
-        let mut bus = EventBus::new();
-        bus.subscribe_cancellable(
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe_cancellable(
             "s",
             EventPriority::Normal,
             false,
-            |e: &mut ServerCommandEvent| {
+            |e: &mut ServerCommandEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "s",
             EventPriority::Normal,
             false,
-            |e: &mut TabCompleteEvent| {
+            |e: &mut TabCompleteEvent, _| {
                 e.completions.push("reload".to_string());
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "s",
             EventPriority::Normal,
             false,
-            |e: &mut BroadcastMessageEvent| {
+            |e: &mut BroadcastMessageEvent, _| {
                 e.set_cancelled(true);
             },
         );
 
         let mut cmd = ServerCommandEvent::new(CommandActor::Console, "stop");
-        bus.dispatch(&mut cmd);
+        let _ = dispatch_event(&mut host, &mut cmd);
         assert!(cmd.is_cancelled());
 
         let mut tab =
             TabCompleteEvent::new(CommandActor::Console, "/sun ", vec!["status".to_string()]);
-        bus.dispatch(&mut tab);
+        let _ = dispatch_event(&mut host, &mut tab);
         assert_eq!(tab.completions, vec!["status", "reload"]);
         assert!(tab.is_cancelled());
 
         let mut broadcast =
             BroadcastMessageEvent::new(Component::text("Alert"), vec![PlayerId(1), PlayerId(2)]);
-        bus.dispatch(&mut broadcast);
+        let _ = dispatch_event(&mut host, &mut broadcast);
         assert!(broadcast.is_cancelled());
     }
 }

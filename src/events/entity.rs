@@ -237,7 +237,8 @@ impl_cancellable!(
 mod tests {
     use super::*;
     use crate::error::SdkResult;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
     use crate::identity::WorldId;
     use crate::item::MaterialId;
 
@@ -375,12 +376,12 @@ mod tests {
             cancelled: false,
         });
 
-        let mut bus = EventBus::new();
-        bus.subscribe_cancellable::<FoodLevelChangeEvent>(
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe_cancellable::<FoodLevelChangeEvent>(
             "hunger-guard",
             EventPriority::Normal,
             false,
-            |event| {
+            |event, _| {
                 if event.food_level < 10 {
                     event.set_cancelled(true);
                 }
@@ -392,7 +393,7 @@ mod tests {
             item: Some(ItemStack::new(MaterialId::minecraft("bread")?, 1)?),
             cancelled: false,
         };
-        bus.dispatch(&mut food_event);
+        let _ = dispatch_event(&mut host, &mut food_event);
         assert!(food_event.is_cancelled());
         Ok(())
     }

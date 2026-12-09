@@ -190,22 +190,23 @@ impl_cancellable!(
 mod tests {
     use super::*;
     use crate::error::SdkResult;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
     use crate::item::MaterialId;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn event_bus_mutates_redstone_and_sign_events() -> SdkResult<()> {
-        let mut bus = EventBus::new();
-        bus.subscribe::<BlockRedstoneEvent>("redstone-boost", EventPriority::Normal, |event| {
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe::<BlockRedstoneEvent>("redstone-boost", EventPriority::Normal, |event, _| {
             event.new_current = 15;
         });
-        bus.subscribe_cancellable::<SignChangeEvent>(
+        host.event_bus_mut().subscribe_cancellable::<SignChangeEvent>(
             "sign-format",
             EventPriority::Normal,
             true,
-            |event| {
+            |event, _| {
                 event.lines[0] = Component::text("[Shop]");
             },
         );
@@ -217,7 +218,7 @@ mod tests {
             old_current: 0,
             new_current: 4,
         };
-        bus.dispatch(&mut redstone);
+        let _ = dispatch_event(&mut host, &mut redstone);
         assert_eq!(redstone.new_current, 15);
 
         let mut sign = SignChangeEvent {
@@ -232,50 +233,50 @@ mod tests {
             ],
             cancelled: false,
         };
-        bus.dispatch(&mut sign);
+        let _ = dispatch_event(&mut host, &mut sign);
         assert_eq!(sign.lines[0], Component::text("[Shop]"));
         Ok(())
     }
 
     #[test]
     fn ignore_cancelled_and_uncancelling_on_block_break() -> SdkResult<()> {
-        let mut bus = EventBus::new();
+        let mut host = LiveServerHost::new();
         let skipped_handler_ran = Arc::new(AtomicBool::new(false));
         let skipped_flag = Arc::clone(&skipped_handler_ran);
         let final_handler_ran = Arc::new(AtomicBool::new(false));
         let final_flag = Arc::clone(&final_handler_ran);
 
-        bus.subscribe_cancellable::<BlockBreakEvent>(
+        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
             "region-protect",
             EventPriority::Low,
             false,
-            |event| {
+            |event, _| {
                 event.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable::<BlockBreakEvent>(
+        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
             "drops-modifier",
             EventPriority::Normal,
             true,
-            move |event| {
+            move |event, _| {
                 skipped_flag.store(true, Ordering::SeqCst);
                 event.drop_items = false;
             },
         );
-        bus.subscribe_cancellable::<BlockBreakEvent>(
+        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
             "admin-bypass",
             EventPriority::High,
             false,
-            |event| {
+            |event, _| {
                 event.set_cancelled(false);
                 event.exp_to_drop = 10;
             },
         );
-        bus.subscribe_cancellable::<BlockBreakEvent>(
+        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
             "post-uncancel",
             EventPriority::Highest,
             true,
-            move |_event| {
+            move |_event, _| {
                 final_flag.store(true, Ordering::SeqCst);
             },
         );
@@ -289,7 +290,7 @@ mod tests {
             exp_to_drop: 0,
             cancelled: false,
         };
-        bus.dispatch(&mut event);
+        let _ = dispatch_event(&mut host, &mut event);
 
         assert!(!event.is_cancelled());
         assert!(!skipped_handler_ran.load(Ordering::SeqCst));

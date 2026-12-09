@@ -121,7 +121,8 @@ impl_cancellable!(
 mod tests {
     use super::*;
     use crate::error::SdkResult;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
     use crate::item::MaterialId;
 
     fn assert_cancellable_roundtrip<E: Cancellable>(mut event: E) {
@@ -212,12 +213,12 @@ mod tests {
             cancelled: false,
         });
 
-        let mut bus = EventBus::new();
-        bus.subscribe_cancellable::<InventoryClickEvent>(
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe_cancellable::<InventoryClickEvent>(
             "shop-lock",
             EventPriority::High,
             false,
-            |event| {
+            |event, _| {
                 if event.inventory_kind == InventoryKind::Merchant {
                     event.set_cancelled(true);
                 }
@@ -235,7 +236,7 @@ mod tests {
             hotbar_button: Some(0),
             cancelled: false,
         };
-        bus.dispatch(&mut click);
+        let _ = dispatch_event(&mut host, &mut click);
         assert!(click.is_cancelled());
         Ok(())
     }

@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
 
+use crate::admin::{BanList, OperatorList, Whitelist};
+use crate::command::CommandDispatcher;
 use crate::component::Component;
 use crate::error::SdkResult;
 use crate::event::EventBus;
+use crate::feedback::FeedbackSink;
+use crate::folia::{AsyncScheduler, EntityScheduler, GlobalRegionScheduler, RegionScheduler};
 use crate::identity::{PlayerId, WorldId};
 use crate::player::{MockPlayer, Player};
 use crate::plugin::ServiceRegistry;
-use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
+use crate::recipe::RecipeRegistry;
+use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule};
+use crate::scoreboard::Scoreboard;
 use crate::world::{MockWorld, World};
+
+pub const MAX_DISPATCH_DEPTH: usize = 16;
 
 // Dyn-compatible mirror of `Scheduler` since `Scheduler::schedule` takes `impl Into<String>`.
 pub trait DynScheduler {
@@ -59,19 +67,42 @@ pub trait Server {
     fn player_by_name(&self, name: &str) -> Option<PlayerId>;
     fn online_player_ids(&self) -> Vec<PlayerId>;
     fn broadcast(&mut self, msg: &Component);
-    fn event_bus(&self) -> &EventBus;
-    fn event_bus_mut(&mut self) -> &mut EventBus;
+}
+
+// Strictly object-safe server context passed to event handlers, Folia tasks, and plugins.
+pub trait ServerContext {
+    fn world(&self, id: &WorldId) -> Option<&dyn World>;
+    fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
+    fn world_ids(&self) -> Vec<WorldId>;
+    fn player(&self, id: PlayerId) -> Option<&dyn Player>;
+    fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player>;
+    fn player_by_name(&self, name: &str) -> Option<PlayerId>;
+    fn online_player_ids(&self) -> Vec<PlayerId>;
+    fn broadcast(&mut self, msg: &Component);
+    fn feedback_mut(&mut self) -> &mut dyn FeedbackSink;
     fn services(&self) -> &ServiceRegistry;
     fn services_mut(&mut self) -> &mut ServiceRegistry;
-    fn scheduler_mut(&mut self) -> &mut dyn DynScheduler;
+    fn scoreboard(&self) -> &Scoreboard;
+    fn scoreboard_mut(&mut self) -> &mut Scoreboard;
+    fn ban_list_mut(&mut self) -> &mut BanList;
+    fn whitelist_mut(&mut self) -> &mut Whitelist;
+    fn operators_mut(&mut self) -> &mut OperatorList;
+    fn commands_mut(&mut self) -> &mut CommandDispatcher;
+    fn recipes_mut(&mut self) -> &mut RecipeRegistry;
+    fn event_bus(&self) -> &EventBus;
+    fn event_bus_mut(&mut self) -> &mut EventBus;
+    fn global_scheduler_mut(&mut self) -> &mut dyn GlobalRegionScheduler;
+    fn region_scheduler_mut(&mut self) -> &mut dyn RegionScheduler;
+    fn entity_scheduler_mut(&mut self) -> &mut dyn EntityScheduler;
+    fn async_scheduler_mut(&mut self) -> &mut dyn AsyncScheduler;
+    fn dispatch_depth(&self) -> usize;
+    fn enter_dispatch(&mut self) -> SdkResult<()>;
+    fn exit_dispatch(&mut self);
 }
 
 pub struct MockServer {
     worlds: BTreeMap<WorldId, MockWorld>,
     players: BTreeMap<PlayerId, MockPlayer>,
-    event_bus: EventBus,
-    services: ServiceRegistry,
-    scheduler: TestScheduler,
     broadcasts: Vec<Component>,
 }
 
@@ -86,9 +117,6 @@ impl MockServer {
         Self {
             worlds: BTreeMap::new(),
             players: BTreeMap::new(),
-            event_bus: EventBus::new(),
-            services: ServiceRegistry::new(),
-            scheduler: TestScheduler::new(),
             broadcasts: Vec::new(),
         }
     }
@@ -111,14 +139,6 @@ impl MockServer {
 
     pub fn mock_player(&self, id: PlayerId) -> Option<&MockPlayer> {
         self.players.get(&id)
-    }
-
-    pub fn test_scheduler(&self) -> &TestScheduler {
-        &self.scheduler
-    }
-
-    pub fn test_scheduler_mut(&mut self) -> &mut TestScheduler {
-        &mut self.scheduler
     }
 }
 
@@ -166,32 +186,10 @@ impl Server for MockServer {
             }
         }
     }
-
-    fn event_bus(&self) -> &EventBus {
-        &self.event_bus
-    }
-
-    fn event_bus_mut(&mut self) -> &mut EventBus {
-        &mut self.event_bus
-    }
-
-    fn services(&self) -> &ServiceRegistry {
-        &self.services
-    }
-
-    fn services_mut(&mut self) -> &mut ServiceRegistry {
-        &mut self.services
-    }
-
-    fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
-        &mut self.scheduler
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::item::MaterialId;
     use crate::spatial::{BlockPos, Location};
@@ -252,25 +250,6 @@ mod tests {
             server.mock_player(p2).map(MockPlayer::sent_components),
             Some(&[][..])
         );
-        Ok(())
-    }
-
-    #[test]
-    fn mock_server_subsystems_accessible() -> SdkResult<()> {
-        let mut server = MockServer::new();
-        let _bus: &EventBus = server.event_bus();
-        let _bus_mut: &mut EventBus = server.event_bus_mut();
-
-        server.services_mut().register::<u32>(Arc::new(42));
-        assert_eq!(server.services().get::<u32>(), Some(Arc::new(42)));
-
-        let task_id =
-            server
-                .scheduler_mut()
-                .schedule("demo", TaskSchedule::Delayed(5), Box::new(|_| {}))?;
-        assert!(server.scheduler_mut().is_scheduled(task_id));
-        server.scheduler_mut().cancel(task_id)?;
-        assert!(!server.scheduler_mut().is_scheduled(task_id));
         Ok(())
     }
 }

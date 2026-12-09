@@ -302,7 +302,8 @@ impl_cancellable!(
 mod tests {
     use super::*;
     use crate::error::SdkResult;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -328,15 +329,15 @@ mod tests {
 
     #[test]
     fn event_bus_mutates_join_and_chat_events() {
-        let mut bus = EventBus::new();
-        bus.subscribe::<PlayerJoinEvent>("welcome", EventPriority::Normal, |event| {
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe::<PlayerJoinEvent>("welcome", EventPriority::Normal, |event, _| {
             event.join_message = Some(Component::text("Welcome!"));
         });
-        bus.subscribe_cancellable::<AsyncChatEvent>(
+        host.event_bus_mut().subscribe_cancellable::<AsyncChatEvent>(
             "chat-filter",
             EventPriority::Normal,
             true,
-            |event| {
+            |event, _| {
                 event.message = Component::text("[filtered]");
                 event.viewers.retain(|id| *id != PlayerId(2));
             },
@@ -346,7 +347,7 @@ mod tests {
             player: PlayerId(1),
             join_message: None,
         };
-        bus.dispatch(&mut join);
+        let _ = dispatch_event(&mut host, &mut join);
         assert_eq!(join.join_message, Some(Component::text("Welcome!")));
 
         let mut chat = AsyncChatEvent {
@@ -356,7 +357,7 @@ mod tests {
             viewers: vec![PlayerId(1), PlayerId(2)],
             cancelled: false,
         };
-        bus.dispatch(&mut chat);
+        let _ = dispatch_event(&mut host, &mut chat);
         assert_eq!(chat.message, Component::text("[filtered]"));
         assert_eq!(chat.original_message, Component::text("raw"));
         assert_eq!(chat.viewers, vec![PlayerId(1)]);
@@ -364,37 +365,37 @@ mod tests {
 
     #[test]
     fn ignore_cancelled_and_uncancelling_on_player_move() -> SdkResult<()> {
-        let mut bus = EventBus::new();
+        let mut host = LiveServerHost::new();
         let skipped_handler_ran = Arc::new(AtomicBool::new(false));
         let skipped_flag = Arc::clone(&skipped_handler_ran);
         let final_handler_ran = Arc::new(AtomicBool::new(false));
         let final_flag = Arc::clone(&final_handler_ran);
 
-        bus.subscribe_cancellable::<PlayerMoveEvent>("guard", EventPriority::Low, false, |event| {
+        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>("guard", EventPriority::Low, false, |event, _| {
             event.set_cancelled(true);
         });
-        bus.subscribe_cancellable::<PlayerMoveEvent>(
+        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>(
             "skipped",
             EventPriority::Normal,
             true,
-            move |_event| {
+            move |_event, _| {
                 skipped_flag.store(true, Ordering::SeqCst);
             },
         );
-        bus.subscribe_cancellable::<PlayerMoveEvent>(
+        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>(
             "override",
             EventPriority::High,
             false,
-            |event| {
+            |event, _| {
                 event.set_cancelled(false);
                 event.to.x = 42.0;
             },
         );
-        bus.subscribe_cancellable::<PlayerMoveEvent>(
+        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>(
             "after-uncancel",
             EventPriority::Highest,
             true,
-            move |_event| {
+            move |_event, _| {
                 final_flag.store(true, Ordering::SeqCst);
             },
         );
@@ -406,7 +407,7 @@ mod tests {
             to: Location::new(world, 1.0, 64.0, 0.0, 0.0, 0.0),
             cancelled: false,
         };
-        bus.dispatch(&mut event);
+        let _ = dispatch_event(&mut host, &mut event);
 
         assert!(!event.is_cancelled());
         assert!(!skipped_handler_ran.load(Ordering::SeqCst));

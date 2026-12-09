@@ -273,7 +273,8 @@ impl Cancellable for LightningStrikeEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventBus, EventPriority};
+    use crate::event::{EventPriority, dispatch_event};
+    use crate::live_host::LiveServerHost;
 
     fn world(name: &str) -> WorldId {
         match WorldId::new(name) {
@@ -284,8 +285,8 @@ mod tests {
 
     #[test]
     fn world_lifecycle_and_chunk_events_construct_and_dispatch() {
-        let mut bus = EventBus::new();
-        bus.subscribe("w", EventPriority::Normal, |e: &mut ChunkLoadEvent| {
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe("w", EventPriority::Normal, |e: &mut ChunkLoadEvent, _| {
             e.is_new_chunk = false;
         });
 
@@ -296,7 +297,7 @@ mod tests {
         assert_eq!(save.world.as_str(), "overworld");
 
         let mut chunk_load = ChunkLoadEvent::new(world("overworld"), ChunkPos::new(3, -2), true);
-        bus.dispatch(&mut chunk_load);
+        let _ = dispatch_event(&mut host, &mut chunk_load);
         assert_eq!(chunk_load.chunk, ChunkPos::new(3, -2));
         assert!(!chunk_load.is_new_chunk);
 
@@ -315,51 +316,51 @@ mod tests {
 
     #[test]
     fn cancellable_world_events_respect_bus_cancellation() {
-        let mut bus = EventBus::new();
-        bus.subscribe_cancellable(
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
-            |e: &mut WorldUnloadEvent| {
+            |e: &mut WorldUnloadEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
-            |e: &mut PortalCreateEvent| {
+            |e: &mut PortalCreateEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
-            |e: &mut WeatherChangeEvent| {
+            |e: &mut WeatherChangeEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
-            |e: &mut ThunderChangeEvent| {
+            |e: &mut ThunderChangeEvent, _| {
                 e.set_cancelled(true);
             },
         );
-        bus.subscribe_cancellable(
+        host.event_bus_mut().subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
-            |e: &mut LightningStrikeEvent| {
+            |e: &mut LightningStrikeEvent, _| {
                 e.set_cancelled(true);
             },
         );
 
         let mut unload = WorldUnloadEvent::new(world("nether"));
         assert!(!unload.is_cancelled());
-        bus.dispatch(&mut unload);
+        let _ = dispatch_event(&mut host, &mut unload);
         assert!(unload.is_cancelled());
 
         let mut portal = PortalCreateEvent::new(
@@ -368,15 +369,15 @@ mod tests {
             PortalCreateReason::Fire,
             Some(EntityId(7)),
         );
-        bus.dispatch(&mut portal);
+        let _ = dispatch_event(&mut host, &mut portal);
         assert!(portal.is_cancelled());
 
         let mut weather = WeatherChangeEvent::new(world("overworld"), true);
-        bus.dispatch(&mut weather);
+        let _ = dispatch_event(&mut host, &mut weather);
         assert!(weather.is_cancelled());
 
         let mut thunder = ThunderChangeEvent::new(world("overworld"), true);
-        bus.dispatch(&mut thunder);
+        let _ = dispatch_event(&mut host, &mut thunder);
         assert!(thunder.is_cancelled());
 
         let mut strike = LightningStrikeEvent::new(
@@ -385,7 +386,7 @@ mod tests {
             Location::new(world("overworld"), 1.0, 64.0, 2.0, 0.0, 0.0),
             LightningStrikeCause::Weather,
         );
-        bus.dispatch(&mut strike);
+        let _ = dispatch_event(&mut host, &mut strike);
         assert!(strike.is_cancelled());
     }
 }

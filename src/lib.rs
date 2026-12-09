@@ -10,6 +10,7 @@ pub mod command;
 pub mod component;
 pub mod component_json;
 pub mod config;
+pub mod data_components;
 pub mod entity;
 pub mod environment;
 pub mod error;
@@ -66,7 +67,10 @@ pub mod prelude {
         Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
     };
     pub use crate::error::{SdkError, SdkResult};
-    pub use crate::event::{Cancellable, EventBus, EventPriority};
+    pub use crate::event::{
+        Cancellable, EventBus, EventPriority, SubEvent, SubscriptionId, dispatch_event,
+        dispatch_sub_event,
+    };
     pub use crate::events::{
         AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent,
         EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, InventoryClickEvent,
@@ -77,7 +81,10 @@ pub mod prelude {
         SoundCategory, Title,
     };
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
-    pub use crate::folia::{FoliaTaskId, TaskExecutionState, TestFoliaScheduler};
+    pub use crate::folia::{
+        AsyncOnceTask, AsyncRepeatingTask, FoliaTaskHandle, FoliaTaskId, OnceTask, RepeatingTask,
+        TaskExecutionState, TestFoliaScheduler,
+    };
     pub use crate::identity::{PlayerId, PlayerRef, WorldId};
     pub use crate::inventory::{Inventory, InventoryKind};
     pub use crate::item::{ItemStack, MaterialId};
@@ -88,8 +95,8 @@ pub mod prelude {
         BootstrapContext, LifecycleEventManager, LifecyclePhase, LogEntry, LogLevel,
         PluginBootstrap, PluginLogger, RecordingLogger,
     };
-    pub use crate::live_host::{LiveServerBackend, LiveServerHost};
-    pub use crate::manager::{Plugin, PluginManager, PluginState};
+    pub use crate::live_host::{LiveServerBackend, LiveServerHost, PluginRuntime};
+    pub use crate::manager::{Plugin, PluginContext, PluginManager, PluginState};
     pub use crate::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
     pub use crate::permission::{
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
@@ -109,7 +116,7 @@ pub mod prelude {
     pub use crate::scoreboard::{
         DisplaySlot, Objective, ObjectiveRenderType, Scoreboard, Team, TeamOption, TeamOptionStatus,
     };
-    pub use crate::server::{MockServer, Server};
+    pub use crate::server::{MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
     pub use crate::world::{BlockState, EntitySnapshot, MockWorld, World};
