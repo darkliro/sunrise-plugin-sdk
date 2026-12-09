@@ -1,1 +1,461 @@
-// Layer 2 seam placeholder
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::error::{SdkError, SdkResult};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaskId(pub u64);
+
+impl TaskId {
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TaskSchedule {
+    Immediate,
+    Delayed(u64),
+    Repeating { delay: u64, period: u64 },
+}
+
+#[derive(Debug)]
+pub struct TaskHandle {
+    task_id: TaskId,
+    cancelled_self: bool,
+    pending_cancels: Vec<TaskId>,
+}
+
+impl TaskHandle {
+    pub fn new(task_id: TaskId) -> Self {
+        Self {
+            task_id,
+            cancelled_self: false,
+            pending_cancels: Vec::new(),
+        }
+    }
+
+    pub const fn task_id(&self) -> TaskId {
+        self.task_id
+    }
+
+    pub fn cancel_self(&mut self) {
+        self.cancelled_self = true;
+    }
+
+    pub fn cancel(&mut self, id: TaskId) {
+        if id == self.task_id {
+            self.cancelled_self = true;
+        } else {
+            self.pending_cancels.push(id);
+        }
+    }
+
+    pub const fn is_self_cancelled(&self) -> bool {
+        self.cancelled_self
+    }
+
+    pub fn drain_cancels(&mut self) -> Vec<TaskId> {
+        std::mem::take(&mut self.pending_cancels)
+    }
+}
+
+pub trait Scheduler {
+    fn schedule(
+        &mut self,
+        plugin: impl Into<String>,
+        schedule: TaskSchedule,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+    ) -> SdkResult<TaskId>;
+
+    fn cancel(&mut self, id: TaskId) -> SdkResult<()>;
+
+    fn cancel_plugin(&mut self, plugin: &str) -> usize;
+
+    fn is_scheduled(&self, id: TaskId) -> bool;
+
+    fn current_tick(&self) -> u64;
+}
+
+struct ScheduledTask {
+    plugin: String,
+    next_run_tick: u64,
+    period: Option<u64>,
+    callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+}
+
+pub struct TestScheduler {
+    current_tick: u64,
+    next_id: u64,
+    tasks: BTreeMap<TaskId, ScheduledTask>,
+}
+
+impl Default for TestScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestScheduler {
+    pub fn new() -> Self {
+        Self {
+            current_tick: 0,
+            next_id: 1,
+            tasks: BTreeMap::new(),
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.current_tick = self.current_tick.saturating_add(1);
+        let now = self.current_tick;
+
+        let due_ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter_map(|(&id, task)| (task.next_run_tick <= now).then_some(id))
+            .collect();
+
+        for id in due_ids {
+            let Some(mut task) = self.tasks.remove(&id) else {
+                continue;
+            };
+
+            let mut handle = TaskHandle::new(id);
+            (task.callback)(&mut handle);
+
+            for target_id in handle.drain_cancels() {
+                self.tasks.remove(&target_id);
+            }
+
+            if !handle.is_self_cancelled()
+                && let Some(period) = task.period
+            {
+                task.next_run_tick = now.saturating_add(period);
+                self.tasks.insert(id, task);
+            }
+        }
+    }
+
+    pub fn advance(&mut self, ticks: u64) {
+        for _ in 0..ticks {
+            self.tick();
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.tasks.len()
+    }
+}
+
+impl Scheduler for TestScheduler {
+    fn schedule(
+        &mut self,
+        plugin: impl Into<String>,
+        schedule: TaskSchedule,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+    ) -> SdkResult<TaskId> {
+        let (next_run_tick, period) = match schedule {
+            TaskSchedule::Immediate => (self.current_tick, None),
+            TaskSchedule::Delayed(delay) => (self.current_tick.saturating_add(delay), None),
+            TaskSchedule::Repeating { delay, period } => {
+                if period == 0 {
+                    return Err(SdkError::InvalidArgument(
+                        "repeating task period must be greater than 0".to_owned(),
+                    ));
+                }
+                (self.current_tick.saturating_add(delay), Some(period))
+            }
+        };
+
+        let id = TaskId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+
+        self.tasks.insert(
+            id,
+            ScheduledTask {
+                plugin: plugin.into(),
+                next_run_tick,
+                period,
+                callback,
+            },
+        );
+
+        Ok(id)
+    }
+
+    fn cancel(&mut self, id: TaskId) -> SdkResult<()> {
+        if self.tasks.remove(&id).is_some() {
+            Ok(())
+        } else {
+            Err(SdkError::TaskNotFound(id.0))
+        }
+    }
+
+    fn cancel_plugin(&mut self, plugin: &str) -> usize {
+        let before = self.tasks.len();
+        self.tasks.retain(|_, task| task.plugin != plugin);
+        before - self.tasks.len()
+    }
+
+    fn is_scheduled(&self, id: TaskId) -> bool {
+        self.tasks.contains_key(&id)
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.current_tick
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn push_log(log: &Arc<Mutex<Vec<String>>>, entry: impl Into<String>) {
+        if let Ok(mut guard) = log.lock() {
+            guard.push(entry.into());
+        }
+    }
+
+    fn read_log(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn immediate_runs_once_on_next_tick_in_task_id_order() {
+        let mut sched = TestScheduler::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let log1 = Arc::clone(&log);
+        let id1 = sched.schedule(
+            "core",
+            TaskSchedule::Immediate,
+            Box::new(move |_| push_log(&log1, "first")),
+        );
+        let log2 = Arc::clone(&log);
+        let id2 = sched.schedule(
+            "core",
+            TaskSchedule::Immediate,
+            Box::new(move |_| push_log(&log2, "second")),
+        );
+
+        let Ok(id1) = id1 else {
+            panic!("expected schedule ok");
+        };
+        let Ok(id2) = id2 else {
+            panic!("expected schedule ok");
+        };
+        assert!(id1 < id2);
+        assert_eq!(sched.active_count(), 2);
+        assert!(sched.is_scheduled(id1));
+
+        sched.tick();
+        assert_eq!(sched.current_tick(), 1);
+        assert_eq!(read_log(&log), vec!["first", "second"]);
+        assert_eq!(sched.active_count(), 0);
+        assert!(!sched.is_scheduled(id1));
+
+        sched.advance(3);
+        assert_eq!(read_log(&log), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn delayed_runs_at_exact_tick() {
+        let mut sched = TestScheduler::new();
+        let count = Arc::new(Mutex::new(0u32));
+
+        let c = Arc::clone(&count);
+        let Ok(id) = sched.schedule(
+            "core",
+            TaskSchedule::Delayed(4),
+            Box::new(move |_| {
+                if let Ok(mut g) = c.lock() {
+                    *g += 1;
+                }
+            }),
+        ) else {
+            panic!("expected schedule ok");
+        };
+
+        sched.advance(3);
+        assert_eq!(sched.current_tick(), 3);
+        assert_eq!(count.lock().map(|g| *g).unwrap_or(99), 0);
+        assert!(sched.is_scheduled(id));
+
+        sched.tick();
+        assert_eq!(sched.current_tick(), 4);
+        assert_eq!(count.lock().map(|g| *g).unwrap_or(99), 1);
+        assert!(!sched.is_scheduled(id));
+
+        sched.advance(5);
+        assert_eq!(count.lock().map(|g| *g).unwrap_or(99), 1);
+    }
+
+    #[test]
+    fn repeating_runs_at_delay_then_every_period() {
+        let mut sched = TestScheduler::new();
+        let runs = Arc::new(Mutex::new(0u32));
+
+        let r = Arc::clone(&runs);
+        let Ok(id) = sched.schedule(
+            "core",
+            TaskSchedule::Repeating {
+                delay: 2,
+                period: 3,
+            },
+            Box::new(move |_| {
+                if let Ok(mut g) = r.lock() {
+                    *g += 1;
+                }
+            }),
+        ) else {
+            panic!("expected schedule ok");
+        };
+
+        sched.tick();
+        assert_eq!(runs.lock().map(|g| *g).unwrap_or(99), 0);
+        sched.tick();
+        assert_eq!(runs.lock().map(|g| *g).unwrap_or(99), 1);
+        sched.advance(2);
+        assert_eq!(runs.lock().map(|g| *g).unwrap_or(99), 1);
+        sched.tick();
+        assert_eq!(runs.lock().map(|g| *g).unwrap_or(99), 2);
+        assert!(sched.is_scheduled(id));
+    }
+
+    #[test]
+    fn repeating_period_zero_is_rejected() {
+        let mut sched = TestScheduler::new();
+        let res = sched.schedule(
+            "core",
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 0,
+            },
+            Box::new(|_| {}),
+        );
+        assert!(matches!(res, Err(SdkError::InvalidArgument(_))));
+        assert_eq!(sched.active_count(), 0);
+    }
+
+    #[test]
+    fn repeating_task_self_cancel_matches_oracle() {
+        let mut sched = TestScheduler::new();
+        let invocations = Arc::new(Mutex::new(0u32));
+
+        let inv = Arc::clone(&invocations);
+        let Ok(id) = sched.schedule(
+            "core",
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 1,
+            },
+            Box::new(move |handle| {
+                if let Ok(mut g) = inv.lock() {
+                    *g += 1;
+                    if *g == 2 {
+                        handle.cancel_self();
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected schedule ok");
+        };
+
+        sched.advance(5);
+        assert_eq!(invocations.lock().map(|g| *g).unwrap_or(99), 2);
+        assert!(!sched.is_scheduled(id));
+        assert_eq!(sched.active_count(), 0);
+    }
+
+    #[test]
+    fn task_cancels_sibling_task_matches_oracle() {
+        let mut sched = TestScheduler::new();
+        let a_runs = Arc::new(Mutex::new(0u32));
+        let b_runs = Arc::new(Mutex::new(0u32));
+
+        let b_slot: Arc<Mutex<Option<TaskId>>> = Arc::new(Mutex::new(None));
+
+        let a_runs_c = Arc::clone(&a_runs);
+        let b_slot_c = Arc::clone(&b_slot);
+        let Ok(id_a) = sched.schedule(
+            "core",
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 1,
+            },
+            Box::new(move |handle| {
+                if let Ok(mut g) = a_runs_c.lock() {
+                    *g += 1;
+                    if *g == 1
+                        && let Ok(slot) = b_slot_c.lock()
+                        && let Some(target) = *slot
+                    {
+                        handle.cancel(target);
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected schedule ok");
+        };
+
+        let b_runs_c = Arc::clone(&b_runs);
+        let Ok(id_b) = sched.schedule(
+            "core",
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 1,
+            },
+            Box::new(move |_| {
+                if let Ok(mut g) = b_runs_c.lock() {
+                    *g += 1;
+                }
+            }),
+        ) else {
+            panic!("expected schedule ok");
+        };
+
+        if let Ok(mut slot) = b_slot.lock() {
+            *slot = Some(id_b);
+        }
+
+        sched.advance(3);
+        assert_eq!(a_runs.lock().map(|g| *g).unwrap_or(99), 3);
+        assert_eq!(b_runs.lock().map(|g| *g).unwrap_or(99), 0);
+        assert!(sched.is_scheduled(id_a));
+        assert!(!sched.is_scheduled(id_b));
+    }
+
+    #[test]
+    fn cancel_and_cancel_plugin() {
+        let mut sched = TestScheduler::new();
+
+        let Ok(id1) = sched.schedule("alpha", TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+            panic!("expected schedule ok");
+        };
+        let Ok(id2) = sched.schedule("alpha", TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+            panic!("expected schedule ok");
+        };
+        let Ok(id3) = sched.schedule("beta", TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+            panic!("expected schedule ok");
+        };
+
+        assert_eq!(sched.cancel(id1), Ok(()));
+        assert_eq!(sched.cancel(id1), Err(SdkError::TaskNotFound(id1.0)));
+        assert_eq!(sched.cancel(TaskId(999)), Err(SdkError::TaskNotFound(999)));
+
+        assert_eq!(sched.cancel_plugin("alpha"), 1);
+        assert!(!sched.is_scheduled(id2));
+        assert!(sched.is_scheduled(id3));
+        assert_eq!(sched.active_count(), 1);
+    }
+}
