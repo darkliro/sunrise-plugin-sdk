@@ -17,6 +17,10 @@ pub enum SdkError {
     CycleDetected(Vec<String>),
     CommandNotFound(String),
     ConfigError(String),
+    ParseError(String),
+    EntityNotFound(u64),
+    InvalidRecipe(String),
+    InvalidAttribute(String),
 }
 
 impl fmt::Display for SdkError {
@@ -35,10 +39,14 @@ impl fmt::Display for SdkError {
             }
             Self::PluginError(msg) => write!(f, "plugin error: {msg}"),
             Self::CycleDetected(cycle) => {
-                write!(f, "dependency cycle detected: {}", cycle.join(" -> "))
+                write!(f, "plugin dependency cycle: {}", cycle.join(" -> "))
             }
             Self::CommandNotFound(cmd) => write!(f, "command not found: {cmd}"),
             Self::ConfigError(msg) => write!(f, "config error: {msg}"),
+            Self::ParseError(msg) => write!(f, "parse error: {msg}"),
+            Self::EntityNotFound(id) => write!(f, "entity not found: {id}"),
+            Self::InvalidRecipe(msg) => write!(f, "invalid recipe: {msg}"),
+            Self::InvalidAttribute(msg) => write!(f, "invalid attribute: {msg}"),
         }
     }
 }
