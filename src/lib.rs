@@ -1,12 +1,20 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod actor;
+pub mod component;
 pub mod error;
+pub mod event;
+pub mod feedback;
 pub mod identity;
+pub mod inventory;
+pub mod item;
+pub mod pdc;
 pub mod permission;
 pub mod plugin;
+pub mod scheduler;
 pub mod spatial;
 pub mod text;
+pub mod world_services;
 
 pub mod prelude {
     pub use crate::actor::{CommandActor, MessageSink};

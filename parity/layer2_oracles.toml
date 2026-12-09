@@ -1,0 +1,340 @@
+# Layer 2 behavioral parity oracles extracted from upstream PaperMC/Paper (paper-api)
+# and KyoriPowered/adventure read-only reference checkouts.
+
+[meta]
+schema_version = 1
+paper_repo = "https://github.com/PaperMC/Paper.git"
+paper_commit = "d4dd350f66a5873a8105dacbf086fcec0021d44c"
+paper_date = "2026-12-09"
+adventure_repo = "https://github.com/KyoriPowered/adventure.git"
+adventure_commit = "19a4c058e7270cd988799915112e0b27a8afee30"
+adventure_date = "2026-07-25"
+
+[event_priority]
+source = "Paper/paper-api/src/main/java/org/bukkit/event/EventPriority.java + org/bukkit/plugin/RegisteredListener.java"
+strict_order = ["Lowest", "Low", "Normal", "High", "Highest", "Monitor"]
+slots = { Lowest = 0, Low = 1, Normal = 2, High = 3, Highest = 4, Monitor = 5 }
+
+[[event_priority.cases]]
+id = "priority_strict_order"
+description = "Handlers registered out of order execute strictly from Lowest (0) to Monitor (5)."
+registrations = [
+  { id = "h_monitor", priority = "Monitor", ignore_cancelled = false, action = "record" },
+  { id = "h_normal", priority = "Normal", ignore_cancelled = false, action = "record" },
+  { id = "h_lowest", priority = "Lowest", ignore_cancelled = false, action = "record" },
+  { id = "h_highest", priority = "Highest", ignore_cancelled = false, action = "record" },
+  { id = "h_low", priority = "Low", ignore_cancelled = false, action = "record" },
+  { id = "h_high", priority = "High", ignore_cancelled = false, action = "record" },
+]
+expected_call_order = ["h_lowest", "h_low", "h_normal", "h_high", "h_highest", "h_monitor"]
+expected_cancelled = false
+
+[[event_priority.cases]]
+id = "ignore_cancelled_skips_when_cancelled"
+description = "Handlers with ignore_cancelled=true are skipped once an earlier handler cancels the event; ignore_cancelled=false still runs."
+registrations = [
+  { id = "h_cancel", priority = "Lowest", ignore_cancelled = false, action = "cancel" },
+  { id = "h_skip", priority = "Normal", ignore_cancelled = true, action = "record" },
+  { id = "h_observe", priority = "High", ignore_cancelled = false, action = "record" },
+  { id = "h_monitor", priority = "Monitor", ignore_cancelled = false, action = "record" },
+]
+expected_call_order = ["h_cancel", "h_observe", "h_monitor"]
+expected_cancelled = true
+
+[[event_priority.cases]]
+id = "uncancel_re_enables_ignore_cancelled"
+description = "An earlier handler cancels, a middle handler un-cancels (setCancelled(false)), so later ignore_cancelled=true handlers and Monitor run."
+registrations = [
+  { id = "h_cancel", priority = "Lowest", ignore_cancelled = false, action = "cancel" },
+  { id = "h_skipped_while_cancelled", priority = "Low", ignore_cancelled = true, action = "record" },
+  { id = "h_uncancel", priority = "Normal", ignore_cancelled = false, action = "uncancel" },
+  { id = "h_runs_after_uncancel", priority = "High", ignore_cancelled = true, action = "record" },
+  { id = "h_monitor", priority = "Monitor", ignore_cancelled = false, action = "record" },
+]
+expected_call_order = ["h_cancel", "h_uncancel", "h_runs_after_uncancel", "h_monitor"]
+expected_cancelled = false
+
+[[event_priority.cases]]
+id = "monitor_with_ignore_cancelled_skips_cancelled"
+description = "Even a Monitor handler is skipped if it sets ignore_cancelled=true and the event is cancelled."
+registrations = [
+  { id = "h_cancel", priority = "Normal", ignore_cancelled = false, action = "cancel" },
+  { id = "h_monitor_ignore", priority = "Monitor", ignore_cancelled = true, action = "record" },
+  { id = "h_monitor_all", priority = "Monitor", ignore_cancelled = false, action = "record" },
+]
+expected_call_order = ["h_cancel", "h_monitor_all"]
+expected_cancelled = true
+
+[namespaced_key]
+source = "Paper/paper-api/src/main/java/org/bukkit/NamespacedKey.java + adventure/key/src/main/java/net/kyori/adventure/key/Key.java"
+namespace_regex = "^[a-z0-9._-]+$"
+key_regex = "^[a-z0-9/._-]+$"
+default_namespace = "minecraft"
+
+[[namespaced_key.cases]]
+id = "valid_standard"
+namespace = "minecraft"
+key = "diamond_sword"
+valid = true
+
+[[namespaced_key.cases]]
+id = "valid_nested_path_and_punctuation"
+namespace = "sunrise-sdk.v2_0"
+key = "items/weapons/iron.sword-1"
+valid = true
+
+[[namespaced_key.cases]]
+id = "invalid_uppercase_namespace"
+namespace = "Minecraft"
+key = "stone"
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_uppercase_key"
+namespace = "minecraft"
+key = "Diamond_Sword"
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_slash_in_namespace"
+namespace = "my/plugin"
+key = "item"
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_empty_namespace"
+namespace = ""
+key = "stone"
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_empty_key"
+namespace = "minecraft"
+key = ""
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_space_in_key"
+namespace = "minecraft"
+key = "diamond sword"
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_colon_in_key"
+namespace = "minecraft"
+key = "a:b"
+valid = false
+
+[[namespaced_key.cases]]
+id = "invalid_special_char"
+namespace = "plugin!"
+key = "item@1"
+valid = false
+
+[adventure_component]
+source = "adventure/api/src/main/java/net/kyori/adventure/text/format/TextDecoration.java + text-minimessage + text-serializer-legacy"
+decoration_states_enum = ["NotSet", "False", "True"]
+
+[[adventure_component.decoration_states]]
+id = "child_not_set_inherits_parent_true"
+parent_bold = "True"
+child_bold = "NotSet"
+effective_child_bold = true
+
+[[adventure_component.decoration_states]]
+id = "child_false_overrides_parent_true"
+parent_bold = "True"
+child_bold = "False"
+effective_child_bold = false
+
+[[adventure_component.decoration_states]]
+id = "child_true_overrides_parent_false"
+parent_bold = "False"
+child_bold = "True"
+effective_child_bold = true
+
+[[adventure_component.decoration_states]]
+id = "not_set_defaults_to_false"
+parent_bold = "NotSet"
+child_bold = "NotSet"
+effective_child_bold = false
+
+[[adventure_component.minimessage_cases]]
+id = "closing_bold_tag"
+input = "<bold>hi</bold> there"
+expected_plain = "hi there"
+expected_segments = [
+  { text = "hi", bold = "True" },
+  { text = " there", bold = "NotSet" },
+]
+
+[[adventure_component.minimessage_cases]]
+id = "closing_color_tag"
+input = "<red>err</red> ok"
+expected_plain = "err ok"
+expected_segments = [
+  { text = "err", color = "#ff5555" },
+  { text = " ok", color = "" },
+]
+
+[[adventure_component.minimessage_cases]]
+id = "negated_decoration_tag"
+input = "<bold>on <!bold>off</!bold> on</bold>"
+expected_plain = "on off on"
+expected_segments = [
+  { text = "on ", bold = "True" },
+  { text = "off", bold = "False" },
+  { text = " on", bold = "True" },
+]
+
+[[adventure_component.minimessage_cases]]
+id = "gradient_two_stops"
+input = "<gradient:#ff0000:#0000ff>ABC</gradient>"
+expected_plain = "ABC"
+expected_first_char_color = "#ff0000"
+expected_last_char_color = "#0000ff"
+
+[[adventure_component.minimessage_cases]]
+id = "escaped_tag_literal"
+input = "\\<red>not red"
+expected_plain = "<red>not red"
+expected_has_color = false
+
+[[adventure_component.legacy_roundtrip_cases]]
+id = "ampersand_color_and_bold"
+legacy_in = "&c&lHello &rWorld"
+expected_plain = "Hello World"
+expected_legacy_out = "§c§lHello §rWorld"
+
+[[adventure_component.legacy_roundtrip_cases]]
+id = "section_hex_color"
+legacy_in = "§x§f§f§0§0§8§8Pink"
+expected_plain = "Pink"
+expected_color = "#ff0088"
+
+[[adventure_component.legacy_roundtrip_cases]]
+id = "plain_text_identity"
+legacy_in = "Plain text"
+expected_plain = "Plain text"
+expected_legacy_out = "Plain text"
+
+[item_stack]
+source = "Paper/paper-api/src/main/java/org/bukkit/inventory/ItemStack.java"
+default_max_stack_size = 64
+component_max_stack_size_cap = 99
+
+[[item_stack.bounds_cases]]
+id = "empty_zero_amount"
+amount = 0
+max_stack_size = 64
+valid = true
+is_empty = true
+
+[[item_stack.bounds_cases]]
+id = "normal_stack"
+amount = 64
+max_stack_size = 64
+valid = true
+is_empty = false
+
+[[item_stack.bounds_cases]]
+id = "ender_pearl_max_16"
+amount = 16
+max_stack_size = 16
+valid = true
+is_empty = false
+
+[[item_stack.bounds_cases]]
+id = "unstackable_tool_max_1"
+amount = 1
+max_stack_size = 1
+valid = true
+is_empty = false
+
+[[item_stack.bounds_cases]]
+id = "exceeds_max_stack_size"
+amount = 65
+max_stack_size = 64
+valid = false
+
+[[item_stack.bounds_cases]]
+id = "exceeds_component_cap"
+amount = 100
+max_stack_size = 99
+valid = false
+
+[boss_bar]
+source = "adventure/api/src/main/java/net/kyori/adventure/bossbar/BossBar.java + BossBarImpl.java"
+min_progress = 0.0
+max_progress = 1.0
+
+[[boss_bar.progress_cases]]
+id = "min_zero"
+value = 0.0
+valid = true
+
+[[boss_bar.progress_cases]]
+id = "mid_half"
+value = 0.5
+valid = true
+
+[[boss_bar.progress_cases]]
+id = "max_one"
+value = 1.0
+valid = true
+
+[[boss_bar.progress_cases]]
+id = "below_zero"
+value = -0.001
+valid = false
+
+[[boss_bar.progress_cases]]
+id = "above_one"
+value = 1.001
+valid = false
+
+[[boss_bar.progress_cases]]
+id = "nan_rejected"
+value = nan
+valid = false
+
+[[boss_bar.progress_cases]]
+id = "pos_inf_rejected"
+value = inf
+valid = false
+
+[[boss_bar.progress_cases]]
+id = "neg_inf_rejected"
+value = -inf
+valid = false
+
+[reentrancy]
+source = "Paper/paper-api/src/main/java/org/bukkit/scheduler/BukkitScheduler.java + org/bukkit/plugin/SimplePluginManager.java"
+
+[[reentrancy.scheduler_cases]]
+id = "repeating_task_self_cancel"
+description = "A repeating task that cancels its own TaskId inside its callback does not deadlock and does not run again on subsequent ticks."
+initial_delay_ticks = 0
+period_ticks = 1
+cancel_on_invocation = 2
+ticks_to_advance = 5
+expected_invocations = 2
+
+[[reentrancy.scheduler_cases]]
+id = "task_cancels_sibling_task"
+description = "Task A cancels Task B during tick 1; Task B does not run on tick 2."
+ticks_to_advance = 3
+expected_task_a_invocations = 3
+expected_task_b_invocations_after_cancel = 0
+
+[[reentrancy.event_bus_cases]]
+id = "nested_dispatch_preserves_order_and_no_deadlock"
+description = "Handler for EventA dispatches EventB synchronously; EventB completes all priorities before remaining EventA handlers resume."
+outer_event = "EventA"
+inner_event = "EventB"
+expected_trace = [
+  "EventA:Lowest",
+  "EventB:Lowest",
+  "EventB:Monitor",
+  "EventA:Monitor",
+]
