@@ -70,7 +70,6 @@ impl PermissionProvider for DenyAll {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MapPermissionProvider {
     entries: BTreeMap<(PlayerId, String), Tristate>,
 }

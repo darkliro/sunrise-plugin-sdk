@@ -32,7 +32,9 @@ impl BlockPos {
         let dx = (self.x as i64) - (other.x as i64);
         let dy = (self.y as i64) - (other.y as i64);
         let dz = (self.z as i64) - (other.z as i64);
-        dx * dx + dy * dy + dz * dz
+        dx.saturating_mul(dx)
+            .saturating_add(dy.saturating_mul(dy))
+            .saturating_add(dz.saturating_mul(dz))
     }
 }
 
@@ -55,7 +57,7 @@ impl ChunkPos {
     pub const fn distance_squared(self, other: Self) -> i64 {
         let dx = (self.x as i64) - (other.x as i64);
         let dz = (self.z as i64) - (other.z as i64);
-        dx * dx + dz * dz
+        dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
     }
 }
 
