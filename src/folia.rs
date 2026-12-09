@@ -408,6 +408,10 @@ impl TestFoliaScheduler {
         (now, retired, due_tasks)
     }
 
+    pub(crate) fn finish_once_task(&mut self, id: FoliaTaskId) {
+        self.states.remove(&id);
+    }
+
     pub(crate) fn finish_tick_task(
         &mut self,
         id: FoliaTaskId,
@@ -415,7 +419,11 @@ impl TestFoliaScheduler {
         now: u64,
         cancelled: bool,
     ) {
-        if cancelled {
+        let externally_cancelled = matches!(
+            self.states.get(&id),
+            Some(TaskExecutionState::Cancelled | TaskExecutionState::CancelledRunning)
+        );
+        if cancelled || externally_cancelled {
             self.states.insert(id, TaskExecutionState::Cancelled);
             return;
         }

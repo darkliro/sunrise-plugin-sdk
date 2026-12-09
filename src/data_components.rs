@@ -127,6 +127,10 @@ pub struct DataComponentMap {
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_damage: Option<u32>,
     #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "deserialize_max_stack_size")
+    )]
     pub max_stack_size: Option<u8>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub unbreakable: bool,
@@ -264,6 +268,23 @@ impl DataComponentMap {
             }
         }
     }
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_max_stack_size<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let val = Option::<u8>::deserialize(deserializer)?;
+    if let Some(size) = val
+        && !(1..=MAX_STACK_SIZE).contains(&size)
+    {
+        return Err(serde::de::Error::custom(format!(
+            "max_stack_size must be in 1..={MAX_STACK_SIZE}, got {size}"
+        )));
+    }
+    Ok(val)
 }
 
 #[cfg(test)]

@@ -318,6 +318,7 @@ impl LiveServerHost {
             match task.callback {
                 TickTaskCallback::Once(cb) => {
                     cb(self);
+                    self.runtime.folia.finish_once_task(id);
                 }
                 TickTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);

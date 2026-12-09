@@ -168,13 +168,21 @@ impl EventBus {
     }
 }
 
+struct DispatchGuard<'a>(&'a mut dyn ServerContext);
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.exit_dispatch();
+    }
+}
+
 pub fn dispatch_event<E: 'static>(ctx: &mut dyn ServerContext, event: &mut E) -> SdkResult<()> {
     ctx.enter_dispatch()?;
-    let handlers = ctx.event_bus().snapshot(TypeId::of::<E>());
+    let guard = DispatchGuard(ctx);
+    let handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
     for handler in handlers {
-        handler(event, ctx);
+        handler(event, guard.0);
     }
-    ctx.exit_dispatch();
     Ok(())
 }
 
@@ -183,19 +191,19 @@ pub fn dispatch_sub_event<E: SubEvent>(
     event: &mut E,
 ) -> SdkResult<()> {
     ctx.enter_dispatch()?;
-    let sub_handlers = ctx.event_bus().snapshot(TypeId::of::<E>());
+    let guard = DispatchGuard(ctx);
+    let sub_handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
     for handler in sub_handlers {
-        handler(event, ctx);
+        handler(event, guard.0);
     }
-    let parent_handlers = ctx.event_bus().snapshot(TypeId::of::<E::Parent>());
+    let parent_handlers = guard.0.event_bus().snapshot(TypeId::of::<E::Parent>());
     if !parent_handlers.is_empty() {
         let mut parent = event.to_parent();
         for handler in parent_handlers {
-            handler(&mut parent, ctx);
+            handler(&mut parent, guard.0);
         }
         event.apply_parent(parent);
     }
-    ctx.exit_dispatch();
     Ok(())
 }
 
