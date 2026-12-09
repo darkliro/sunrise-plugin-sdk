@@ -530,6 +530,38 @@ mod tests {
     }
 
     #[test]
+    fn disabling_a_plugin_keeps_other_plugin_commands_registered() -> SdkResult<()> {
+        let mut manager = PluginManager::new();
+        for name in ["economy", "rogue"] {
+            manager.register(Box::new(
+                RecordingPlugin::new(name, &[], &[], Arc::new(Mutex::new(Vec::new()))).with_hooks(),
+            ))?;
+        }
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+        assert_eq!(host.commands().command_count(), 2);
+
+        manager.disable_plugin("rogue", &mut host)?;
+        assert_eq!(host.commands().command_count(), 1);
+
+        let mut target = LiveServerHost::new();
+        let mut sink = crate::actor::VecMessageSink::new();
+        let actor = crate::actor::CommandActor::console();
+        assert_eq!(
+            host.commands()
+                .dispatch(&actor, &mut target, "/economy", &mut sink),
+            Ok(CommandResult::Ok(None))
+        );
+        assert_eq!(
+            host.commands()
+                .dispatch(&actor, &mut target, "/rogue", &mut sink),
+            Err(SdkError::CommandNotFound("rogue".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn plugin_context_exposes_config_logger_and_data_dir() -> SdkResult<()> {
         struct EnvPlugin {
             meta: PluginMeta,

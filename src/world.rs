@@ -196,6 +196,9 @@ pub struct RayTraceHit {
 
 /// A world view. Entity ids spawned through any world are unique across every world on the
 /// same server, so ids can be used as server-wide keys.
+///
+/// A standalone [`MockWorld`] allocates its own ids, so attaching it to a server renumbers the
+/// entities it already holds. Attach worlds before spawning if you need ids that stay stable.
 pub trait World {
     fn id(&self) -> &WorldId;
     fn get_block(&self, pos: BlockPos) -> BlockState;
@@ -295,6 +298,23 @@ impl MockWorld {
     /// Shares one entity-id allocator with the server's other worlds so ids never collide.
     pub(crate) fn share_entity_ids(&mut self, entity_ids: Arc<AtomicU64>) {
         self.entity_ids = entity_ids;
+    }
+
+    /// Gives every existing entity a fresh id from the shared allocator, keeping uuids and
+    /// dropped-item keys in step; the server calls this when attaching a standalone world.
+    pub(crate) fn renumber_entities(&mut self) {
+        for index in 0..self.entities.len() {
+            let id = self.allocate_entity_id();
+            let entity = &mut self.entities[index];
+            let previous = entity.id;
+            entity.id = id;
+            entity.uuid = EntityUuid::new(u128::from(id.0));
+            if previous != id
+                && let Some(item) = self.dropped_items.remove(&previous.0)
+            {
+                self.dropped_items.insert(id.0, item);
+            }
+        }
     }
 
     pub fn load_chunk(&mut self, chunk: ChunkPos) {
@@ -928,6 +948,111 @@ mod tests {
     fn retiring_one_worlds_entity_keeps_other_worlds_task_running() -> SdkResult<()> {
         assert_eq!(retire_one_world_entity_and_tick("alpha")?, (1, 3));
         assert_eq!(retire_one_world_entity_and_tick("beta")?, (3, 1));
+        Ok(())
+    }
+
+    fn world_seeded_before_attach(world: &WorldId) -> SdkResult<MockWorld> {
+        let mut mock = MockWorld::new(world.clone());
+        mock.spawn_entity(EntitySnapshot::new(
+            1,
+            NamespacedKey::minecraft("zombie")?,
+            Location::at(world.clone(), 0.5, 64.0, 0.5),
+        ));
+        Ok(mock)
+    }
+
+    fn only_entity(
+        host: &crate::live_host::LiveServerHost,
+        world: &WorldId,
+    ) -> SdkResult<EntityId> {
+        host.server()
+            .mock_world(world)
+            .and_then(|mock| mock.entities().into_iter().next())
+            .map(|snapshot| EntityId::new(snapshot.id))
+            .ok_or_else(|| SdkError::PluginError("missing pre-add entity".to_owned()))
+    }
+
+    #[test]
+    fn attaching_worlds_renumbers_preadded_entities_and_keeps_their_tasks_apart() -> SdkResult<()> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use crate::folia::EntityScheduler;
+        use crate::live_host::LiveServerHost;
+        use crate::server::Server;
+
+        let alpha = WorldId::new("alpha")?;
+        let beta = WorldId::new("beta")?;
+        let mut host = LiveServerHost::new();
+        host.server_mut()
+            .add_world(world_seeded_before_attach(&alpha)?);
+        host.server_mut()
+            .add_world(world_seeded_before_attach(&beta)?);
+
+        let alpha_entity = only_entity(&host, &alpha)?;
+        let beta_entity = only_entity(&host, &beta)?;
+        assert_ne!(alpha_entity, beta_entity);
+
+        let alpha_hits = Arc::new(AtomicU32::new(0));
+        let beta_hits = Arc::new(AtomicU32::new(0));
+        for (entity, hits) in [(alpha_entity, &alpha_hits), (beta_entity, &beta_hits)] {
+            let counted = Arc::clone(hits);
+            EntityScheduler::run_at_fixed_rate(
+                &mut host,
+                "demo",
+                entity,
+                1,
+                1,
+                Box::new(move |_ctx, _handle| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }),
+                None,
+            )?;
+        }
+
+        host.tick_folia();
+        let removed = Server::world_mut(host.server_mut(), &alpha)
+            .is_some_and(|world| world.remove_entity(alpha_entity));
+        assert!(removed);
+
+        host.advance_folia(2);
+        assert_eq!(alpha_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(beta_hits.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn attaching_worlds_splits_duplicate_preadded_entity_ids() -> SdkResult<()> {
+        use crate::live_host::LiveServerHost;
+
+        let world_id = WorldId::new("dupes")?;
+        let mut mock = MockWorld::new(world_id.clone());
+        for kind in ["zombie", "skeleton"] {
+            mock.spawn_entity(EntitySnapshot::new(
+                1,
+                NamespacedKey::minecraft(kind)?,
+                Location::at(world_id.clone(), 0.5, 64.0, 0.5),
+            ));
+        }
+
+        let mut host = LiveServerHost::new();
+        host.server_mut().add_world(mock);
+
+        let snapshots = host
+            .server()
+            .mock_world(&world_id)
+            .ok_or_else(|| SdkError::PluginError("missing world".to_owned()))?
+            .entities();
+        assert_eq!(snapshots.len(), 2);
+        assert_ne!(snapshots[0].id, snapshots[1].id);
+        for snapshot in &snapshots {
+            let id = EntityId::new(snapshot.id);
+            let entity = host
+                .server()
+                .mock_world(&world_id)
+                .and_then(|mock| mock.entity(id))
+                .ok_or_else(|| SdkError::PluginError(format!("entity {id} not addressable")))?;
+            assert_eq!(entity.entity_uuid(), EntityUuid::new(u128::from(id.0)));
+        }
         Ok(())
     }
 }

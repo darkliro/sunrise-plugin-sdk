@@ -108,7 +108,11 @@ pub trait ServerContext {
     fn config(&self) -> &dyn ConfigStore;
     fn logger(&self) -> &dyn PluginLogger;
     fn data_dir(&self) -> &Path;
+    /// Submissions are unowned and survive plugin disable; plugins must use
+    /// [`PluginContext::folia_handle`](crate::manager::PluginContext::folia_handle).
     fn folia_handle(&self) -> FoliaSchedulerHandle;
+    /// The host must drive the tick (see `LiveServerHost::tick_scheduler`); a downstream host
+    /// that never ticks leaves registered tasks silent.
     fn scheduler_mut(&mut self) -> &mut dyn DynScheduler;
     fn services(&self) -> &ServiceRegistry;
     fn services_mut(&mut self) -> &mut ServiceRegistry;
@@ -117,6 +121,8 @@ pub trait ServerContext {
     fn ban_list_mut(&mut self) -> &mut BanList;
     fn whitelist_mut(&mut self) -> &mut Whitelist;
     fn operators_mut(&mut self) -> &mut OperatorList;
+    /// Registration is owner-bound; plugins should register through
+    /// [`PluginContext::register_command`](crate::manager::PluginContext::register_command).
     fn commands_mut(&mut self) -> &mut CommandDispatcher;
     fn recipes_mut(&mut self) -> &mut RecipeRegistry;
     fn event_bus(&self) -> &EventBus;
@@ -180,10 +186,14 @@ impl MockServer {
         server
     }
 
+    /// Attaches `world` and renumbers any entity it already holds through the server-wide
+    /// allocator, so ids are unique across worlds. Attach worlds before spawning if you need
+    /// ids that stay stable.
     pub fn add_world(&mut self, mut world: MockWorld) {
         let id = world.id().clone();
         world.share_retired_entities(Arc::clone(&self.retired_entities));
         world.share_entity_ids(Arc::clone(&self.entity_ids));
+        world.renumber_entities();
         self.worlds.insert(id, world);
     }
 

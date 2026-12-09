@@ -206,7 +206,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
         }),
     )?;
 
-    let mut dispatcher = std::mem::take(host.commands_mut());
+    let dispatcher = std::mem::take(host.commands_mut());
     assert_eq!(dispatcher.command_count(), 3);
 
     let alex_actor = player_actor(alex, "Alex", &world_id);
@@ -290,8 +290,8 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
     assert!(host.ban_list().get_ban("Innocent").is_none());
     assert_eq!(host.ban_list().entries.len(), 1);
 
-    assert_eq!(dispatcher.unregister_plugin("admin-tools"), 3);
-    assert_eq!(dispatcher.command_count(), 0);
+    // Only the owning plugin's disable path can unregister, so the commands stay registered.
+    assert_eq!(dispatcher.command_count(), 3);
     Ok(())
 }
 
@@ -300,17 +300,36 @@ fn world_live_entity_mutation_and_removal_through_server_context() -> SdkResult<
     let mut host = LiveServerHost::new();
     let world_id = WorldId::new("overworld")?;
     let mut world = MockWorld::new(world_id.clone());
-    let cow = World::spawn_entity(
+    World::spawn_entity(
         &mut world,
         NamespacedKey::minecraft("cow")?,
         Location::at(world_id.clone(), 4.0, 64.0, 4.0),
     )?;
-    let zombie = World::spawn_entity(
+    World::spawn_entity(
         &mut world,
         NamespacedKey::minecraft("zombie")?,
         Location::at(world_id.clone(), 6.0, 64.0, 6.0),
     )?;
     host.server_mut().add_world(world);
+
+    // The attach renumbers pre-add entities, so the ids are only known afterwards.
+    let (cow, zombie) = {
+        let mock = host
+            .server()
+            .mock_world(&world_id)
+            .ok_or_else(|| plugin_error("world"))?;
+        let id_of = |kind: NamespacedKey| {
+            mock.entities()
+                .into_iter()
+                .find(|snapshot| snapshot.kind == kind)
+                .map(|snapshot| EntityId::new(snapshot.id))
+                .ok_or_else(|| plugin_error("entity"))
+        };
+        (
+            id_of(NamespacedKey::minecraft("cow")?)?,
+            id_of(NamespacedKey::minecraft("zombie")?)?,
+        )
+    };
     let bounds = BoundingBox::new(BlockPos::new(0, 60, 0), BlockPos::new(10, 70, 10));
 
     {

@@ -45,6 +45,34 @@ fn dispatcher_for(
     Ok(std::mem::take(host.commands_mut()))
 }
 
+struct OwnedCommandPlugin {
+    meta: PluginMeta,
+    spec: CommandSpec,
+    reply: &'static str,
+}
+
+impl Plugin for OwnedCommandPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let reply = self.reply;
+        ctx.register_command(
+            self.spec.clone(),
+            Box::new(move |_ctx, _server, _sink| CommandResult::Ok(Some(reply.to_owned()))),
+        )
+    }
+}
+
+fn owned_command(plugin: &str, spec: CommandSpec, reply: &'static str) -> Box<OwnedCommandPlugin> {
+    Box::new(OwnedCommandPlugin {
+        meta: PluginMeta::new(plugin, "1.0.0"),
+        spec,
+        reply,
+    })
+}
+
 #[test]
 fn integer_arguments_reject_non_numeric_and_out_of_range_values() -> SdkResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -190,10 +218,13 @@ fn plugin_cannot_take_over_another_plugins_command_name() -> SdkResult<()> {
 #[test]
 fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkResult<()> {
     let mut host = LiveServerHost::new();
-    host.plugin_context("economy").register_command(
+    let mut manager = PluginManager::new();
+    manager.register(owned_command(
+        "economy",
         CommandSpec::new("pay").alias("p"),
-        Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("paid".to_owned()))),
-    )?;
+        "paid",
+    ))?;
+    manager.enable_all(&mut host)?;
 
     let shadow = expect_plugin_error(host.plugin_context("rogue").register_command(
         CommandSpec::new("steal").alias("p"),
@@ -208,7 +239,7 @@ fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkRe
     assert!(primary_shadow.contains("economy"));
     assert_eq!(host.commands().command_count(), 1);
 
-    assert_eq!(host.commands_mut().unregister_plugin("economy"), 1);
+    manager.disable_plugin("economy", &mut host)?;
     assert_eq!(host.commands().command_count(), 0);
 
     let mut server = LiveServerHost::new();
@@ -240,17 +271,17 @@ fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkRe
 #[test]
 fn plugin_context_owns_commands_by_its_own_name() -> SdkResult<()> {
     let mut host = LiveServerHost::new();
-    host.plugin_context("economy").register_command(
+    let mut manager = PluginManager::new();
+    manager.register(owned_command(
+        "economy",
         CommandSpec::new("pay").alias("p"),
-        Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("paid".to_owned()))),
-    )?;
-    host.plugin_context("rogue").register_command(
-        CommandSpec::new("steal"),
-        Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("stolen".to_owned()))),
-    )?;
+        "paid",
+    ))?;
+    manager.register(owned_command("rogue", CommandSpec::new("steal"), "stolen"))?;
+    manager.enable_all(&mut host)?;
     assert_eq!(host.commands().command_count(), 2);
 
-    assert_eq!(host.commands_mut().unregister_plugin("rogue"), 1);
+    manager.disable_plugin("rogue", &mut host)?;
     assert_eq!(host.commands().command_count(), 1);
 
     let mut server = LiveServerHost::new();

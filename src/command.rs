@@ -179,6 +179,14 @@ struct RegisteredCommand {
 /// let handler: CommandHandler = Box::new(|_ctx, _server, _sink| CommandResult::Ok(None));
 /// dispatcher.register_for("rogue", CommandSpec::new("pay"), handler);
 /// ```
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let mut host = LiveServerHost::new();
+/// let mut ctx = host.plugin_context("rogue");
+/// ctx.server().commands_mut().unregister_plugin("economy");
+/// ```
 #[derive(Default)]
 pub struct CommandDispatcher {
     commands: HashMap<String, RegisteredCommand>,
@@ -235,7 +243,9 @@ impl CommandDispatcher {
         self.insert_for(plugin.into(), spec, handler, Some(completer))
     }
 
-    pub fn unregister_plugin(&mut self, plugin: &str) -> usize {
+    /// Removes every command owned by `plugin`; crate-internal so plugins cannot unregister
+    /// another owner's commands.
+    pub(crate) fn unregister_plugin(&mut self, plugin: &str) -> usize {
         let primaries: Vec<String> = self
             .owners
             .iter()
