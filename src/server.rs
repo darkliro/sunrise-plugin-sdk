@@ -211,6 +211,11 @@ impl MockServer {
         self.folia_handle.clone()
     }
 
+    /// Shares a scheduler queue so `ctx.folia_handle()` submissions are drained by its tick.
+    pub fn set_folia_handle(&mut self, handle: FoliaSchedulerHandle) {
+        self.folia_handle = handle;
+    }
+
     pub fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
         &mut self.scheduler
     }

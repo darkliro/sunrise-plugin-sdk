@@ -53,7 +53,7 @@ pub mod prelude {
     };
     pub use crate::combat::{DamageCause, DamageSource};
     pub use crate::command::{
-        ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandSpec,
+        ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandSpec, TabCompleter,
     };
     pub use crate::component::{Component, DecorationState, NamedColor, TextColor};
     pub use crate::component_json::{from_mc_json, to_mc_json};

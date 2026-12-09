@@ -191,10 +191,13 @@ impl Default for LiveServerHost {
 
 impl LiveServerHost {
     pub fn new() -> Self {
+        let runtime = PluginRuntime::new();
+        let mut server = MockServer::new();
+        server.set_folia_handle(runtime.folia().folia_handle());
         Self {
-            server: MockServer::new(),
+            server,
             feedback: RecordingFeedbackSink::new(),
-            runtime: PluginRuntime::new(),
+            runtime,
         }
     }
 
@@ -311,6 +314,7 @@ impl LiveServerHost {
     }
 
     pub fn tick_folia(&mut self) {
+        let submitted = self.runtime.folia.folia_handle().drain();
         let (now, retired, due_tasks) = self.runtime.folia.drain_due_tick_tasks();
 
         for cb in retired {
@@ -332,6 +336,17 @@ impl LiveServerHost {
                         .finish_tick_task(id, task, now, handle.is_cancelled());
                 }
             }
+        }
+
+        for task in submitted {
+            let id = task.id();
+            if !self.runtime.folia.admits_submitted(&task) {
+                self.runtime.folia.cancel_submitted(id);
+                continue;
+            }
+            self.runtime.folia.begin_submitted(id);
+            task.run(self);
+            self.runtime.folia.finish_once_task(id);
         }
     }
 
@@ -762,8 +777,12 @@ impl ServerContext for LiveServerHost {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
     use crate::event::{EventPriority, dispatch_event};
+    use crate::folia::FoliaTaskTarget;
 
     #[test]
     fn live_server_host_is_object_safe_server_context() -> SdkResult<()> {
@@ -801,6 +820,39 @@ mod tests {
 
         host.tick_folia();
         assert_eq!(host.server().broadcasts().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn context_folia_handle_submissions_from_thread_run_on_next_tick() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let hits = Arc::new(AtomicU32::new(0));
+        let handle = host.folia_handle();
+
+        let submitted = Arc::clone(&hits);
+        let joined = std::thread::spawn(move || {
+            handle.submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_ctx| {
+                    submitted.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        });
+        let id = match joined.join() {
+            Ok(id) => id,
+            Err(_) => panic!("folia submission thread panicked"),
+        };
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(host.folia().folia_handle().pending_len(), 1);
+
+        host.tick_folia();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(host.folia().folia_handle().is_empty());
+
+        host.tick_folia();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(host.folia().task_state(id), None);
         Ok(())
     }
 }

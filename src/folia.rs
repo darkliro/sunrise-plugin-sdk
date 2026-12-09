@@ -569,16 +569,30 @@ impl TestFoliaScheduler {
     fn run_submitted(&mut self, submitted: Vec<PendingFoliaTask>, ctx: &mut dyn ServerContext) {
         for task in submitted {
             let id = task.id();
-            if let FoliaTaskTarget::Entity(entity) = task.target()
-                && self.retired_entities.contains(entity)
-            {
-                self.states.insert(id, TaskExecutionState::Cancelled);
+            if !self.admits_submitted(&task) {
+                self.cancel_submitted(id);
                 continue;
             }
-            self.states.insert(id, TaskExecutionState::Running);
+            self.begin_submitted(id);
             task.run(ctx);
             self.finish_once_task(id);
         }
+    }
+
+    /// Whether a submitted task still targets a live entity, shared with hosts that tick manually.
+    pub(crate) fn admits_submitted(&self, task: &PendingFoliaTask) -> bool {
+        match task.target() {
+            FoliaTaskTarget::Entity(entity) => !self.retired_entities.contains(entity),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn begin_submitted(&mut self, id: FoliaTaskId) {
+        self.states.insert(id, TaskExecutionState::Running);
+    }
+
+    pub(crate) fn cancel_submitted(&mut self, id: FoliaTaskId) {
+        self.states.insert(id, TaskExecutionState::Cancelled);
     }
 
     pub fn advance_with(&mut self, ticks: u64, ctx: &mut dyn ServerContext) {
