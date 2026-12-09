@@ -192,8 +192,10 @@ impl Default for LiveServerHost {
 impl LiveServerHost {
     pub fn new() -> Self {
         let runtime = PluginRuntime::new();
-        let mut server = MockServer::new();
-        server.set_folia_handle(runtime.folia().folia_handle());
+        let server = MockServer::with_folia_handle(
+            runtime.folia().folia_handle(),
+            runtime.folia().retired_entities(),
+        );
         Self {
             server,
             feedback: RecordingFeedbackSink::new(),
@@ -315,6 +317,7 @@ impl LiveServerHost {
 
     pub fn tick_folia(&mut self) {
         let submitted = self.runtime.folia.folia_handle().drain();
+        self.runtime.folia.begin_batch(&submitted);
         let (now, retired, due_tasks) = self.runtime.folia.drain_due_tick_tasks();
 
         for cb in retired {
@@ -322,6 +325,17 @@ impl LiveServerHost {
         }
 
         for (id, mut task) in due_tasks {
+            if self.runtime.folia.is_retired_target(task.target()) {
+                self.runtime.folia.mark_retired_cancelled(id);
+                if let Some(cb) = TestFoliaScheduler::take_retired_callback(task) {
+                    cb(self);
+                }
+                continue;
+            }
+            if self.runtime.folia.is_cancelled_running(id) {
+                self.runtime.folia.clear_task(id);
+                continue;
+            }
             match task.callback {
                 TickTaskCallback::Once(cb) => {
                     cb(self);
@@ -344,10 +358,16 @@ impl LiveServerHost {
                 self.runtime.folia.cancel_submitted(id);
                 continue;
             }
+            if self.runtime.folia.is_cancelled_running(id) {
+                self.runtime.folia.clear_task(id);
+                continue;
+            }
             self.runtime.folia.begin_submitted(id);
             task.run(self);
             self.runtime.folia.finish_once_task(id);
         }
+
+        self.runtime.folia.finish_batch();
     }
 
     pub fn advance_folia(&mut self, ticks: u64) {
@@ -702,6 +722,10 @@ impl ServerContext for LiveServerHost {
         self.server.scheduler_mut()
     }
 
+    fn tick_scheduler(&mut self, now: u64) -> usize {
+        self.server.tick_scheduler(now)
+    }
+
     fn services(&self) -> &ServiceRegistry {
         self.runtime.services()
     }
@@ -783,6 +807,9 @@ mod tests {
     use super::*;
     use crate::event::{EventPriority, dispatch_event};
     use crate::folia::FoliaTaskTarget;
+    use crate::pdc::NamespacedKey;
+    use crate::scheduler::TaskSchedule;
+    use crate::world::MockWorld;
 
     #[test]
     fn live_server_host_is_object_safe_server_context() -> SdkResult<()> {
@@ -854,5 +881,96 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(host.folia().task_state(id), None);
         Ok(())
+    }
+
+    #[test]
+    fn scheduler_tick_runs_registered_tasks_and_cancel_stops_them() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let hits = Arc::new(AtomicU32::new(0));
+
+        let counted = Arc::clone(&hits);
+        let id = {
+            let ctx: &mut dyn ServerContext = &mut host;
+            ctx.scheduler_mut().schedule(
+                "demo",
+                TaskSchedule::Repeating {
+                    delay: 1,
+                    period: 1,
+                },
+                Box::new(move |_handle| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }),
+            )?
+        };
+
+        let ctx: &mut dyn ServerContext = &mut host;
+        assert_eq!(ctx.tick_scheduler(1), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ctx.tick_scheduler(2), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        ctx.scheduler_mut().cancel(id)?;
+        assert_eq!(ctx.tick_scheduler(3), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_entity_retires_its_folia_tasks_without_folia_mut() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let world_id = WorldId::new("overworld")?;
+        host.server_mut()
+            .add_world(MockWorld::new(world_id.clone()));
+
+        let entity = {
+            let world = ServerContext::world_mut(&mut host, &world_id)
+                .ok_or_else(|| SdkError::PluginError("missing world".to_owned()))?;
+            world.spawn_entity(
+                NamespacedKey::minecraft("zombie")?,
+                Location::at(world_id.clone(), 0.5, 64.0, 0.5),
+            )?
+        };
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&hits);
+        EntityScheduler::run_at_fixed_rate(
+            &mut host,
+            "demo",
+            entity,
+            1,
+            1,
+            Box::new(move |_ctx, _handle| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+            None,
+        )?;
+
+        host.tick_folia();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let removed = ServerContext::world_mut(&mut host, &world_id)
+            .is_some_and(|world| world.remove_entity(entity));
+        assert!(removed);
+
+        host.advance_folia(2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn server_folia_handle_submissions_run_on_host_tick() {
+        let mut host = LiveServerHost::new();
+        let hits = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&hits);
+        host.server().folia_handle().submit(
+            FoliaTaskTarget::Global,
+            Box::new(move |_ctx| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        host.tick_folia();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

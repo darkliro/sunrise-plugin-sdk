@@ -345,7 +345,6 @@ mod tests {
 
     use super::*;
     use crate::entity::EntityId;
-    use crate::folia::TaskExecutionState;
     use crate::identity::WorldId;
     use crate::live_host::LiveServerHost;
     use crate::plugin::CommandResult;
@@ -487,10 +486,7 @@ mod tests {
         assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 0);
         assert_eq!(host.commands().command_count(), 0);
         for id in [global_id, region_id, entity_id, async_id] {
-            assert_eq!(
-                host.folia().task_state(id),
-                Some(TaskExecutionState::Cancelled)
-            );
+            assert_eq!(host.folia().task_state(id), None);
         }
         assert!(!host.scheduler_mut().is_scheduled(scheduler_id));
         assert_eq!(manager.state("core"), Some(&PluginState::Disabled));

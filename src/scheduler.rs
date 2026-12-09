@@ -114,7 +114,14 @@ impl TestScheduler {
     }
 
     pub fn tick(&mut self) {
-        self.current_tick = self.current_tick.saturating_add(1);
+        self.tick_at(self.current_tick.saturating_add(1));
+    }
+
+    /// Advances to `now` (never backwards) and runs due tasks, returning how many callbacks ran.
+    pub fn tick_at(&mut self, now: u64) -> usize {
+        if now > self.current_tick {
+            self.current_tick = now;
+        }
         let now = self.current_tick;
 
         let due_ids: Vec<TaskId> = self
@@ -123,6 +130,7 @@ impl TestScheduler {
             .filter_map(|(&id, task)| (task.next_run_tick <= now).then_some(id))
             .collect();
 
+        let mut ran = 0;
         for id in due_ids {
             let Some(mut task) = self.tasks.remove(&id) else {
                 continue;
@@ -130,6 +138,7 @@ impl TestScheduler {
 
             let mut handle = TaskHandle::new(id);
             (task.callback)(&mut handle);
+            ran += 1;
 
             for target_id in handle.drain_cancels() {
                 self.tasks.remove(&target_id);
@@ -142,6 +151,7 @@ impl TestScheduler {
                 self.tasks.insert(id, task);
             }
         }
+        ran
     }
 
     pub fn advance(&mut self, ticks: u64) {

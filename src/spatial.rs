@@ -15,9 +15,9 @@ impl BlockPos {
 
     pub const fn offset(self, dx: i32, dy: i32, dz: i32) -> Self {
         Self {
-            x: self.x + dx,
-            y: self.y + dy,
-            z: self.z + dz,
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
+            z: self.z.saturating_add(dz),
         }
     }
 
@@ -168,6 +168,20 @@ mod tests {
         assert_eq!(BlockPos::default(), BlockPos::new(0, 0, 0));
         let p = BlockPos::new(10, 64, -20);
         assert_eq!(p.offset(5, -4, 20), BlockPos::new(15, 60, 0));
+    }
+
+    #[test]
+    fn block_pos_offset_saturates_at_i32_bounds() {
+        let max = BlockPos::new(i32::MAX, i32::MAX, i32::MIN);
+        assert_eq!(
+            max.offset(1, 10, -1),
+            BlockPos::new(i32::MAX, i32::MAX, i32::MIN)
+        );
+        let min = BlockPos::new(i32::MIN, i32::MIN, i32::MAX);
+        assert_eq!(
+            min.offset(-1, -10, 1),
+            BlockPos::new(i32::MIN, i32::MIN, i32::MAX)
+        );
     }
 
     #[test]

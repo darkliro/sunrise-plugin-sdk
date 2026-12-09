@@ -307,6 +307,27 @@ impl MockPlayer {
         &self.sent_components
     }
 
+    // Inherent accessors keep `Player` and `OfflinePlayer` trait methods unambiguous on `MockPlayer`.
+    pub fn id(&self) -> PlayerId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.online
+    }
+
+    pub fn is_op(&self) -> bool {
+        self.op
+    }
+
+    pub fn set_op(&mut self, op: bool) {
+        self.op = op;
+    }
+
     pub fn kick_reason(&self) -> Option<&Component> {
         self.kick_reason.as_ref()
     }
@@ -694,6 +715,44 @@ impl Player for MockPlayer {
 
     fn send_title(&mut self, title: &Title) {
         self.sent_titles.push(title.clone());
+    }
+}
+
+impl OfflinePlayer for MockPlayer {
+    fn id(&self) -> PlayerId {
+        self.id
+    }
+
+    fn name(&self) -> Option<&str> {
+        Some(&self.name)
+    }
+
+    fn is_online(&self) -> bool {
+        self.online
+    }
+
+    fn is_op(&self) -> bool {
+        self.op
+    }
+
+    fn set_op(&mut self, op: bool) {
+        self.op = op;
+    }
+
+    fn is_banned(&self) -> bool {
+        false
+    }
+
+    fn is_whitelisted(&self) -> bool {
+        false
+    }
+
+    fn first_played_ms(&self) -> u64 {
+        0
+    }
+
+    fn last_seen_ms(&self) -> u64 {
+        0
     }
 }
 

@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
 use crate::command::CommandDispatcher;
 use crate::component::Component;
 use crate::config::{ConfigStore, MemoryConfigStore};
+use crate::entity::EntityId;
 use crate::error::SdkResult;
 use crate::event::EventBus;
 use crate::feedback::FeedbackSink;
@@ -105,6 +107,8 @@ pub trait ServerContext {
     fn data_dir(&self) -> &Path;
     fn folia_handle(&self) -> FoliaSchedulerHandle;
     fn scheduler_mut(&mut self) -> &mut dyn DynScheduler;
+    /// Advances the Bukkit-style scheduler to `now` and runs due tasks.
+    fn tick_scheduler(&mut self, now: u64) -> usize;
     fn services(&self) -> &ServiceRegistry;
     fn services_mut(&mut self) -> &mut ServiceRegistry;
     fn scoreboard(&self) -> &Scoreboard;
@@ -134,6 +138,7 @@ pub struct MockServer {
     logger: RecordingLogger,
     data_dir: PathBuf,
     folia_handle: FoliaSchedulerHandle,
+    retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
     scheduler: TestScheduler,
     broadcasts: Vec<Component>,
 }
@@ -155,13 +160,27 @@ impl MockServer {
             logger: RecordingLogger::new(),
             data_dir: PathBuf::from("plugins"),
             folia_handle: FoliaSchedulerHandle::new(),
+            retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
             scheduler: TestScheduler::new(),
             broadcasts: Vec::new(),
         }
     }
 
-    pub fn add_world(&mut self, world: MockWorld) {
-        self.worlds.insert(world.id().clone(), world);
+    /// Shares the host scheduler queue and retired-entity set; a bare `MockServer` queues submissions that only a host tick drains.
+    pub(crate) fn with_folia_handle(
+        handle: FoliaSchedulerHandle,
+        retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
+    ) -> Self {
+        let mut server = Self::new();
+        server.folia_handle = handle;
+        server.retired_entities = retired_entities;
+        server
+    }
+
+    pub fn add_world(&mut self, mut world: MockWorld) {
+        let id = world.id().clone();
+        world.share_retired_entities(Arc::clone(&self.retired_entities));
+        self.worlds.insert(id, world);
     }
 
     pub fn add_player(&mut self, player: MockPlayer) {
@@ -205,15 +224,25 @@ impl MockServer {
     }
 
     pub fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer> {
-        self.offline_players
+        if let Some(player) = self.offline_players.get(&id) {
+            return Some(player as &dyn OfflinePlayer);
+        }
+        self.players
             .get(&id)
             .map(|player| player as &dyn OfflinePlayer)
     }
 
     pub fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer> {
-        self.offline_players
+        if let Some(player) = self
+            .offline_players
             .values()
             .find(|player| player.name().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        {
+            return Some(player as &dyn OfflinePlayer);
+        }
+        self.players
+            .values()
+            .find(|player| player.name().eq_ignore_ascii_case(name))
             .map(|player| player as &dyn OfflinePlayer)
     }
 
@@ -221,13 +250,12 @@ impl MockServer {
         self.folia_handle.clone()
     }
 
-    /// Shares a scheduler queue so `ctx.folia_handle()` submissions are drained by its tick.
-    pub fn set_folia_handle(&mut self, handle: FoliaSchedulerHandle) {
-        self.folia_handle = handle;
-    }
-
     pub fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
         &mut self.scheduler
+    }
+
+    pub fn tick_scheduler(&mut self, now: u64) -> usize {
+        self.scheduler.tick_at(now)
     }
 
     pub fn broadcasts(&self) -> &[Component] {
@@ -303,6 +331,56 @@ mod tests {
     use crate::item::MaterialId;
     use crate::spatial::{BlockPos, Location};
     use crate::world::BlockState;
+
+    #[test]
+    fn mock_server_shares_injected_folia_queue() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use crate::folia::{FoliaTaskTarget, TestFoliaScheduler};
+
+        let mut sched = TestFoliaScheduler::new();
+        let server = MockServer::with_folia_handle(sched.folia_handle(), sched.retired_entities());
+        let hits = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&hits);
+        server.folia_handle().submit(
+            FoliaTaskTarget::Global,
+            Box::new(move |_ctx| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let mut host = crate::live_host::LiveServerHost::new();
+        sched.tick_with(&mut host);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offline_lookup_falls_back_to_online_players() -> SdkResult<()> {
+        let mut server = MockServer::new();
+        let world = WorldId::new("overworld")?;
+        let carol = PlayerId::new(9);
+        server.add_player(MockPlayer::new(
+            carol,
+            "Carol",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+
+        assert_eq!(
+            server.offline_player_by_name("carol").map(|p| p.id()),
+            Some(carol)
+        );
+        assert_eq!(
+            server.offline_player(carol).map(|p| (p.id(), p.name())),
+            Some((carol, Some("Carol")))
+        );
+        assert_eq!(
+            server
+                .offline_player_by_name("Carol")
+                .map(|p| p.is_online()),
+            Some(true)
+        );
+        Ok(())
+    }
 
     #[test]
     fn mock_server_worlds_and_players() -> SdkResult<()> {

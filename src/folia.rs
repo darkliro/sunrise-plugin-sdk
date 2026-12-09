@@ -97,7 +97,7 @@ impl PendingFoliaTask {
 }
 
 struct FoliaHandleInner {
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     queue: Mutex<VecDeque<PendingFoliaTask>>,
 }
 
@@ -117,9 +117,13 @@ impl Default for FoliaSchedulerHandle {
 
 impl FoliaSchedulerHandle {
     pub fn new() -> Self {
+        Self::with_id_source(Arc::new(AtomicU64::new(1)))
+    }
+
+    fn with_id_source(next_id: Arc<AtomicU64>) -> Self {
         Self {
             inner: Arc::new(FoliaHandleInner {
-                next_id: AtomicU64::new(1),
+                next_id,
                 queue: Mutex::new(VecDeque::new()),
             }),
         }
@@ -130,6 +134,14 @@ impl FoliaSchedulerHandle {
         let mut queue = lock_queue(&self.inner.queue);
         queue.push_back(PendingFoliaTask { id, target, task });
         id
+    }
+
+    /// Withdraws a submission that has not been drained yet, returning whether it was queued.
+    pub fn cancel(&self, id: FoliaTaskId) -> bool {
+        let mut queue = lock_queue(&self.inner.queue);
+        let before = queue.len();
+        queue.retain(|task| task.id != id);
+        queue.len() != before
     }
 
     pub fn pending_len(&self) -> usize {
@@ -306,7 +318,7 @@ enum AsyncTaskCallback {
     Repeating(AsyncRepeatingTask),
 }
 
-enum TickTaskTarget {
+pub(crate) enum TickTaskTarget {
     Global,
     Region {
         _world: WorldId,
@@ -326,6 +338,12 @@ pub(crate) struct TickTask {
     pub(crate) callback: TickTaskCallback,
 }
 
+impl TickTask {
+    pub(crate) const fn target(&self) -> &TickTaskTarget {
+        &self.target
+    }
+}
+
 struct AsyncTask {
     plugin: String,
     next_run_at: Duration,
@@ -335,13 +353,14 @@ struct AsyncTask {
 
 pub struct TestFoliaScheduler {
     handle: FoliaSchedulerHandle,
+    next_id: Arc<AtomicU64>,
     current_tick: u64,
     async_clock: Duration,
-    next_id: u64,
     tick_tasks: BTreeMap<FoliaTaskId, TickTask>,
     async_tasks: BTreeMap<FoliaTaskId, AsyncTask>,
     states: BTreeMap<FoliaTaskId, TaskExecutionState>,
-    retired_entities: BTreeSet<EntityId>,
+    running: BTreeSet<FoliaTaskId>,
+    retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
     pending_retired: Vec<OnceTask>,
 }
 
@@ -353,15 +372,17 @@ impl Default for TestFoliaScheduler {
 
 impl TestFoliaScheduler {
     pub fn new() -> Self {
+        let next_id = Arc::new(AtomicU64::new(1));
         Self {
-            handle: FoliaSchedulerHandle::new(),
+            handle: FoliaSchedulerHandle::with_id_source(Arc::clone(&next_id)),
+            next_id,
             current_tick: 0,
             async_clock: Duration::ZERO,
-            next_id: 1,
             tick_tasks: BTreeMap::new(),
             async_tasks: BTreeMap::new(),
             states: BTreeMap::new(),
-            retired_entities: BTreeSet::new(),
+            running: BTreeSet::new(),
+            retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
             pending_retired: Vec::new(),
         }
     }
@@ -375,6 +396,21 @@ impl TestFoliaScheduler {
         self.handle.clone()
     }
 
+    pub(crate) fn retired_entities(&self) -> Arc<Mutex<BTreeSet<EntityId>>> {
+        Arc::clone(&self.retired_entities)
+    }
+
+    fn lock_retired(&self) -> std::sync::MutexGuard<'_, BTreeSet<EntityId>> {
+        match self.retired_entities.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn is_retired(&self, entity: EntityId) -> bool {
+        self.lock_retired().contains(&entity)
+    }
+
     pub const fn elapsed_async(&self) -> Duration {
         self.async_clock
     }
@@ -384,9 +420,7 @@ impl TestFoliaScheduler {
     }
 
     fn alloc_id(&mut self) -> FoliaTaskId {
-        let id = FoliaTaskId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        id
+        FoliaTaskId(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn schedule_tick_task(
@@ -399,7 +433,7 @@ impl TestFoliaScheduler {
     ) -> FoliaTaskId {
         let id = self.alloc_id();
         if let TickTaskTarget::Entity { entity, retired } = target {
-            if self.retired_entities.contains(&entity) {
+            if self.is_retired(entity) {
                 self.states.insert(id, TaskExecutionState::Cancelled);
                 if let Some(cb) = retired {
                     self.pending_retired.push(cb);
@@ -456,11 +490,19 @@ impl TestFoliaScheduler {
     fn cancel_any(&mut self, id: FoliaTaskId) -> SdkResult<()> {
         let removed_tick = self.tick_tasks.remove(&id).is_some();
         let removed_async = self.async_tasks.remove(&id).is_some();
-        if !removed_tick && !removed_async {
-            return Err(SdkError::TaskNotFound(id.0));
+        if removed_tick || removed_async {
+            self.states.remove(&id);
+            self.running.remove(&id);
+            return Ok(());
         }
-        self.states.insert(id, TaskExecutionState::Cancelled);
-        Ok(())
+        if self.running.contains(&id) {
+            self.states.insert(id, TaskExecutionState::CancelledRunning);
+            return Ok(());
+        }
+        if self.handle.cancel(id) {
+            return Ok(());
+        }
+        Err(SdkError::TaskNotFound(id.0))
     }
 
     fn cancel_plugin_tick(&mut self, plugin: &str) -> usize {
@@ -471,7 +513,8 @@ impl TestFoliaScheduler {
             .collect();
         for &id in &ids {
             self.tick_tasks.remove(&id);
-            self.states.insert(id, TaskExecutionState::Cancelled);
+            self.states.remove(&id);
+            self.running.remove(&id);
         }
         ids.len()
     }
@@ -484,7 +527,8 @@ impl TestFoliaScheduler {
             .collect();
         for &id in &ids {
             self.async_tasks.remove(&id);
-            self.states.insert(id, TaskExecutionState::Cancelled);
+            self.states.remove(&id);
+            self.running.remove(&id);
         }
         ids.len()
     }
@@ -506,14 +550,58 @@ impl TestFoliaScheduler {
         for id in due_ids {
             if let Some(task) = self.tick_tasks.remove(&id) {
                 self.states.insert(id, TaskExecutionState::Running);
+                self.running.insert(id);
                 due_tasks.push((id, task));
             }
         }
         (now, retired, due_tasks)
     }
 
+    /// Marks every submission drained for this batch as in flight so it can be cancelled.
+    pub(crate) fn begin_batch(&mut self, submitted: &[PendingFoliaTask]) {
+        for task in submitted {
+            self.running.insert(task.id());
+        }
+    }
+
+    pub(crate) fn is_cancelled_running(&self, id: FoliaTaskId) -> bool {
+        matches!(
+            self.states.get(&id),
+            Some(TaskExecutionState::CancelledRunning)
+        )
+    }
+
+    pub(crate) fn is_retired_target(&self, target: &TickTaskTarget) -> bool {
+        match target {
+            TickTaskTarget::Entity { entity, .. } => self.is_retired(*entity),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn mark_retired_cancelled(&mut self, id: FoliaTaskId) {
+        self.states.insert(id, TaskExecutionState::Cancelled);
+        self.running.remove(&id);
+    }
+
+    pub(crate) fn clear_task(&mut self, id: FoliaTaskId) {
+        self.states.remove(&id);
+        self.running.remove(&id);
+    }
+
+    pub(crate) fn finish_batch(&mut self) {
+        for id in std::mem::take(&mut self.running) {
+            if matches!(
+                self.states.get(&id),
+                Some(TaskExecutionState::Running | TaskExecutionState::CancelledRunning)
+            ) {
+                self.states.remove(&id);
+            }
+        }
+    }
+
     pub(crate) fn finish_once_task(&mut self, id: FoliaTaskId) {
         self.states.remove(&id);
+        self.running.remove(&id);
     }
 
     pub(crate) fn finish_tick_task(
@@ -523,12 +611,23 @@ impl TestFoliaScheduler {
         now: u64,
         cancelled: bool,
     ) {
+        self.running.remove(&id);
         let externally_cancelled = matches!(
             self.states.get(&id),
             Some(TaskExecutionState::Cancelled | TaskExecutionState::CancelledRunning)
         );
         if cancelled || externally_cancelled {
+            self.states.remove(&id);
+            return;
+        }
+        if self.is_retired_target(&task.target) {
             self.states.insert(id, TaskExecutionState::Cancelled);
+            if let TickTaskTarget::Entity {
+                retired: Some(cb), ..
+            } = task.target
+            {
+                self.pending_retired.push(cb);
+            }
             return;
         }
         if let Some(period) = task.period {
@@ -540,8 +639,16 @@ impl TestFoliaScheduler {
         }
     }
 
+    pub(crate) fn take_retired_callback(task: TickTask) -> Option<OnceTask> {
+        match task.target {
+            TickTaskTarget::Entity { retired, .. } => retired,
+            _ => None,
+        }
+    }
+
     pub fn tick_with(&mut self, ctx: &mut dyn ServerContext) {
         let submitted = self.handle.drain();
+        self.begin_batch(&submitted);
         let (now, retired, due_tasks) = self.drain_due_tick_tasks();
 
         for cb in retired {
@@ -549,6 +656,17 @@ impl TestFoliaScheduler {
         }
 
         for (id, mut task) in due_tasks {
+            if self.is_retired_target(task.target()) {
+                self.mark_retired_cancelled(id);
+                if let Some(cb) = Self::take_retired_callback(task) {
+                    cb(ctx);
+                }
+                continue;
+            }
+            if self.is_cancelled_running(id) {
+                self.clear_task(id);
+                continue;
+            }
             match task.callback {
                 TickTaskCallback::Once(cb) => {
                     cb(ctx);
@@ -564,6 +682,7 @@ impl TestFoliaScheduler {
         }
 
         self.run_submitted(submitted, ctx);
+        self.finish_batch();
     }
 
     fn run_submitted(&mut self, submitted: Vec<PendingFoliaTask>, ctx: &mut dyn ServerContext) {
@@ -571,6 +690,10 @@ impl TestFoliaScheduler {
             let id = task.id();
             if !self.admits_submitted(&task) {
                 self.cancel_submitted(id);
+                continue;
+            }
+            if self.is_cancelled_running(id) {
+                self.clear_task(id);
                 continue;
             }
             self.begin_submitted(id);
@@ -582,7 +705,7 @@ impl TestFoliaScheduler {
     /// Whether a submitted task still targets a live entity, shared with hosts that tick manually.
     pub(crate) fn admits_submitted(&self, task: &PendingFoliaTask) -> bool {
         match task.target() {
-            FoliaTaskTarget::Entity(entity) => !self.retired_entities.contains(entity),
+            FoliaTaskTarget::Entity(entity) => !self.is_retired(*entity),
             _ => true,
         }
     }
@@ -592,7 +715,7 @@ impl TestFoliaScheduler {
     }
 
     pub(crate) fn cancel_submitted(&mut self, id: FoliaTaskId) {
-        self.states.insert(id, TaskExecutionState::Cancelled);
+        self.mark_retired_cancelled(id);
     }
 
     pub fn advance_with(&mut self, ticks: u64, ctx: &mut dyn ServerContext) {
@@ -619,6 +742,7 @@ impl TestFoliaScheduler {
                 continue;
             };
             self.states.insert(id, TaskExecutionState::Running);
+            self.running.insert(id);
             match task.callback {
                 AsyncTaskCallback::Once(cb) => {
                     cb(&self.handle);
@@ -627,17 +751,18 @@ impl TestFoliaScheduler {
                 AsyncTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
                     cb(&mut handle, &self.handle);
-                    if handle.is_cancelled() {
-                        self.states.insert(id, TaskExecutionState::Cancelled);
+                    if handle.is_cancelled() || self.is_cancelled_running(id) {
+                        self.clear_task(id);
                     } else if let Some(next_run) =
                         task.period.and_then(|period| run_at.checked_add(period))
                     {
                         task.callback = AsyncTaskCallback::Repeating(cb);
                         task.next_run_at = next_run;
+                        self.running.remove(&id);
                         self.states.insert(id, TaskExecutionState::Idle);
                         self.async_tasks.insert(id, task);
                     } else {
-                        self.states.remove(&id);
+                        self.clear_task(id);
                     }
                 }
             }
@@ -646,7 +771,7 @@ impl TestFoliaScheduler {
     }
 
     pub fn retire_entity(&mut self, entity: EntityId) -> usize {
-        self.retired_entities.insert(entity);
+        self.lock_retired().insert(entity);
         let entity_ids: Vec<FoliaTaskId> = self
             .tick_tasks
             .iter()
@@ -660,6 +785,7 @@ impl TestFoliaScheduler {
         for id in entity_ids {
             if let Some(task) = self.tick_tasks.remove(&id) {
                 self.states.insert(id, TaskExecutionState::Cancelled);
+                self.running.remove(&id);
                 if let TickTaskTarget::Entity {
                     retired: Some(cb), ..
                 } = task.target
@@ -947,10 +1073,7 @@ mod tests {
 
         sched.advance_with(10, &mut host);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            sched.task_state(rep_id),
-            Some(TaskExecutionState::Cancelled)
-        );
+        assert_eq!(sched.task_state(rep_id), None);
         assert_eq!(host.server().broadcasts().len(), 1);
         Ok(())
     }
@@ -1007,7 +1130,7 @@ mod tests {
 
         sched.advance_async(Duration::from_millis(100));
         assert_eq!(ticks.load(Ordering::SeqCst), 2);
-        assert_eq!(sched.task_state(id), Some(TaskExecutionState::Cancelled));
+        assert_eq!(sched.task_state(id), None);
         Ok(())
     }
 
@@ -1199,5 +1322,113 @@ mod tests {
         sched.tick_with(&mut host);
         assert_eq!(second.load(Ordering::SeqCst), 1);
         assert!(handle.is_empty());
+    }
+
+    #[test]
+    fn submitted_and_scheduled_ids_share_one_namespace() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let submitted_hits = Arc::new(AtomicU32::new(0));
+        let scheduled_hits = Arc::new(AtomicU32::new(0));
+        let handle = sched.folia_handle();
+
+        let hits = Arc::clone(&submitted_hits);
+        let submitted = handle.submit(
+            FoliaTaskTarget::Global,
+            Box::new(move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let hits = Arc::clone(&scheduled_hits);
+        let scheduled = GlobalRegionScheduler::run_at_fixed_rate(
+            &mut sched,
+            "demo",
+            1,
+            1,
+            Box::new(move |_ctx, _handle| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+
+        assert_ne!(submitted, scheduled);
+        assert_eq!(GlobalRegionScheduler::cancel(&mut sched, submitted), Ok(()));
+        assert_eq!(handle.pending_len(), 0);
+
+        sched.advance_with(3, &mut host);
+        assert_eq!(submitted_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(scheduled_hits.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_cancelled_in_same_tick_batch_never_runs_or_reschedules() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let b_hits = Arc::new(AtomicU32::new(0));
+        let b_slot = Arc::new(Mutex::new(None));
+
+        let slot = Arc::clone(&b_slot);
+        GlobalRegionScheduler::run(
+            &mut host,
+            "demo",
+            Box::new(move |ctx| {
+                let target = slot.lock().ok().and_then(|slot| *slot);
+                if let Some(id) = target {
+                    assert_eq!(
+                        GlobalRegionScheduler::cancel(ctx.global_scheduler_mut(), id),
+                        Ok(())
+                    );
+                }
+            }),
+        )?;
+
+        let hits = Arc::clone(&b_hits);
+        let b_id = GlobalRegionScheduler::run_at_fixed_rate(
+            &mut host,
+            "demo",
+            1,
+            1,
+            Box::new(move |_ctx, _handle| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        if let Ok(mut slot) = b_slot.lock() {
+            *slot = Some(b_id);
+        }
+
+        host.tick_folia();
+        assert_eq!(b_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(host.folia().task_state(b_id), None);
+
+        host.tick_folia();
+        assert_eq!(b_hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_tasks_leave_no_state_behind() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        for _ in 0..64 {
+            let id = GlobalRegionScheduler::run_at_fixed_rate(
+                &mut sched,
+                "demo",
+                1,
+                1,
+                Box::new(|_ctx, _handle| {}),
+            )?;
+            assert_eq!(GlobalRegionScheduler::cancel(&mut sched, id), Ok(()));
+            assert_eq!(sched.task_state(id), None);
+        }
+        for _ in 0..64 {
+            let id = AsyncScheduler::run_delayed(
+                &mut sched,
+                "demo",
+                Duration::from_millis(1),
+                Box::new(|_handle: &FoliaSchedulerHandle| {}),
+            )?;
+            assert_eq!(AsyncScheduler::cancel(&mut sched, id), Ok(()));
+            assert_eq!(sched.task_state(id), None);
+        }
+        Ok(())
     }
 }

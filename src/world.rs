@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use crate::component::Component;
 use crate::entity::{Entity, EntityId, EntityUuid, LivingEntity};
@@ -11,6 +12,8 @@ use crate::item::{ItemStack, MaterialId};
 use crate::pdc::{NamespacedKey, PersistentDataContainer};
 use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use crate::world_services::BoundingBox;
+
+const MAX_RAY_TRACE_DISTANCE: f64 = 512.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -254,6 +257,7 @@ pub struct MockWorld {
     biomes: BTreeMap<(i32, i32, i32), NamespacedKey>,
     block_entities: BTreeMap<(i32, i32, i32), PersistentDataContainer>,
     dropped_items: BTreeMap<u64, ItemStack>,
+    retired_entities: Option<Arc<Mutex<BTreeSet<EntityId>>>>,
 }
 
 impl MockWorld {
@@ -274,7 +278,15 @@ impl MockWorld {
             biomes: BTreeMap::new(),
             block_entities: BTreeMap::new(),
             dropped_items: BTreeMap::new(),
+            retired_entities: None,
         }
+    }
+
+    pub(crate) fn share_retired_entities(
+        &mut self,
+        retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
+    ) {
+        self.retired_entities = Some(retired_entities);
     }
 
     pub fn load_chunk(&mut self, chunk: ChunkPos) {
@@ -475,6 +487,7 @@ impl World for MockWorld {
         if !max_distance.is_finite() || max_distance < 0.0 {
             return None;
         }
+        let max_distance = max_distance.min(MAX_RAY_TRACE_DISTANCE);
         if !start.x.is_finite()
             || !start.y.is_finite()
             || !start.z.is_finite()
@@ -561,6 +574,16 @@ impl World for MockWorld {
             return false;
         }
         self.dropped_items.remove(&id.0);
+        if let Some(retired) = &self.retired_entities {
+            match retired.lock() {
+                Ok(mut retired) => {
+                    retired.insert(id);
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().insert(id);
+                }
+            }
+        }
         true
     }
 }
@@ -810,6 +833,25 @@ mod tests {
                 .ray_trace_blocks(start, Vec3::new(1.0, 0.0, 0.0), -1.0)
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ray_trace_caps_huge_max_distance() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let start = Location::at(world_id.clone(), 0.5, 64.5, 0.5);
+        let direction = Vec3::new(1.0, 0.0, 0.0);
+        let mut world = MockWorld::new(world_id);
+
+        assert!(
+            world
+                .ray_trace_blocks(start.clone(), direction, f64::MAX)
+                .is_none()
+        );
+
+        let stone = BlockState::new(MaterialId::minecraft("stone")?);
+        world.set_block(BlockPos::new(500, 64, 0), stone)?;
+        assert!(world.ray_trace_blocks(start, direction, f64::MAX).is_some());
         Ok(())
     }
 }
