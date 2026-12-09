@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entity::EntityId;
+use crate::component::Component;
+use crate::entity::{Entity, EntityId, EntityUuid, LivingEntity};
 use crate::environment::{
     Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
 };
@@ -53,6 +54,134 @@ impl EntitySnapshot {
     }
 }
 
+#[derive(Clone, Debug)]
+struct MockEntity {
+    id: EntityId,
+    uuid: EntityUuid,
+    kind: NamespacedKey,
+    location: Location,
+    velocity: Vec3,
+    dead: bool,
+    health: f64,
+    max_health: f64,
+    ai_enabled: bool,
+    pdc: PersistentDataContainer,
+    custom_name: Option<Component>,
+}
+
+impl MockEntity {
+    fn from_snapshot(snapshot: EntitySnapshot) -> Self {
+        Self {
+            id: EntityId::new(snapshot.id),
+            uuid: EntityUuid::new(u128::from(snapshot.id)),
+            kind: snapshot.kind,
+            location: snapshot.location,
+            velocity: Vec3::default(),
+            dead: false,
+            health: 20.0,
+            max_health: 20.0,
+            ai_enabled: true,
+            pdc: PersistentDataContainer::new(),
+            custom_name: None,
+        }
+    }
+
+    fn snapshot(&self) -> EntitySnapshot {
+        EntitySnapshot::new(self.id.as_u64(), self.kind.clone(), self.location.clone())
+    }
+}
+
+impl Entity for MockEntity {
+    fn entity_id(&self) -> EntityId {
+        self.id
+    }
+
+    fn entity_uuid(&self) -> EntityUuid {
+        self.uuid
+    }
+
+    fn kind(&self) -> &NamespacedKey {
+        &self.kind
+    }
+
+    fn location(&self) -> Location {
+        self.location.clone()
+    }
+
+    fn velocity(&self) -> Vec3 {
+        self.velocity
+    }
+
+    fn set_velocity(&mut self, velocity: Vec3) -> SdkResult<()> {
+        self.velocity = velocity;
+        Ok(())
+    }
+
+    fn teleport(&mut self, dest: Location) -> SdkResult<()> {
+        self.location = dest;
+        Ok(())
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    fn remove(&mut self) {
+        self.dead = true;
+    }
+
+    fn is_on_ground(&self) -> bool {
+        true
+    }
+
+    fn fire_ticks(&self) -> i32 {
+        0
+    }
+
+    fn freeze_ticks(&self) -> i32 {
+        0
+    }
+
+    fn custom_name(&self) -> Option<&Component> {
+        self.custom_name.as_ref()
+    }
+
+    fn pdc(&self) -> &PersistentDataContainer {
+        &self.pdc
+    }
+}
+
+impl LivingEntity for MockEntity {
+    fn health(&self) -> f64 {
+        self.health
+    }
+
+    fn max_health(&self) -> f64 {
+        self.max_health
+    }
+
+    fn damage(&mut self, amount: f64) -> SdkResult<()> {
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(SdkError::InvalidArgument(format!(
+                "invalid damage amount: {amount}"
+            )));
+        }
+        self.health = (self.health - amount).max(0.0);
+        if self.health == 0.0 {
+            self.dead = true;
+        }
+        Ok(())
+    }
+
+    fn ai_enabled(&self) -> bool {
+        self.ai_enabled
+    }
+
+    fn set_ai_enabled(&mut self, enabled: bool) {
+        self.ai_enabled = enabled;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RayTraceHit {
@@ -101,6 +230,11 @@ pub trait World {
     ) -> Option<RayTraceHit>;
     fn block_entity(&self, pos: BlockPos) -> Option<&PersistentDataContainer>;
     fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut PersistentDataContainer>;
+
+    fn entity(&self, id: EntityId) -> Option<&dyn Entity>;
+    fn entity_mut(&mut self, id: EntityId) -> Option<&mut dyn Entity>;
+    fn living_entity_mut(&mut self, id: EntityId) -> Option<&mut dyn LivingEntity>;
+    fn remove_entity(&mut self, id: EntityId) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +242,7 @@ pub struct MockWorld {
     id: WorldId,
     blocks: BTreeMap<(i32, i32, i32), BlockState>,
     loaded_chunks: BTreeSet<(i32, i32)>,
-    entities: Vec<EntitySnapshot>,
+    entities: Vec<MockEntity>,
     next_entity_id: u64,
     environment: Environment,
     difficulty: Difficulty,
@@ -155,11 +289,11 @@ impl MockWorld {
         if entity.id >= self.next_entity_id {
             self.next_entity_id = entity.id.saturating_add(1);
         }
-        self.entities.push(entity);
+        self.entities.push(MockEntity::from_snapshot(entity));
     }
 
-    pub fn entities(&self) -> &[EntitySnapshot] {
-        &self.entities
+    pub fn entities(&self) -> Vec<EntitySnapshot> {
+        self.entities.iter().map(MockEntity::snapshot).collect()
     }
 
     pub fn set_environment(&mut self, environment: Environment) {
@@ -228,7 +362,7 @@ impl World for MockWorld {
         self.entities
             .iter()
             .filter(|entity| bounds.contains(entity.location.block_pos()))
-            .cloned()
+            .map(MockEntity::snapshot)
             .collect()
     }
 
@@ -290,7 +424,11 @@ impl World for MockWorld {
     fn spawn_entity(&mut self, kind: NamespacedKey, location: Location) -> SdkResult<EntityId> {
         let entity_id = self.allocate_entity_id();
         self.entities
-            .push(EntitySnapshot::new(entity_id.0, kind, location));
+            .push(MockEntity::from_snapshot(EntitySnapshot::new(
+                entity_id.0,
+                kind,
+                location,
+            )));
         Ok(entity_id)
     }
 
@@ -394,6 +532,37 @@ impl World for MockWorld {
     fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut PersistentDataContainer> {
         self.block_entities.get_mut(&(pos.x, pos.y, pos.z))
     }
+
+    fn entity(&self, id: EntityId) -> Option<&dyn Entity> {
+        self.entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .map(|entity| entity as &dyn Entity)
+    }
+
+    fn entity_mut(&mut self, id: EntityId) -> Option<&mut dyn Entity> {
+        self.entities
+            .iter_mut()
+            .find(|entity| entity.id == id)
+            .map(|entity| entity as &mut dyn Entity)
+    }
+
+    fn living_entity_mut(&mut self, id: EntityId) -> Option<&mut dyn LivingEntity> {
+        self.entities
+            .iter_mut()
+            .find(|entity| entity.id == id)
+            .map(|entity| entity as &mut dyn LivingEntity)
+    }
+
+    fn remove_entity(&mut self, id: EntityId) -> bool {
+        let before = self.entities.len();
+        self.entities.retain(|entity| entity.id != id);
+        if self.entities.len() == before {
+            return false;
+        }
+        self.dropped_items.remove(&id.0);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +636,53 @@ mod tests {
         let bounds = BoundingBox::new(BlockPos::new(0, 60, 0), BlockPos::new(10, 70, 10));
         let found = world.entities_in_box(&bounds);
         assert_eq!(found, vec![inside]);
+        Ok(())
+    }
+
+    #[test]
+    fn mock_world_live_entity_access_and_removal() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let mut world = MockWorld::new(world_id.clone());
+        let location = Location::at(world_id.clone(), 5.5, 64.0, 5.5);
+        let zombie_id =
+            World::spawn_entity(&mut world, NamespacedKey::minecraft("zombie")?, location)?;
+        let bounds = BoundingBox::new(BlockPos::new(0, 60, 0), BlockPos::new(10, 70, 10));
+
+        let Some(living) = world.living_entity_mut(zombie_id) else {
+            return Err(SdkError::PluginError("expected living entity".to_owned()));
+        };
+        living.damage(5.0)?;
+        assert_eq!(living.health(), 15.0);
+        assert_eq!(
+            world.living_entity_mut(zombie_id).map(|e| e.health()),
+            Some(15.0)
+        );
+
+        let Some(entity) = world.entity_mut(zombie_id) else {
+            return Err(SdkError::PluginError("expected entity".to_owned()));
+        };
+        entity.teleport(Location::at(world_id.clone(), 50.0, 64.0, 50.0))?;
+        assert!(world.entities_in_box(&bounds).is_empty());
+
+        let Some(entity) = world.entity_mut(zombie_id) else {
+            return Err(SdkError::PluginError("expected entity".to_owned()));
+        };
+        entity.teleport(Location::at(world_id, 5.5, 64.0, 5.5))?;
+        assert_eq!(world.entities_in_box(&bounds).len(), 1);
+        assert_eq!(
+            world.entity(zombie_id).map(|e| e.entity_id()),
+            Some(zombie_id)
+        );
+
+        let unknown = EntityId::new(999);
+        assert!(world.entity(unknown).is_none());
+        assert!(world.entity_mut(unknown).is_none());
+        assert!(world.living_entity_mut(unknown).is_none());
+
+        assert!(world.remove_entity(zombie_id));
+        assert!(!world.remove_entity(zombie_id));
+        assert!(world.entity(zombie_id).is_none());
+        assert!(world.entities_in_box(&bounds).is_empty());
         Ok(())
     }
 
