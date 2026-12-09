@@ -57,7 +57,7 @@ fn oracle_event_priority_strict_order_and_slots() {
         assert!(pair[0] < pair[1]);
     }
 
-    let mut bus = EventBus::new();
+    let mut host = LiveServerHost::new();
     let registrations = [
         ("h_monitor", EventPriority::Monitor),
         ("h_normal", EventPriority::Normal),
@@ -67,13 +67,18 @@ fn oracle_event_priority_strict_order_and_slots() {
         ("h_high", EventPriority::High),
     ];
     for (id, priority) in registrations {
-        bus.subscribe_cancellable("oracle", priority, false, move |ev: &mut SampleEvent| {
-            ev.trace.push(id.to_string());
-        });
+        host.event_bus_mut().subscribe_cancellable(
+            "oracle",
+            priority,
+            false,
+            move |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
+                ev.trace.push(id.to_string());
+            },
+        );
     }
 
     let mut event = SampleEvent::default();
-    bus.dispatch(&mut event);
+    let _ = dispatch_event(&mut host, &mut event);
     assert_eq!(
         event.trace,
         vec![
@@ -90,92 +95,92 @@ fn oracle_event_priority_strict_order_and_slots() {
 
 #[test]
 fn oracle_event_priority_ignore_cancelled_and_uncancel() {
-    let mut bus = EventBus::new();
-    bus.subscribe_cancellable(
+    let mut host = LiveServerHost::new();
+    host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Lowest,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.set_cancelled(true);
             ev.trace.push("h_cancel".to_string());
         },
     );
-    bus.subscribe_cancellable(
+    host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Normal,
         true,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_skip".to_string());
         },
     );
-    bus.subscribe_cancellable(
+    host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::High,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_observe".to_string());
         },
     );
-    bus.subscribe_cancellable(
+    host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Monitor,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_monitor".to_string());
         },
     );
 
     let mut event = SampleEvent::default();
-    bus.dispatch(&mut event);
+    let _ = dispatch_event(&mut host, &mut event);
     assert_eq!(event.trace, vec!["h_cancel", "h_observe", "h_monitor"]);
     assert!(event.is_cancelled());
 
-    let mut uncancel_bus = EventBus::new();
-    uncancel_bus.subscribe_cancellable(
+    let mut uncancel_host = LiveServerHost::new();
+    uncancel_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Lowest,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.set_cancelled(true);
             ev.trace.push("h_cancel".to_string());
         },
     );
-    uncancel_bus.subscribe_cancellable(
+    uncancel_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Low,
         true,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_skipped_while_cancelled".to_string());
         },
     );
-    uncancel_bus.subscribe_cancellable(
+    uncancel_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Normal,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.set_cancelled(false);
             ev.trace.push("h_uncancel".to_string());
         },
     );
-    uncancel_bus.subscribe_cancellable(
+    uncancel_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::High,
         true,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_runs_after_uncancel".to_string());
         },
     );
-    uncancel_bus.subscribe_cancellable(
+    uncancel_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Monitor,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_monitor".to_string());
         },
     );
 
     let mut uncancel_event = SampleEvent::default();
-    uncancel_bus.dispatch(&mut uncancel_event);
+    let _ = dispatch_event(&mut uncancel_host, &mut uncancel_event);
     assert_eq!(
         uncancel_event.trace,
         vec![
@@ -187,35 +192,35 @@ fn oracle_event_priority_ignore_cancelled_and_uncancel() {
     );
     assert!(!uncancel_event.is_cancelled());
 
-    let mut monitor_bus = EventBus::new();
-    monitor_bus.subscribe_cancellable(
+    let mut monitor_host = LiveServerHost::new();
+    monitor_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Normal,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.set_cancelled(true);
             ev.trace.push("h_cancel".to_string());
         },
     );
-    monitor_bus.subscribe_cancellable(
+    monitor_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Monitor,
         true,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_monitor_ignore".to_string());
         },
     );
-    monitor_bus.subscribe_cancellable(
+    monitor_host.event_bus_mut().subscribe_cancellable(
         "oracle",
         EventPriority::Monitor,
         false,
-        |ev: &mut SampleEvent| {
+        |ev: &mut SampleEvent, _ctx: &mut dyn ServerContext| {
             ev.trace.push("h_monitor_all".to_string());
         },
     );
 
     let mut monitor_event = SampleEvent::default();
-    monitor_bus.dispatch(&mut monitor_event);
+    let _ = dispatch_event(&mut monitor_host, &mut monitor_event);
     assert_eq!(monitor_event.trace, vec!["h_cancel", "h_monitor_all"]);
     assert!(monitor_event.is_cancelled());
 }
@@ -488,42 +493,54 @@ fn oracle_reentrancy_event_bus_nested_dispatch() {
     struct EventB;
 
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mut bus = EventBus::new();
+    let mut host = LiveServerHost::new();
 
     let trace_b_low = Arc::clone(&trace);
-    bus.subscribe("oracle", EventPriority::Lowest, move |_: &mut EventB| {
-        if let Ok(mut log) = trace_b_low.lock() {
-            log.push("EventB:Lowest".to_string());
-        }
-    });
+    host.event_bus_mut().subscribe(
+        "oracle",
+        EventPriority::Lowest,
+        move |_: &mut EventB, _ctx: &mut dyn ServerContext| {
+            if let Ok(mut log) = trace_b_low.lock() {
+                log.push("EventB:Lowest".to_string());
+            }
+        },
+    );
     let trace_b_mon = Arc::clone(&trace);
-    bus.subscribe("oracle", EventPriority::Monitor, move |_: &mut EventB| {
-        if let Ok(mut log) = trace_b_mon.lock() {
-            log.push("EventB:Monitor".to_string());
-        }
-    });
-
-    let bus = Arc::new(bus);
-    let mut outer_bus = EventBus::new();
+    host.event_bus_mut().subscribe(
+        "oracle",
+        EventPriority::Monitor,
+        move |_: &mut EventB, _ctx: &mut dyn ServerContext| {
+            if let Ok(mut log) = trace_b_mon.lock() {
+                log.push("EventB:Monitor".to_string());
+            }
+        },
+    );
 
     let trace_a_low = Arc::clone(&trace);
-    let inner_bus = Arc::clone(&bus);
-    outer_bus.subscribe("oracle", EventPriority::Lowest, move |_: &mut EventA| {
-        if let Ok(mut log) = trace_a_low.lock() {
-            log.push("EventA:Lowest".to_string());
-        }
-        let mut inner = EventB;
-        inner_bus.dispatch(&mut inner);
-    });
+    host.event_bus_mut().subscribe(
+        "oracle",
+        EventPriority::Lowest,
+        move |_: &mut EventA, ctx: &mut dyn ServerContext| {
+            if let Ok(mut log) = trace_a_low.lock() {
+                log.push("EventA:Lowest".to_string());
+            }
+            let mut inner = EventB;
+            let _ = dispatch_event(ctx, &mut inner);
+        },
+    );
     let trace_a_mon = Arc::clone(&trace);
-    outer_bus.subscribe("oracle", EventPriority::Monitor, move |_: &mut EventA| {
-        if let Ok(mut log) = trace_a_mon.lock() {
-            log.push("EventA:Monitor".to_string());
-        }
-    });
+    host.event_bus_mut().subscribe(
+        "oracle",
+        EventPriority::Monitor,
+        move |_: &mut EventA, _ctx: &mut dyn ServerContext| {
+            if let Ok(mut log) = trace_a_mon.lock() {
+                log.push("EventA:Monitor".to_string());
+            }
+        },
+    );
 
     let mut outer = EventA;
-    outer_bus.dispatch(&mut outer);
+    let _ = dispatch_event(&mut host, &mut outer);
 
     let recorded = trace.lock().map(|log| log.clone()).unwrap_or_default();
     assert_eq!(

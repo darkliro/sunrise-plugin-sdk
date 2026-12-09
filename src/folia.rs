@@ -803,7 +803,10 @@ mod tests {
 
         sched.advance_with(10, &mut host);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
-        assert_eq!(sched.task_state(rep_id), Some(TaskExecutionState::Cancelled));
+        assert_eq!(
+            sched.task_state(rep_id),
+            Some(TaskExecutionState::Cancelled)
+        );
         assert_eq!(host.server().broadcasts().len(), 1);
         Ok(())
     }

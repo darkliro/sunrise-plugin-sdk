@@ -160,6 +160,38 @@ impl TryFrom<String> for WorldId {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InventoryId(pub u64);
+
+impl InventoryId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for InventoryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u64> for InventoryId {
+    fn from(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+impl From<InventoryId> for u64 {
+    fn from(id: InventoryId) -> Self {
+        id.0
+    }
+}
+
 #[cfg(feature = "serde")]
 impl serde::Serialize for PlayerId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -279,5 +311,16 @@ mod tests {
                 Err(SdkError::InvalidWorldId(bad.to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn inventory_id_conversions_and_ordering() {
+        let id = InventoryId::new(42);
+        assert_eq!(id.as_u64(), 42);
+        assert_eq!(InventoryId::from(42), id);
+        assert_eq!(u64::from(id), 42);
+        assert_eq!(InventoryId::default(), InventoryId(0));
+        assert_eq!(id.to_string(), "42");
+        assert!(InventoryId(1) < InventoryId(2));
     }
 }

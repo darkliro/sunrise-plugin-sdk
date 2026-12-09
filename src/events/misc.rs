@@ -347,8 +347,8 @@ impl RaidFinishEvent {
 mod tests {
     use super::*;
     use crate::event::{EventPriority, dispatch_event};
-    use crate::live_host::LiveServerHost;
     use crate::item::MaterialId;
+    use crate::live_host::LiveServerHost;
 
     fn world(name: &str) -> WorldId {
         match WorldId::new(name) {

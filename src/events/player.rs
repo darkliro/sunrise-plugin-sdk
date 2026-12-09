@@ -1,3 +1,6 @@
+use std::fmt;
+use std::sync::Arc;
+
 use crate::block_data::BlockFace;
 use crate::component::Component;
 use crate::entity::{EntityId, EquipmentSlot};
@@ -33,6 +36,17 @@ pub enum LoginResult {
     KickWhitelist,
     KickOther,
 }
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EventResult {
+    Deny,
+    #[default]
+    Default,
+    Allow,
+}
+
+pub type ChatRenderer = Arc<dyn Fn(PlayerId, &Component, &Component) -> Component + Send + Sync>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -148,12 +162,30 @@ pub struct PlayerDeathEvent {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlayerInteractEvent {
     pub player: PlayerId,
+    pub world: WorldId,
     pub action: InteractAction,
     pub hand: EquipmentSlot,
     pub clicked_block: Option<BlockPos>,
     pub block_face: Option<BlockFace>,
     pub item: Option<ItemStack>,
-    pub cancelled: bool,
+    pub use_interacted_block: EventResult,
+    pub use_item_in_hand: EventResult,
+}
+
+impl Cancellable for PlayerInteractEvent {
+    fn is_cancelled(&self) -> bool {
+        self.use_interacted_block == EventResult::Deny && self.use_item_in_hand == EventResult::Deny
+    }
+
+    fn set_cancelled(&mut self, cancelled: bool) {
+        let result = if cancelled {
+            EventResult::Deny
+        } else {
+            EventResult::Default
+        };
+        self.use_interacted_block = result;
+        self.use_item_in_hand = result;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,19 +295,95 @@ pub struct PlayerChangedWorldEvent {
     pub to: WorldId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerBucketFillEvent {
+    pub player: PlayerId,
+    pub world: WorldId,
+    pub block: BlockPos,
+    pub block_face: BlockFace,
+    pub bucket: ItemStack,
+    pub item_stack: Option<ItemStack>,
+    pub hand: EquipmentSlot,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerBucketEmptyEvent {
+    pub player: PlayerId,
+    pub world: WorldId,
+    pub block: BlockPos,
+    pub block_face: BlockFace,
+    pub bucket: ItemStack,
+    pub item_stack: Option<ItemStack>,
+    pub hand: EquipmentSlot,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerArmorStandManipulateEvent {
+    pub player: PlayerId,
+    pub armor_stand: EntityId,
+    pub player_item: Option<ItemStack>,
+    pub armor_stand_item: Option<ItemStack>,
+    pub slot: EquipmentSlot,
+    pub hand: EquipmentSlot,
+    pub cancelled: bool,
+}
+
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AsyncChatEvent {
     pub player: PlayerId,
     pub message: Component,
     pub original_message: Component,
     pub viewers: Vec<PlayerId>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub renderer: Option<ChatRenderer>,
     pub cancelled: bool,
 }
+
+impl fmt::Debug for AsyncChatEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncChatEvent")
+            .field("player", &self.player)
+            .field("message", &self.message)
+            .field("original_message", &self.original_message)
+            .field("viewers", &self.viewers)
+            .field("has_renderer", &self.renderer.is_some())
+            .field("cancelled", &self.cancelled)
+            .finish()
+    }
+}
+
+impl PartialEq for AsyncChatEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.player == other.player
+            && self.message == other.message
+            && self.original_message == other.original_message
+            && self.viewers == other.viewers
+            && self.cancelled == other.cancelled
+    }
+}
+
+impl Eq for AsyncChatEvent {}
 
 impl AsyncChatEvent {
     pub const fn is_async(&self) -> bool {
         true
+    }
+
+    pub fn render(&self, display_name: &Component) -> Component {
+        if let Some(renderer) = &self.renderer {
+            renderer(self.player, display_name, &self.message)
+        } else {
+            Component::text("<")
+                .append(display_name.clone())
+                .append(Component::text("> "))
+                .append(self.message.clone())
+        }
     }
 }
 
@@ -284,8 +392,10 @@ impl_cancellable!(
     PlayerMoveEvent,
     PlayerTeleportEvent,
     PlayerDeathEvent,
-    PlayerInteractEvent,
     PlayerInteractEntityEvent,
+    PlayerBucketFillEvent,
+    PlayerBucketEmptyEvent,
+    PlayerArmorStandManipulateEvent,
     PlayerDropItemEvent,
     PlayerItemConsumeEvent,
     PlayerItemHeldEvent,
@@ -322,6 +432,7 @@ mod tests {
             message: Component::text("hello"),
             original_message: Component::text("hello"),
             viewers: vec![PlayerId(1), PlayerId(2)],
+            renderer: None,
             cancelled: false,
         };
         assert!(chat.is_async());
@@ -330,18 +441,23 @@ mod tests {
     #[test]
     fn event_bus_mutates_join_and_chat_events() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe::<PlayerJoinEvent>("welcome", EventPriority::Normal, |event, _| {
-            event.join_message = Some(Component::text("Welcome!"));
-        });
-        host.event_bus_mut().subscribe_cancellable::<AsyncChatEvent>(
-            "chat-filter",
+        host.event_bus_mut().subscribe::<PlayerJoinEvent>(
+            "welcome",
             EventPriority::Normal,
-            true,
             |event, _| {
-                event.message = Component::text("[filtered]");
-                event.viewers.retain(|id| *id != PlayerId(2));
+                event.join_message = Some(Component::text("Welcome!"));
             },
         );
+        host.event_bus_mut()
+            .subscribe_cancellable::<AsyncChatEvent>(
+                "chat-filter",
+                EventPriority::Normal,
+                true,
+                |event, _| {
+                    event.message = Component::text("[filtered]");
+                    event.viewers.retain(|id| *id != PlayerId(2));
+                },
+            );
 
         let mut join = PlayerJoinEvent {
             player: PlayerId(1),
@@ -355,6 +471,7 @@ mod tests {
             message: Component::text("raw"),
             original_message: Component::text("raw"),
             viewers: vec![PlayerId(1), PlayerId(2)],
+            renderer: None,
             cancelled: false,
         };
         let _ = dispatch_event(&mut host, &mut chat);
@@ -371,34 +488,43 @@ mod tests {
         let final_handler_ran = Arc::new(AtomicBool::new(false));
         let final_flag = Arc::clone(&final_handler_ran);
 
-        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>("guard", EventPriority::Low, false, |event, _| {
-            event.set_cancelled(true);
-        });
-        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>(
-            "skipped",
-            EventPriority::Normal,
-            true,
-            move |_event, _| {
-                skipped_flag.store(true, Ordering::SeqCst);
-            },
-        );
-        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>(
-            "override",
-            EventPriority::High,
-            false,
-            |event, _| {
-                event.set_cancelled(false);
-                event.to.x = 42.0;
-            },
-        );
-        host.event_bus_mut().subscribe_cancellable::<PlayerMoveEvent>(
-            "after-uncancel",
-            EventPriority::Highest,
-            true,
-            move |_event, _| {
-                final_flag.store(true, Ordering::SeqCst);
-            },
-        );
+        host.event_bus_mut()
+            .subscribe_cancellable::<PlayerMoveEvent>(
+                "guard",
+                EventPriority::Low,
+                false,
+                |event, _| {
+                    event.set_cancelled(true);
+                },
+            );
+        host.event_bus_mut()
+            .subscribe_cancellable::<PlayerMoveEvent>(
+                "skipped",
+                EventPriority::Normal,
+                true,
+                move |_event, _| {
+                    skipped_flag.store(true, Ordering::SeqCst);
+                },
+            );
+        host.event_bus_mut()
+            .subscribe_cancellable::<PlayerMoveEvent>(
+                "override",
+                EventPriority::High,
+                false,
+                |event, _| {
+                    event.set_cancelled(false);
+                    event.to.x = 42.0;
+                },
+            );
+        host.event_bus_mut()
+            .subscribe_cancellable::<PlayerMoveEvent>(
+                "after-uncancel",
+                EventPriority::Highest,
+                true,
+                move |_event, _| {
+                    final_flag.store(true, Ordering::SeqCst);
+                },
+            );
 
         let world = WorldId::new("world")?;
         let mut event = PlayerMoveEvent {
@@ -413,6 +539,107 @@ mod tests {
         assert!(!skipped_handler_ran.load(Ordering::SeqCst));
         assert!(final_handler_ran.load(Ordering::SeqCst));
         assert_eq!(event.to.x, 42.0);
+        Ok(())
+    }
+
+    #[test]
+    fn player_interact_event_uses_event_result_for_cancellable() -> SdkResult<()> {
+        let world = WorldId::new("world")?;
+        let mut event = PlayerInteractEvent {
+            player: PlayerId(1),
+            world,
+            action: InteractAction::RightClickBlock,
+            hand: EquipmentSlot::Hand,
+            clicked_block: Some(BlockPos::new(1, 64, 2)),
+            block_face: Some(BlockFace::Up),
+            item: None,
+            use_interacted_block: EventResult::Default,
+            use_item_in_hand: EventResult::Default,
+        };
+        assert!(!event.is_cancelled());
+        event.use_interacted_block = EventResult::Deny;
+        assert!(!event.is_cancelled());
+        event.set_cancelled(true);
+        assert!(event.is_cancelled());
+        assert_eq!(event.use_interacted_block, EventResult::Deny);
+        assert_eq!(event.use_item_in_hand, EventResult::Deny);
+        event.set_cancelled(false);
+        assert!(!event.is_cancelled());
+        assert_eq!(event.use_interacted_block, EventResult::Default);
+        assert_eq!(event.use_item_in_hand, EventResult::Default);
+        Ok(())
+    }
+
+    #[test]
+    fn async_chat_event_render_default_and_custom() {
+        let mut chat = AsyncChatEvent {
+            player: PlayerId(1),
+            message: Component::text("hello"),
+            original_message: Component::text("hello"),
+            viewers: vec![PlayerId(1)],
+            renderer: None,
+            cancelled: false,
+        };
+        assert_eq!(
+            chat.render(&Component::text("Alice")).to_plain_text(),
+            "<Alice> hello"
+        );
+        chat.renderer = Some(Arc::new(|_player, display_name, message| {
+            Component::text("[VIP] ")
+                .append(display_name.clone())
+                .append(Component::text(": "))
+                .append(message.clone())
+        }));
+        assert_eq!(
+            chat.render(&Component::text("Alice")).to_plain_text(),
+            "[VIP] Alice: hello"
+        );
+    }
+
+    #[test]
+    fn protection_events_are_cancellable() -> SdkResult<()> {
+        let world = WorldId::new("world")?;
+        let bucket = ItemStack::new(
+            crate::item::MaterialId::new(crate::pdc::NamespacedKey::new("minecraft", "bucket")?),
+            1,
+        )?;
+        let mut fill = PlayerBucketFillEvent {
+            player: PlayerId(1),
+            world: world.clone(),
+            block: BlockPos::new(0, 64, 0),
+            block_face: BlockFace::Up,
+            bucket: bucket.clone(),
+            item_stack: None,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        fill.set_cancelled(true);
+        assert!(fill.is_cancelled());
+
+        let mut empty = PlayerBucketEmptyEvent {
+            player: PlayerId(1),
+            world,
+            block: BlockPos::new(0, 64, 0),
+            block_face: BlockFace::Up,
+            bucket,
+            item_stack: None,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        empty.set_cancelled(true);
+        assert!(empty.is_cancelled());
+
+        let mut stand = PlayerArmorStandManipulateEvent {
+            player: PlayerId(1),
+            armor_stand: EntityId(9),
+            player_item: None,
+            armor_stand_item: None,
+            slot: EquipmentSlot::Chest,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        stand.set_cancelled(true);
+        assert!(stand.is_cancelled());
         Ok(())
     }
 }

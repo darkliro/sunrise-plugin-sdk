@@ -68,7 +68,7 @@ struct CorePlugin {
     log: Arc<LifecycleLog>,
     config: Arc<MemoryConfigStore>,
     ticks: Arc<AtomicUsize>,
-    task_id: Option<TaskId>,
+    task_id: Option<FoliaTaskId>,
 }
 
 impl Plugin for CorePlugin {
@@ -76,22 +76,21 @@ impl Plugin for CorePlugin {
         &self.meta
     }
 
-    fn on_enable(&mut self, server: &mut dyn Server) -> SdkResult<()> {
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         let motd = load_or_default_raw(
             self.config.as_ref(),
             "core/config.toml",
             "motd = \"Sunrise\"",
         )?;
-        server.broadcast(&Component::text(format!("Core ready: {motd}")));
+        ctx.server()
+            .broadcast(&Component::text(format!("Core ready: {motd}")));
 
         let ticks = Arc::clone(&self.ticks);
-        let id = server.scheduler_mut().schedule(
+        let id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
             &self.meta.name,
-            TaskSchedule::Repeating {
-                delay: 1,
-                period: 2,
-            },
-            Box::new(move |_| {
+            1,
+            2,
+            Box::new(move |_ctx, _handle| {
                 ticks.fetch_add(1, Ordering::SeqCst);
             }),
         )?;
@@ -100,7 +99,7 @@ impl Plugin for CorePlugin {
         Ok(())
     }
 
-    fn on_disable(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
+    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         self.log.record_disable(&self.meta.name);
         Ok(())
     }
@@ -122,20 +121,16 @@ impl Plugin for AnalyticsPlugin {
         &self.depends
     }
 
-    fn on_enable(&mut self, server: &mut dyn Server) -> SdkResult<()> {
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         let seen = Arc::clone(&self.events_seen);
-        server.event_bus_mut().subscribe::<ShopPurchaseEvent>(
-            &self.meta.name,
-            EventPriority::Monitor,
-            move |_ev| {
-                seen.fetch_add(1, Ordering::SeqCst);
-            },
-        );
+        ctx.subscribe::<ShopPurchaseEvent>(EventPriority::Monitor, move |_ev, _ctx| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
         self.log.record_enable(&self.meta.name);
         Ok(())
     }
 
-    fn on_disable(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
+    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         self.log.record_disable(&self.meta.name);
         Ok(())
     }
@@ -159,27 +154,21 @@ impl Plugin for ShopPlugin {
         &self.depends
     }
 
-    fn on_enable(&mut self, server: &mut dyn Server) -> SdkResult<()> {
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         self.config
             .save_raw("shop/items.json", r#"{"diamond": 100}"#)?;
 
         let seen = Arc::clone(&self.events_seen);
-        server.event_bus_mut().subscribe::<ShopPurchaseEvent>(
-            &self.meta.name,
-            EventPriority::Normal,
-            move |_ev| {
-                seen.fetch_add(1, Ordering::SeqCst);
-            },
-        );
+        ctx.subscribe::<ShopPurchaseEvent>(EventPriority::Normal, move |_ev, _ctx| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
 
         let ticks = Arc::clone(&self.ticks);
-        server.scheduler_mut().schedule(
+        ctx.server().global_scheduler_mut().run_at_fixed_rate(
             &self.meta.name,
-            TaskSchedule::Repeating {
-                delay: 0,
-                period: 1,
-            },
-            Box::new(move |_| {
+            1,
+            1,
+            Box::new(move |_ctx, _handle| {
                 ticks.fetch_add(1, Ordering::SeqCst);
             }),
         )?;
@@ -188,7 +177,7 @@ impl Plugin for ShopPlugin {
         Ok(())
     }
 
-    fn on_disable(&mut self, _server: &mut dyn Server) -> SdkResult<()> {
+    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         self.log.record_disable(&self.meta.name);
         Ok(())
     }
@@ -196,7 +185,7 @@ impl Plugin for ShopPlugin {
 
 #[test]
 fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
-    let mut server = MockServer::new();
+    let mut server = LiveServerHost::new();
     let overworld_id = WorldId::new("overworld")?;
     let mut world = MockWorld::new(overworld_id.clone());
     world.set_block(
@@ -206,15 +195,15 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
             "diamond_block",
         )?)),
     )?;
-    server.add_world(world);
+    server.server_mut().add_world(world);
 
     let alice_id = PlayerId::new(0xA11CE);
     let alice_loc = Location::new(overworld_id.clone(), 0.5, 65.0, 0.5, 0.0, 0.0);
     let alice = MockPlayer::new(alice_id, "Alice", alice_loc.clone());
-    server.add_player(alice);
+    server.server_mut().add_player(alice);
 
-    assert_eq!(server.player_by_name("Alice"), Some(alice_id));
-    assert_eq!(server.world_ids(), vec![overworld_id]);
+    assert_eq!(server.server().player_by_name("Alice"), Some(alice_id));
+    assert_eq!(server.server().world_ids(), vec![overworld_id]);
 
     let log = Arc::new(LifecycleLog::new());
     let config = Arc::new(MemoryConfigStore::new());
@@ -273,7 +262,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
         config.load_raw("shop/items.json")?,
         Some(r#"{"diamond": 100}"#.to_string())
     );
-    assert_eq!(server.broadcasts().len(), 1);
+    assert_eq!(server.server().broadcasts().len(), 1);
 
     let mut dispatcher = CommandDispatcher::new();
     let shop_spec = CommandSpec::new("shop")
@@ -351,13 +340,13 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
         assert_eq!(ev.buyer, "Alice");
         assert_eq!(ev.item, "diamond");
         assert_eq!(ev.amount, 4);
-        server.event_bus().dispatch(&mut ev);
+        dispatch_event(&mut server, &mut ev)?;
     }
     assert_eq!(analytics_events.load(Ordering::SeqCst), 1);
     assert_eq!(shop_events.load(Ordering::SeqCst), 1);
 
     // Advance scheduler while plugins are enabled.
-    server.test_scheduler_mut().advance(5);
+    server.advance_folia(5);
     assert!(core_ticks.load(Ordering::SeqCst) > 0);
     assert!(shop_ticks.load(Ordering::SeqCst) > 0);
 
@@ -378,7 +367,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
 
     let core_ticks_after_disable = core_ticks.load(Ordering::SeqCst);
     let shop_ticks_after_disable = shop_ticks.load(Ordering::SeqCst);
-    server.test_scheduler_mut().advance(10);
+    server.advance_folia(10);
     assert_eq!(core_ticks.load(Ordering::SeqCst), core_ticks_after_disable);
     assert_eq!(shop_ticks.load(Ordering::SeqCst), shop_ticks_after_disable);
 
@@ -387,7 +376,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
         item: "emerald".to_string(),
         amount: 1,
     };
-    server.event_bus().dispatch(&mut post_disable_event);
+    dispatch_event(&mut server, &mut post_disable_event)?;
     assert_eq!(analytics_events.load(Ordering::SeqCst), 1);
     assert_eq!(shop_events.load(Ordering::SeqCst), 1);
 

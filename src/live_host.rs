@@ -429,7 +429,10 @@ impl GlobalRegionScheduler for LiveServerHost {
     }
 
     fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        <TestFoliaScheduler as GlobalRegionScheduler>::cancel_plugin(&mut self.runtime.folia, plugin)
+        <TestFoliaScheduler as GlobalRegionScheduler>::cancel_plugin(
+            &mut self.runtime.folia,
+            plugin,
+        )
     }
 }
 

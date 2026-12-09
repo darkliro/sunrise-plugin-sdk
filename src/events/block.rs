@@ -4,7 +4,7 @@ use crate::entity::{EntityId, EquipmentSlot};
 use crate::event::Cancellable;
 use crate::identity::{PlayerId, WorldId};
 use crate::item::ItemStack;
-use crate::spatial::BlockPos;
+use crate::spatial::{BlockPos, Vec3};
 use crate::world::BlockState;
 
 macro_rules! impl_cancellable {
@@ -170,6 +170,38 @@ pub struct LeavesDecayEvent {
     pub cancelled: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlockPistonExtendEvent {
+    pub pos: BlockPos,
+    pub world: WorldId,
+    pub direction: BlockFace,
+    pub blocks: Vec<BlockPos>,
+    pub is_sticky: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlockPistonRetractEvent {
+    pub pos: BlockPos,
+    pub world: WorldId,
+    pub direction: BlockFace,
+    pub blocks: Vec<BlockPos>,
+    pub is_sticky: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlockDispenseEvent {
+    pub pos: BlockPos,
+    pub world: WorldId,
+    pub item: ItemStack,
+    pub velocity: Vec3,
+    pub cancelled: bool,
+}
+
 impl_cancellable!(
     BlockBreakEvent,
     BlockPlaceEvent,
@@ -184,6 +216,9 @@ impl_cancellable!(
     BlockPhysicsEvent,
     SignChangeEvent,
     LeavesDecayEvent,
+    BlockPistonExtendEvent,
+    BlockPistonRetractEvent,
+    BlockDispenseEvent,
 );
 
 #[cfg(test)]
@@ -191,25 +226,30 @@ mod tests {
     use super::*;
     use crate::error::SdkResult;
     use crate::event::{EventPriority, dispatch_event};
-    use crate::live_host::LiveServerHost;
     use crate::item::MaterialId;
+    use crate::live_host::LiveServerHost;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn event_bus_mutates_redstone_and_sign_events() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe::<BlockRedstoneEvent>("redstone-boost", EventPriority::Normal, |event, _| {
-            event.new_current = 15;
-        });
-        host.event_bus_mut().subscribe_cancellable::<SignChangeEvent>(
-            "sign-format",
+        host.event_bus_mut().subscribe::<BlockRedstoneEvent>(
+            "redstone-boost",
             EventPriority::Normal,
-            true,
             |event, _| {
-                event.lines[0] = Component::text("[Shop]");
+                event.new_current = 15;
             },
         );
+        host.event_bus_mut()
+            .subscribe_cancellable::<SignChangeEvent>(
+                "sign-format",
+                EventPriority::Normal,
+                true,
+                |event, _| {
+                    event.lines[0] = Component::text("[Shop]");
+                },
+            );
 
         let world = WorldId::new("world")?;
         let mut redstone = BlockRedstoneEvent {
@@ -246,40 +286,44 @@ mod tests {
         let final_handler_ran = Arc::new(AtomicBool::new(false));
         let final_flag = Arc::clone(&final_handler_ran);
 
-        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
-            "region-protect",
-            EventPriority::Low,
-            false,
-            |event, _| {
-                event.set_cancelled(true);
-            },
-        );
-        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
-            "drops-modifier",
-            EventPriority::Normal,
-            true,
-            move |event, _| {
-                skipped_flag.store(true, Ordering::SeqCst);
-                event.drop_items = false;
-            },
-        );
-        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
-            "admin-bypass",
-            EventPriority::High,
-            false,
-            |event, _| {
-                event.set_cancelled(false);
-                event.exp_to_drop = 10;
-            },
-        );
-        host.event_bus_mut().subscribe_cancellable::<BlockBreakEvent>(
-            "post-uncancel",
-            EventPriority::Highest,
-            true,
-            move |_event, _| {
-                final_flag.store(true, Ordering::SeqCst);
-            },
-        );
+        host.event_bus_mut()
+            .subscribe_cancellable::<BlockBreakEvent>(
+                "region-protect",
+                EventPriority::Low,
+                false,
+                |event, _| {
+                    event.set_cancelled(true);
+                },
+            );
+        host.event_bus_mut()
+            .subscribe_cancellable::<BlockBreakEvent>(
+                "drops-modifier",
+                EventPriority::Normal,
+                true,
+                move |event, _| {
+                    skipped_flag.store(true, Ordering::SeqCst);
+                    event.drop_items = false;
+                },
+            );
+        host.event_bus_mut()
+            .subscribe_cancellable::<BlockBreakEvent>(
+                "admin-bypass",
+                EventPriority::High,
+                false,
+                |event, _| {
+                    event.set_cancelled(false);
+                    event.exp_to_drop = 10;
+                },
+            );
+        host.event_bus_mut()
+            .subscribe_cancellable::<BlockBreakEvent>(
+                "post-uncancel",
+                EventPriority::Highest,
+                true,
+                move |_event, _| {
+                    final_flag.store(true, Ordering::SeqCst);
+                },
+            );
 
         let mut event = BlockBreakEvent {
             pos: BlockPos::new(10, 64, -5),
@@ -297,6 +341,46 @@ mod tests {
         assert!(final_handler_ran.load(Ordering::SeqCst));
         assert!(event.drop_items);
         assert_eq!(event.exp_to_drop, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn piston_and_dispense_events_are_cancellable() -> SdkResult<()> {
+        let world = WorldId::new("world")?;
+        let mut extend = BlockPistonExtendEvent {
+            pos: BlockPos::new(1, 64, 1),
+            world: world.clone(),
+            direction: BlockFace::North,
+            blocks: vec![BlockPos::new(1, 64, 0)],
+            is_sticky: false,
+            cancelled: false,
+        };
+        extend.set_cancelled(true);
+        assert!(extend.is_cancelled());
+
+        let mut retract = BlockPistonRetractEvent {
+            pos: BlockPos::new(1, 64, 1),
+            world: world.clone(),
+            direction: BlockFace::South,
+            blocks: vec![BlockPos::new(1, 64, 2)],
+            is_sticky: true,
+            cancelled: false,
+        };
+        retract.set_cancelled(true);
+        assert!(retract.is_cancelled());
+
+        let mut dispense = BlockDispenseEvent {
+            pos: BlockPos::new(2, 64, 2),
+            world,
+            item: ItemStack::new(
+                MaterialId::new(crate::pdc::NamespacedKey::new("minecraft", "arrow")?),
+                1,
+            )?,
+            velocity: Vec3::new(0.0, 0.1, 1.0),
+            cancelled: false,
+        };
+        dispense.set_cancelled(true);
+        assert!(dispense.is_cancelled());
         Ok(())
     }
 }

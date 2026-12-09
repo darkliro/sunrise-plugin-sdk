@@ -1,10 +1,12 @@
 use crate::combat::{DamageCause, DamageSource};
 use crate::entity::{EntityId, SpawnReason};
-use crate::event::Cancellable;
+use crate::event::{Cancellable, SubEvent};
+use crate::identity::WorldId;
 use crate::item::ItemStack;
 use crate::pdc::NamespacedKey;
 use crate::potion::{PotionEffect, PotionEffectType};
 use crate::spatial::{BlockPos, Location, Vec3};
+use crate::world::BlockState;
 
 macro_rules! impl_cancellable {
     ($($ty:ty),+ $(,)?) => {
@@ -214,6 +216,58 @@ pub struct FoodLevelChangeEvent {
     pub cancelled: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EntityChangeBlockEvent {
+    pub entity_id: EntityId,
+    pub world: WorldId,
+    pub pos: BlockPos,
+    pub to: BlockState,
+    pub cancelled: bool,
+}
+
+impl SubEvent for EntityDamageByEntityEvent {
+    type Parent = EntityDamageEvent;
+
+    fn to_parent(&self) -> Self::Parent {
+        EntityDamageEvent {
+            entity_id: self.entity_id,
+            damage: self.damage,
+            final_damage: self.final_damage,
+            cause: self.cause,
+            source: self.source.clone(),
+            cancelled: self.cancelled,
+        }
+    }
+
+    fn apply_parent(&mut self, parent: Self::Parent) {
+        self.damage = parent.damage;
+        self.final_damage = parent.final_damage;
+        self.cancelled = parent.cancelled;
+    }
+}
+
+impl SubEvent for EntityDamageByBlockEvent {
+    type Parent = EntityDamageEvent;
+
+    fn to_parent(&self) -> Self::Parent {
+        EntityDamageEvent {
+            entity_id: self.entity_id,
+            damage: self.damage,
+            final_damage: self.final_damage,
+            cause: self.cause,
+            source: self.source.clone(),
+            cancelled: self.cancelled,
+        }
+    }
+
+    fn apply_parent(&mut self, parent: Self::Parent) {
+        self.damage = parent.damage;
+        self.final_damage = parent.final_damage;
+        self.cancelled = parent.cancelled;
+    }
+}
+
 impl_cancellable!(
     EntitySpawnEvent,
     CreatureSpawnEvent,
@@ -231,6 +285,7 @@ impl_cancellable!(
     ProjectileLaunchEvent,
     ProjectileHitEvent,
     FoodLevelChangeEvent,
+    EntityChangeBlockEvent,
 );
 
 #[cfg(test)]
@@ -238,9 +293,9 @@ mod tests {
     use super::*;
     use crate::error::SdkResult;
     use crate::event::{EventPriority, dispatch_event};
-    use crate::live_host::LiveServerHost;
     use crate::identity::WorldId;
     use crate::item::MaterialId;
+    use crate::live_host::LiveServerHost;
 
     fn assert_cancellable_roundtrip<E: Cancellable>(mut event: E) {
         assert!(!event.is_cancelled());
@@ -377,16 +432,17 @@ mod tests {
         });
 
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe_cancellable::<FoodLevelChangeEvent>(
-            "hunger-guard",
-            EventPriority::Normal,
-            false,
-            |event, _| {
-                if event.food_level < 10 {
-                    event.set_cancelled(true);
-                }
-            },
-        );
+        host.event_bus_mut()
+            .subscribe_cancellable::<FoodLevelChangeEvent>(
+                "hunger-guard",
+                EventPriority::Normal,
+                false,
+                |event, _| {
+                    if event.food_level < 10 {
+                        event.set_cancelled(true);
+                    }
+                },
+            );
         let mut food_event = FoodLevelChangeEvent {
             entity_id: EntityId(1),
             food_level: 8,
@@ -395,6 +451,73 @@ mod tests {
         };
         let _ = dispatch_event(&mut host, &mut food_event);
         assert!(food_event.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn damage_sub_events_dispatch_and_sync_parent_both_ways() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe::<EntityDamageByEntityEvent>(
+            "child-listener",
+            EventPriority::Normal,
+            |ev, _| {
+                ev.damage += 4.0;
+                ev.final_damage += 2.0;
+            },
+        );
+        host.event_bus_mut().subscribe::<EntityDamageEvent>(
+            "parent-listener",
+            EventPriority::Normal,
+            |ev, _| {
+                ev.damage *= 2.0;
+                ev.final_damage += 1.0;
+                ev.cancelled = true;
+            },
+        );
+
+        let source = DamageSource::new(
+            NamespacedKey::new("minecraft", "player_attack")?,
+            Some(EntityId(2)),
+            Some(EntityId(2)),
+            None,
+        )?;
+        let mut by_entity = EntityDamageByEntityEvent {
+            entity_id: EntityId(1),
+            damager_id: EntityId(2),
+            damage: 6.0,
+            final_damage: 3.0,
+            cause: DamageCause::EntityAttack,
+            source: source.clone(),
+            cancelled: false,
+        };
+        crate::event::dispatch_sub_event(&mut host, &mut by_entity)?;
+        assert_eq!(by_entity.damage, 20.0);
+        assert_eq!(by_entity.final_damage, 6.0);
+        assert!(by_entity.is_cancelled());
+
+        let mut by_block = EntityDamageByBlockEvent {
+            entity_id: EntityId(1),
+            damager_block: Some(BlockPos::new(1, 64, 1)),
+            damage: 5.0,
+            final_damage: 4.0,
+            cause: DamageCause::Contact,
+            source,
+            cancelled: false,
+        };
+        crate::event::dispatch_sub_event(&mut host, &mut by_block)?;
+        assert_eq!(by_block.damage, 10.0);
+        assert_eq!(by_block.final_damage, 5.0);
+        assert!(by_block.is_cancelled());
+
+        let world = WorldId::new("world")?;
+        let change = EntityChangeBlockEvent {
+            entity_id: EntityId(3),
+            world,
+            pos: BlockPos::new(0, 64, 0),
+            to: BlockState::new(MaterialId::new(NamespacedKey::new("minecraft", "air")?)),
+            cancelled: false,
+        };
+        assert_cancellable_roundtrip(change);
         Ok(())
     }
 }

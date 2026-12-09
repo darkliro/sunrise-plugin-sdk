@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::component::{NamedColor, TextColor};
-use crate::error::SdkError;
+use crate::error::{SdkError, SdkResult};
 use crate::pdc::NamespacedKey;
-use crate::spatial::{BlockPos, Vec3};
+use crate::spatial::{BlockPos, Location, Vec3};
 use crate::world_services::GameMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +94,48 @@ impl BlockPositionArg {
             self.y.resolve(origin.y).floor() as i32,
             self.z.resolve(origin.z).floor() as i32,
         )
+    }
+
+    pub fn resolve_from_location(&self, origin: &Location) -> SdkResult<Vec3> {
+        let local_count = [self.x, self.y, self.z]
+            .into_iter()
+            .filter(|axis| matches!(axis, CoordAxis::Local(_)))
+            .count();
+
+        if local_count > 0 && local_count < 3 {
+            return Err(SdkError::ParseError(
+                "cannot mix local (^) and absolute/relative coordinates".to_string(),
+            ));
+        }
+
+        if let (CoordAxis::Local(dx), CoordAxis::Local(dy), CoordAxis::Local(dz)) =
+            (self.x, self.y, self.z)
+        {
+            let yaw = (origin.yaw as f64).to_radians();
+            let pitch = (origin.pitch as f64).to_radians();
+            let (sin_yaw, cos_yaw) = yaw.sin_cos();
+            let (sin_pitch, cos_pitch) = pitch.sin_cos();
+
+            let forward = Vec3::new(-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch);
+            let up = Vec3::new(-sin_yaw * sin_pitch, cos_pitch, cos_yaw * sin_pitch);
+            let left = Vec3::new(
+                up.y * forward.z - up.z * forward.y,
+                up.z * forward.x - up.x * forward.z,
+                up.x * forward.y - up.y * forward.x,
+            );
+
+            return Ok(Vec3::new(
+                origin.x + left.x * dx + up.x * dy + forward.x * dz,
+                origin.y + left.y * dx + up.y * dy + forward.y * dz,
+                origin.z + left.z * dx + up.z * dy + forward.z * dz,
+            ));
+        }
+
+        Ok(Vec3::new(
+            self.x.resolve(origin.x),
+            self.y.resolve(origin.y),
+            self.z.resolve(origin.z),
+        ))
     }
 }
 
@@ -804,6 +846,54 @@ mod tests {
             Some(TextColor::Named(NamedColor::Gold))
         );
         assert_eq!(args.get_i32("flag"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_from_location_local_basis_and_mixed_rejection() -> SdkResult<()> {
+        let world = crate::identity::WorldId::new("world")?;
+        let eps = 1e-6;
+
+        let facing_south = Location::new(world.clone(), 10.0, 64.0, 20.0, 0.0, 0.0);
+        let forward_south = BlockPositionArg::new(
+            CoordAxis::Local(0.0),
+            CoordAxis::Local(0.0),
+            CoordAxis::Local(5.0),
+        )
+        .resolve_from_location(&facing_south)?;
+        assert!((forward_south.x - 10.0).abs() < eps);
+        assert!((forward_south.y - 64.0).abs() < eps);
+        assert!((forward_south.z - 25.0).abs() < eps);
+
+        let left_south = BlockPositionArg::new(
+            CoordAxis::Local(3.0),
+            CoordAxis::Local(0.0),
+            CoordAxis::Local(0.0),
+        )
+        .resolve_from_location(&facing_south)?;
+        assert!((left_south.x - 13.0).abs() < eps);
+        assert!((left_south.y - 64.0).abs() < eps);
+        assert!((left_south.z - 20.0).abs() < eps);
+
+        let facing_west = Location::new(world, 10.0, 64.0, 20.0, 90.0, 0.0);
+        let forward_west = BlockPositionArg::new(
+            CoordAxis::Local(0.0),
+            CoordAxis::Local(0.0),
+            CoordAxis::Local(5.0),
+        )
+        .resolve_from_location(&facing_west)?;
+        assert!((forward_west.x - 5.0).abs() < eps);
+        assert!((forward_west.y - 64.0).abs() < eps);
+        assert!((forward_west.z - 20.0).abs() < eps);
+
+        let mixed = BlockPositionArg::new(
+            CoordAxis::Local(1.0),
+            CoordAxis::Relative(0.0),
+            CoordAxis::Absolute(2.0),
+        )
+        .resolve_from_location(&facing_south);
+        assert!(matches!(mixed, Err(SdkError::ParseError(_))));
+
         Ok(())
     }
 }

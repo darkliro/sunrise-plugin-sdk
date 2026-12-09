@@ -16,15 +16,19 @@ use sunrise_plugin_sdk::prelude::*;
 
 #[test]
 fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> {
-    let mut bus = EventBus::new();
+    let mut host = LiveServerHost::new();
 
-    bus.subscribe::<AsyncPlayerPreLoginEvent>("auth", EventPriority::Normal, |ev| {
-        assert!(ev.is_async());
-        if ev.name == "banned_user" {
-            ev.result = LoginResult::KickBanned;
-            ev.kick_message = Component::text("You are banned");
-        }
-    });
+    host.event_bus_mut().subscribe::<AsyncPlayerPreLoginEvent>(
+        "auth",
+        EventPriority::Normal,
+        |ev, _ctx| {
+            assert!(ev.is_async());
+            if ev.name == "banned_user" {
+                ev.result = LoginResult::KickBanned;
+                ev.kick_message = Component::text("You are banned");
+            }
+        },
+    );
 
     let mut login = AsyncPlayerPreLoginEvent {
         player: PlayerId(1),
@@ -32,7 +36,7 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
         result: LoginResult::Allowed,
         kick_message: Component::empty(),
     };
-    bus.dispatch(&mut login);
+    dispatch_event(&mut host, &mut login)?;
     assert_eq!(login.result, LoginResult::KickBanned);
     assert_eq!(login.kick_message.to_plain_text(), "You are banned");
 
@@ -40,31 +44,45 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
     let normal_called = Arc::new(AtomicBool::new(false));
     let monitor_saw_cancelled = Arc::new(AtomicBool::new(true));
 
-    bus.subscribe_cancellable::<BlockBreakEvent>("protect", EventPriority::Low, false, |ev| {
-        ev.set_cancelled(true);
-    });
+    host.event_bus_mut()
+        .subscribe_cancellable::<BlockBreakEvent>(
+            "protect",
+            EventPriority::Low,
+            false,
+            |ev, _ctx| {
+                ev.set_cancelled(true);
+            },
+        );
     let normal_flag = Arc::clone(&normal_called);
-    bus.subscribe_cancellable::<BlockBreakEvent>(
-        "rewards",
-        EventPriority::Normal,
-        true,
-        move |_ev| {
-            normal_flag.store(true, Ordering::SeqCst);
-        },
-    );
-    bus.subscribe_cancellable::<BlockBreakEvent>("override", EventPriority::High, false, |ev| {
-        ev.set_cancelled(false);
-        ev.exp_to_drop = 42;
-    });
+    host.event_bus_mut()
+        .subscribe_cancellable::<BlockBreakEvent>(
+            "rewards",
+            EventPriority::Normal,
+            true,
+            move |_ev, _ctx| {
+                normal_flag.store(true, Ordering::SeqCst);
+            },
+        );
+    host.event_bus_mut()
+        .subscribe_cancellable::<BlockBreakEvent>(
+            "override",
+            EventPriority::High,
+            false,
+            |ev, _ctx| {
+                ev.set_cancelled(false);
+                ev.exp_to_drop = 42;
+            },
+        );
     let monitor_flag = Arc::clone(&monitor_saw_cancelled);
-    bus.subscribe_cancellable::<BlockBreakEvent>(
-        "audit",
-        EventPriority::Monitor,
-        false,
-        move |ev| {
-            monitor_flag.store(ev.is_cancelled(), Ordering::SeqCst);
-        },
-    );
+    host.event_bus_mut()
+        .subscribe_cancellable::<BlockBreakEvent>(
+            "audit",
+            EventPriority::Monitor,
+            false,
+            move |ev, _ctx| {
+                monitor_flag.store(ev.is_cancelled(), Ordering::SeqCst);
+            },
+        );
 
     let mut block_break = BlockBreakEvent {
         pos: BlockPos::new(10, 64, -5),
@@ -75,29 +93,35 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
         exp_to_drop: 0,
         cancelled: false,
     };
-    bus.dispatch(&mut block_break);
+    dispatch_event(&mut host, &mut block_break)?;
     assert!(!normal_called.load(Ordering::SeqCst));
     assert!(!monitor_saw_cancelled.load(Ordering::SeqCst));
     assert!(!block_break.is_cancelled());
     assert_eq!(block_break.exp_to_drop, 42);
 
-    bus.subscribe::<AsyncChatEvent>("chat", EventPriority::Normal, |ev| {
-        assert!(ev.is_async());
-        ev.message = Component::text("[VIP] ").append(ev.original_message.clone());
-    });
+    host.event_bus_mut()
+        .subscribe::<AsyncChatEvent>("chat", EventPriority::Normal, |ev, _ctx| {
+            assert!(ev.is_async());
+            ev.message = Component::text("[VIP] ").append(ev.original_message.clone());
+        });
     let mut chat = AsyncChatEvent {
         player: PlayerId(2),
         message: Component::text("hello"),
         original_message: Component::text("hello"),
         viewers: vec![PlayerId(2), PlayerId(3)],
+        renderer: None,
         cancelled: false,
     };
-    bus.dispatch(&mut chat);
+    dispatch_event(&mut host, &mut chat)?;
     assert_eq!(chat.message.to_plain_text(), "[VIP] hello");
 
-    bus.subscribe::<EntityDamageEvent>("combat", EventPriority::Normal, |ev| {
-        ev.final_damage = ev.damage * 0.5;
-    });
+    host.event_bus_mut().subscribe::<EntityDamageEvent>(
+        "combat",
+        EventPriority::Normal,
+        |ev, _ctx| {
+            ev.final_damage = ev.damage * 0.5;
+        },
+    );
     let mut dmg = EntityDamageEvent {
         entity_id: EntityId(77),
         damage: 10.0,
@@ -106,15 +130,23 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
         source: DamageSource::new(NamespacedKey::minecraft("player_attack")?, None, None, None)?,
         cancelled: false,
     };
-    bus.dispatch(&mut dmg);
+    dispatch_event(&mut host, &mut dmg)?;
     assert!((dmg.final_damage - 5.0).abs() < 1e-9);
 
-    bus.subscribe::<InventoryClickEvent>("gui", EventPriority::Normal, |ev| {
-        ev.set_cancelled(true);
-    });
+    host.event_bus_mut().subscribe::<InventoryClickEvent>(
+        "gui",
+        EventPriority::Normal,
+        |ev, _ctx| {
+            ev.set_cancelled(true);
+        },
+    );
     let mut click = InventoryClickEvent {
         player: PlayerId(2),
+        inventory_id: InventoryId(1),
         inventory_kind: InventoryKind::Chest(3),
+        holder: None,
+        title: None,
+        clicked_section: Some(InventorySection::Top),
         slot: 0,
         raw_slot: 0,
         click: ClickType::Left,
@@ -124,7 +156,7 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
         hotbar_button: None,
         cancelled: false,
     };
-    bus.dispatch(&mut click);
+    dispatch_event(&mut host, &mut click)?;
     assert!(click.is_cancelled());
 
     Ok(())
@@ -182,11 +214,13 @@ fn item_flags_armor_trim_and_recipe_registry() -> SdkResult<()> {
             }),
         });
 
-    assert!(chestplate.flags.contains(&ItemFlag::HideAttributes));
-    assert!(matches!(
-        chestplate.meta,
-        Some(ItemMetaData::Armor { trim: Some(_) })
-    ));
+    assert!(
+        chestplate
+            .components
+            .flags
+            .contains(&ItemFlag::HideAttributes)
+    );
+    assert!(chestplate.components.trim.is_some());
 
     let mut ingredients = BTreeMap::new();
     ingredients.insert(
@@ -294,7 +328,7 @@ fn scoreboard_banlist_bossbar_flag_and_player_extensions() -> SdkResult<()> {
 
 #[test]
 fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
-    let mut folia = TestFoliaScheduler::new();
+    let mut host = LiveServerHost::new();
     let global_ran = Arc::new(AtomicUsize::new(0));
     let region_ran = Arc::new(AtomicUsize::new(0));
     let entity_ran = Arc::new(AtomicUsize::new(0));
@@ -303,21 +337,21 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
 
     let g = Arc::clone(&global_ran);
     GlobalRegionScheduler::run(
-        &mut folia,
+        host.folia_mut(),
         "core",
-        Box::new(move || {
+        Box::new(move |_ctx| {
             g.fetch_add(1, Ordering::SeqCst);
         }),
     )?;
 
     let r = Arc::clone(&region_ran);
     RegionScheduler::run_delayed(
-        &mut folia,
+        host.folia_mut(),
         "core",
         WorldId::new("world")?,
         ChunkPos::new(0, 0),
         3,
-        Box::new(move || {
+        Box::new(move |_ctx| {
             r.fetch_add(1, Ordering::SeqCst);
         }),
     )?;
@@ -325,21 +359,21 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
     let e_run = Arc::clone(&entity_ran);
     let e_ret = Arc::clone(&entity_retired);
     EntityScheduler::run_delayed(
-        &mut folia,
+        host.folia_mut(),
         "core",
         EntityId(42),
         5,
-        Box::new(move || {
+        Box::new(move |_ctx| {
             e_run.fetch_add(1, Ordering::SeqCst);
         }),
-        Some(Box::new(move || {
+        Some(Box::new(move |_ctx| {
             e_ret.store(true, Ordering::SeqCst);
         })),
     )?;
 
     let a = Arc::clone(&async_ran);
     AsyncScheduler::run_delayed(
-        &mut folia,
+        host.folia_mut(),
         "core",
         Duration::from_millis(50),
         Box::new(move || {
@@ -348,9 +382,9 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
     )?;
 
     // Retire entity before its tick arrives -> retired callback runs instead of task.
-    assert_eq!(folia.retire_entity(EntityId(42)), 1);
-    folia.advance(6);
-    folia.advance_async(Duration::from_millis(60));
+    assert_eq!(host.folia_mut().retire_entity(EntityId(42)), 1);
+    host.advance_folia(6);
+    host.folia_mut().advance_async(Duration::from_millis(60));
 
     assert_eq!(global_ran.load(Ordering::SeqCst), 1);
     assert_eq!(region_ran.load(Ordering::SeqCst), 1);

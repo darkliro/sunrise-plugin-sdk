@@ -170,10 +170,14 @@ mod tests {
     #[test]
     fn server_lifecycle_and_ping_events() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe("s", EventPriority::Normal, |e: &mut ServerListPingEvent, _| {
-            e.motd = Component::text("Welcome to Sunrise");
-            e.max_players = 200;
-        });
+        host.event_bus_mut().subscribe(
+            "s",
+            EventPriority::Normal,
+            |e: &mut ServerListPingEvent, _| {
+                e.motd = Component::text("Welcome to Sunrise");
+                e.max_players = 200;
+            },
+        );
 
         let load = ServerLoadEvent::new(ServerLoadType::Startup);
         assert_eq!(load.load_type, ServerLoadType::Startup);

@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::SdkResult;
+use crate::entity::EntityId;
+use crate::environment::{
+    Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
+};
+use crate::error::{SdkError, SdkResult};
 use crate::identity::WorldId;
-use crate::item::MaterialId;
-use crate::pdc::NamespacedKey;
-use crate::spatial::{BlockPos, ChunkPos, Location};
+use crate::item::{ItemStack, MaterialId};
+use crate::pdc::{NamespacedKey, PersistentDataContainer};
+use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use crate::world_services::BoundingBox;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +53,14 @@ impl EntitySnapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RayTraceHit {
+    pub block_pos: BlockPos,
+    pub hit_location: Location,
+    pub block: BlockState,
+}
+
 pub trait World {
     fn id(&self) -> &WorldId;
     fn get_block(&self, pos: BlockPos) -> BlockState;
@@ -56,6 +68,39 @@ pub trait World {
     fn highest_block_y(&self, x: i32, z: i32) -> i32;
     fn is_chunk_loaded(&self, chunk: ChunkPos) -> bool;
     fn entities_in_box(&self, bounds: &BoundingBox) -> Vec<EntitySnapshot>;
+
+    fn environment(&self) -> Environment;
+    fn difficulty(&self) -> Difficulty;
+    fn set_difficulty(&mut self, difficulty: Difficulty);
+    fn time(&self) -> i64;
+    fn set_time(&mut self, ticks: i64);
+    fn full_time(&self) -> i64;
+    fn weather(&self) -> WeatherState;
+    fn set_weather(&mut self, weather: WeatherState);
+    fn game_rule(&self, name: &str) -> Option<GameRuleValue>;
+    fn set_game_rule(&mut self, name: &str, value: GameRuleValue) -> SdkResult<()>;
+    fn world_border(&self) -> &WorldBorder;
+    fn set_world_border(&mut self, border: WorldBorder);
+
+    fn spawn_entity(&mut self, kind: NamespacedKey, location: Location) -> SdkResult<EntityId>;
+    fn drop_item(&mut self, location: Location, item: ItemStack) -> SdkResult<EntityId>;
+    fn create_explosion(
+        &mut self,
+        location: Location,
+        power: f32,
+        set_fire: bool,
+        break_blocks: bool,
+    ) -> SdkResult<()>;
+    fn strike_lightning(&mut self, location: Location, effect_only: bool) -> SdkResult<EntityId>;
+    fn biome(&self, pos: BlockPos) -> NamespacedKey;
+    fn ray_trace_blocks(
+        &self,
+        start: Location,
+        direction: Vec3,
+        max_distance: f64,
+    ) -> Option<RayTraceHit>;
+    fn block_entity(&self, pos: BlockPos) -> Option<&PersistentDataContainer>;
+    fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut PersistentDataContainer>;
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +109,17 @@ pub struct MockWorld {
     blocks: BTreeMap<(i32, i32, i32), BlockState>,
     loaded_chunks: BTreeSet<(i32, i32)>,
     entities: Vec<EntitySnapshot>,
+    next_entity_id: u64,
+    environment: Environment,
+    difficulty: Difficulty,
+    time: i64,
+    full_time: i64,
+    weather: WeatherState,
+    game_rules: GameRuleMap,
+    world_border: WorldBorder,
+    biomes: BTreeMap<(i32, i32, i32), NamespacedKey>,
+    block_entities: BTreeMap<(i32, i32, i32), PersistentDataContainer>,
+    dropped_items: BTreeMap<u64, ItemStack>,
 }
 
 impl MockWorld {
@@ -73,6 +129,17 @@ impl MockWorld {
             blocks: BTreeMap::new(),
             loaded_chunks: BTreeSet::new(),
             entities: Vec::new(),
+            next_entity_id: 1,
+            environment: Environment::default(),
+            difficulty: Difficulty::default(),
+            time: 0,
+            full_time: 0,
+            weather: WeatherState::Clear { duration_ticks: 0 },
+            game_rules: GameRuleMap::new(),
+            world_border: WorldBorder::default(),
+            biomes: BTreeMap::new(),
+            block_entities: BTreeMap::new(),
+            dropped_items: BTreeMap::new(),
         }
     }
 
@@ -85,11 +152,39 @@ impl MockWorld {
     }
 
     pub fn spawn_entity(&mut self, entity: EntitySnapshot) {
+        if entity.id >= self.next_entity_id {
+            self.next_entity_id = entity.id.saturating_add(1);
+        }
         self.entities.push(entity);
     }
 
     pub fn entities(&self) -> &[EntitySnapshot] {
         &self.entities
+    }
+
+    pub fn set_environment(&mut self, environment: Environment) {
+        self.environment = environment;
+    }
+
+    pub fn set_biome(&mut self, pos: BlockPos, biome: NamespacedKey) {
+        self.biomes.insert((pos.x, pos.y, pos.z), biome);
+    }
+
+    pub fn set_block_entity(&mut self, pos: BlockPos, data: PersistentDataContainer) {
+        self.block_entities.insert((pos.x, pos.y, pos.z), data);
+    }
+
+    fn allocate_entity_id(&mut self) -> EntityId {
+        let id = self.next_entity_id;
+        self.next_entity_id = self.next_entity_id.saturating_add(1);
+        EntityId(id)
+    }
+}
+
+fn default_biome() -> NamespacedKey {
+    match NamespacedKey::minecraft("plains") {
+        Ok(key) => key,
+        Err(_) => unreachable!("minecraft:plains is always a valid namespaced key"),
     }
 }
 
@@ -136,11 +231,175 @@ impl World for MockWorld {
             .cloned()
             .collect()
     }
+
+    fn environment(&self) -> Environment {
+        self.environment
+    }
+
+    fn difficulty(&self) -> Difficulty {
+        self.difficulty
+    }
+
+    fn set_difficulty(&mut self, difficulty: Difficulty) {
+        self.difficulty = difficulty;
+    }
+
+    fn time(&self) -> i64 {
+        self.time
+    }
+
+    fn set_time(&mut self, ticks: i64) {
+        self.time = ticks;
+        self.full_time = ticks;
+    }
+
+    fn full_time(&self) -> i64 {
+        self.full_time
+    }
+
+    fn weather(&self) -> WeatherState {
+        self.weather
+    }
+
+    fn set_weather(&mut self, weather: WeatherState) {
+        self.weather = weather;
+    }
+
+    fn game_rule(&self, name: &str) -> Option<GameRuleValue> {
+        self.game_rules.get(name).copied()
+    }
+
+    fn set_game_rule(&mut self, name: &str, value: GameRuleValue) -> SdkResult<()> {
+        if name.trim().is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "game rule name must not be empty".to_owned(),
+            ));
+        }
+        self.game_rules.insert(name.to_owned(), value);
+        Ok(())
+    }
+
+    fn world_border(&self) -> &WorldBorder {
+        &self.world_border
+    }
+
+    fn set_world_border(&mut self, border: WorldBorder) {
+        self.world_border = border;
+    }
+
+    fn spawn_entity(&mut self, kind: NamespacedKey, location: Location) -> SdkResult<EntityId> {
+        let entity_id = self.allocate_entity_id();
+        self.entities
+            .push(EntitySnapshot::new(entity_id.0, kind, location));
+        Ok(entity_id)
+    }
+
+    fn drop_item(&mut self, location: Location, item: ItemStack) -> SdkResult<EntityId> {
+        let kind = NamespacedKey::minecraft("item")?;
+        let entity_id = World::spawn_entity(self, kind, location)?;
+        self.dropped_items.insert(entity_id.0, item);
+        Ok(entity_id)
+    }
+
+    fn create_explosion(
+        &mut self,
+        _location: Location,
+        power: f32,
+        _set_fire: bool,
+        _break_blocks: bool,
+    ) -> SdkResult<()> {
+        if !power.is_finite() || power < 0.0 {
+            return Err(SdkError::InvalidArgument(format!(
+                "explosion power must be finite and non-negative, got {power}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn strike_lightning(&mut self, location: Location, _effect_only: bool) -> SdkResult<EntityId> {
+        let kind = NamespacedKey::minecraft("lightning_bolt")?;
+        World::spawn_entity(self, kind, location)
+    }
+
+    fn biome(&self, pos: BlockPos) -> NamespacedKey {
+        self.biomes
+            .get(&(pos.x, pos.y, pos.z))
+            .cloned()
+            .unwrap_or_else(default_biome)
+    }
+
+    fn ray_trace_blocks(
+        &self,
+        start: Location,
+        direction: Vec3,
+        max_distance: f64,
+    ) -> Option<RayTraceHit> {
+        if !max_distance.is_finite() || max_distance < 0.0 {
+            return None;
+        }
+        if !start.x.is_finite()
+            || !start.y.is_finite()
+            || !start.z.is_finite()
+            || !direction.x.is_finite()
+            || !direction.y.is_finite()
+            || !direction.z.is_finite()
+        {
+            return None;
+        }
+        let len =
+            (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z)
+                .sqrt();
+        if !len.is_finite() || len == 0.0 {
+            return None;
+        }
+        let dx = direction.x / len;
+        let dy = direction.y / len;
+        let dz = direction.z / len;
+
+        const STEP: f64 = 0.1;
+        let air = BlockState::air();
+        let mut last_pos: Option<BlockPos> = None;
+        let mut dist: f64 = 0.0;
+
+        loop {
+            let clamped = dist.min(max_distance);
+            let x = start.x + dx * clamped;
+            let y = start.y + dy * clamped;
+            let z = start.z + dz * clamped;
+            let pos = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
+
+            if last_pos != Some(pos) {
+                last_pos = Some(pos);
+                let block = self.get_block(pos);
+                if block != air {
+                    return Some(RayTraceHit {
+                        block_pos: pos,
+                        hit_location: Location::at(start.world.clone(), x, y, z),
+                        block,
+                    });
+                }
+            }
+
+            if clamped >= max_distance {
+                return None;
+            }
+            dist += STEP;
+        }
+    }
+
+    fn block_entity(&self, pos: BlockPos) -> Option<&PersistentDataContainer> {
+        self.block_entities.get(&(pos.x, pos.y, pos.z))
+    }
+
+    fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut PersistentDataContainer> {
+        self.block_entities.get_mut(&(pos.x, pos.y, pos.z))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pdc::PdcValue;
 
     #[test]
     fn block_state_air_and_properties() -> SdkResult<()> {
@@ -208,6 +467,133 @@ mod tests {
         let bounds = BoundingBox::new(BlockPos::new(0, 60, 0), BlockPos::new(10, 70, 10));
         let found = world.entities_in_box(&bounds);
         assert_eq!(found, vec![inside]);
+        Ok(())
+    }
+
+    #[test]
+    fn mock_world_environment_time_weather_rules_and_border() -> SdkResult<()> {
+        let mut world = MockWorld::new(WorldId::new("overworld")?);
+        assert_eq!(world.environment(), Environment::Normal);
+        world.set_environment(Environment::Nether);
+        assert_eq!(world.environment(), Environment::Nether);
+
+        assert_eq!(world.difficulty(), Difficulty::Normal);
+        world.set_difficulty(Difficulty::Hard);
+        assert_eq!(world.difficulty(), Difficulty::Hard);
+
+        assert_eq!(world.time(), 0);
+        assert_eq!(world.full_time(), 0);
+        world.set_time(6000);
+        assert_eq!(world.time(), 6000);
+        assert_eq!(world.full_time(), 6000);
+
+        let storm = WeatherState::Thunder {
+            duration_ticks: 1200,
+        };
+        world.set_weather(storm);
+        assert_eq!(world.weather(), storm);
+
+        assert_eq!(world.game_rule("doDaylightCycle"), None);
+        world.set_game_rule("doDaylightCycle", GameRuleValue::Bool(false))?;
+        assert_eq!(
+            world.game_rule("doDaylightCycle"),
+            Some(GameRuleValue::Bool(false))
+        );
+        assert!(world.set_game_rule("  ", GameRuleValue::Int(1)).is_err());
+
+        let border = WorldBorder::new(10.0, -5.0, 200.0, 0.5, 4.0, 10, 20)?;
+        world.set_world_border(border);
+        assert_eq!(world.world_border(), &border);
+        Ok(())
+    }
+
+    #[test]
+    fn mock_world_spawning_effects_biome_and_block_entities() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let mut world = MockWorld::new(world_id.clone());
+        let loc = Location::at(world_id.clone(), 1.5, 64.0, 2.5);
+
+        let zombie_id =
+            World::spawn_entity(&mut world, NamespacedKey::minecraft("zombie")?, loc.clone())?;
+        let item = ItemStack::new(MaterialId::minecraft("diamond")?, 3)?;
+        let item_id = world.drop_item(loc.clone(), item)?;
+        let bolt_id = world.strike_lightning(loc.clone(), true)?;
+        assert_ne!(zombie_id, item_id);
+        assert_ne!(item_id, bolt_id);
+        assert_eq!(world.entities().len(), 3);
+
+        world.create_explosion(loc.clone(), 4.0, false, true)?;
+        assert!(
+            world
+                .create_explosion(loc.clone(), -1.0, false, false)
+                .is_err()
+        );
+        assert!(
+            world
+                .create_explosion(loc.clone(), f32::NAN, false, false)
+                .is_err()
+        );
+        assert!(
+            world
+                .create_explosion(loc, f32::INFINITY, false, false)
+                .is_err()
+        );
+
+        let pos = BlockPos::new(1, 64, 2);
+        assert_eq!(world.biome(pos), NamespacedKey::minecraft("plains")?);
+        let desert = NamespacedKey::minecraft("desert")?;
+        world.set_biome(pos, desert.clone());
+        assert_eq!(world.biome(pos), desert);
+
+        assert!(world.block_entity(pos).is_none());
+        let key = NamespacedKey::new("demo", "owner")?;
+        let mut pdc = PersistentDataContainer::new();
+        pdc.set(key.clone(), PdcValue::String("alice".to_owned()));
+        world.set_block_entity(pos, pdc);
+        assert_eq!(
+            world.block_entity(pos).and_then(|c| c.get(&key)),
+            Some(&PdcValue::String("alice".to_owned()))
+        );
+        if let Some(container) = world.block_entity_mut(pos) {
+            container.set(key.clone(), PdcValue::String("bob".to_owned()));
+        }
+        assert_eq!(
+            world.block_entity(pos).and_then(|c| c.get(&key)),
+            Some(&PdcValue::String("bob".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mock_world_ray_trace_blocks() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let mut world = MockWorld::new(world_id.clone());
+        let stone = BlockState::new(MaterialId::minecraft("stone")?);
+        world.set_block(BlockPos::new(5, 64, 0), stone.clone())?;
+
+        let start = Location::at(world_id, 0.5, 64.5, 0.5);
+        let hit = world.ray_trace_blocks(start.clone(), Vec3::new(2.0, 0.0, 0.0), 10.0);
+        let Some(hit) = hit else {
+            return Err(SdkError::PluginError("expected ray trace hit".to_owned()));
+        };
+        assert_eq!(hit.block_pos, BlockPos::new(5, 64, 0));
+        assert_eq!(hit.block, stone);
+
+        assert!(
+            world
+                .ray_trace_blocks(start.clone(), Vec3::new(1.0, 0.0, 0.0), 3.0)
+                .is_none()
+        );
+        assert!(
+            world
+                .ray_trace_blocks(start.clone(), Vec3::new(0.0, 0.0, 0.0), 10.0)
+                .is_none()
+        );
+        assert!(
+            world
+                .ray_trace_blocks(start, Vec3::new(1.0, 0.0, 0.0), -1.0)
+                .is_none()
+        );
         Ok(())
     }
 }

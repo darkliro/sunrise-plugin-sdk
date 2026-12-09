@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
+use crate::component::Component;
 use crate::event::Cancellable;
-use crate::identity::PlayerId;
-use crate::inventory::{ClickType, InventoryAction, InventoryKind};
+use crate::identity::{InventoryId, PlayerId};
+use crate::inventory::{
+    ClickType, InventoryAction, InventoryHolder, InventoryKind, InventorySection,
+};
 use crate::item::ItemStack;
 use crate::pdc::NamespacedKey;
 use crate::spatial::BlockPos;
@@ -27,7 +30,9 @@ macro_rules! impl_cancellable {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InventoryOpenEvent {
     pub player: PlayerId,
+    pub inventory_id: InventoryId,
     pub inventory_kind: InventoryKind,
+    pub holder: Option<InventoryHolder>,
     pub cancelled: bool,
 }
 
@@ -35,14 +40,20 @@ pub struct InventoryOpenEvent {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InventoryCloseEvent {
     pub player: PlayerId,
+    pub inventory_id: InventoryId,
     pub inventory_kind: InventoryKind,
+    pub holder: Option<InventoryHolder>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InventoryClickEvent {
     pub player: PlayerId,
+    pub inventory_id: InventoryId,
     pub inventory_kind: InventoryKind,
+    pub holder: Option<InventoryHolder>,
+    pub title: Option<Component>,
+    pub clicked_section: Option<InventorySection>,
     pub slot: i32,
     pub raw_slot: i32,
     pub click: ClickType,
@@ -57,7 +68,9 @@ pub struct InventoryClickEvent {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InventoryDragEvent {
     pub player: PlayerId,
+    pub inventory_id: InventoryId,
     pub inventory_kind: InventoryKind,
+    pub holder: Option<InventoryHolder>,
     pub old_cursor: ItemStack,
     pub cursor: Option<ItemStack>,
     pub new_items: BTreeMap<i32, ItemStack>,
@@ -122,8 +135,8 @@ mod tests {
     use super::*;
     use crate::error::SdkResult;
     use crate::event::{EventPriority, dispatch_event};
-    use crate::live_host::LiveServerHost;
     use crate::item::MaterialId;
+    use crate::live_host::LiveServerHost;
 
     fn assert_cancellable_roundtrip<E: Cancellable>(mut event: E) {
         assert!(!event.is_cancelled());
@@ -140,21 +153,33 @@ mod tests {
         let raw_iron = ItemStack::new(MaterialId::minecraft("raw_iron")?, 4)?;
         let sword = ItemStack::new(MaterialId::minecraft("iron_sword")?, 1)?;
 
+        let inv_id = InventoryId(9);
+        let holder = Some(InventoryHolder::Player(player));
+
         assert_cancellable_roundtrip(InventoryOpenEvent {
             player,
+            inventory_id: inv_id,
             inventory_kind: InventoryKind::Barrel,
+            holder: holder.clone(),
             cancelled: false,
         });
 
         let close = InventoryCloseEvent {
             player,
+            inventory_id: inv_id,
             inventory_kind: InventoryKind::Barrel,
+            holder: holder.clone(),
         };
         assert_eq!(close.inventory_kind, InventoryKind::Barrel);
+        assert_eq!(close.inventory_id, inv_id);
 
         assert_cancellable_roundtrip(InventoryClickEvent {
             player,
+            inventory_id: inv_id,
             inventory_kind: InventoryKind::Chest(3),
+            holder: holder.clone(),
+            title: Some(Component::text("Shop")),
+            clicked_section: Some(InventorySection::Top),
             slot: 0,
             raw_slot: 0,
             click: ClickType::ShiftLeft,
@@ -169,7 +194,9 @@ mod tests {
         new_items.insert(1, iron.clone());
         assert_cancellable_roundtrip(InventoryDragEvent {
             player,
+            inventory_id: inv_id,
             inventory_kind: InventoryKind::ShulkerBox,
+            holder,
             old_cursor: iron.clone(),
             cursor: None,
             new_items,
@@ -214,19 +241,24 @@ mod tests {
         });
 
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe_cancellable::<InventoryClickEvent>(
-            "shop-lock",
-            EventPriority::High,
-            false,
-            |event, _| {
-                if event.inventory_kind == InventoryKind::Merchant {
-                    event.set_cancelled(true);
-                }
-            },
-        );
+        host.event_bus_mut()
+            .subscribe_cancellable::<InventoryClickEvent>(
+                "shop-lock",
+                EventPriority::High,
+                false,
+                |event, _| {
+                    if event.inventory_kind == InventoryKind::Merchant {
+                        event.set_cancelled(true);
+                    }
+                },
+            );
         let mut click = InventoryClickEvent {
             player,
+            inventory_id: InventoryId(10),
             inventory_kind: InventoryKind::Merchant,
+            holder: None,
+            title: None,
+            clicked_section: Some(InventorySection::Top),
             slot: 2,
             raw_slot: 2,
             click: ClickType::NumberKey,

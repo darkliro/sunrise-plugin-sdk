@@ -286,9 +286,10 @@ mod tests {
     #[test]
     fn world_lifecycle_and_chunk_events_construct_and_dispatch() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe("w", EventPriority::Normal, |e: &mut ChunkLoadEvent, _| {
-            e.is_new_chunk = false;
-        });
+        host.event_bus_mut()
+            .subscribe("w", EventPriority::Normal, |e: &mut ChunkLoadEvent, _| {
+                e.is_new_chunk = false;
+            });
 
         let load = WorldLoadEvent::new(world("overworld"));
         assert_eq!(load.world.as_str(), "overworld");

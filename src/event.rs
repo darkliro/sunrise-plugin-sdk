@@ -140,9 +140,7 @@ impl EventBus {
     }
 
     pub fn listener_count_for<E: 'static>(&self) -> usize {
-        self.handlers
-            .get(&TypeId::of::<E>())
-            .map_or(0, Vec::len)
+        self.handlers.get(&TypeId::of::<E>()).map_or(0, Vec::len)
     }
 
     fn register(
@@ -170,10 +168,7 @@ impl EventBus {
     }
 }
 
-pub fn dispatch_event<E: 'static>(
-    ctx: &mut dyn ServerContext,
-    event: &mut E,
-) -> SdkResult<()> {
+pub fn dispatch_event<E: 'static>(ctx: &mut dyn ServerContext, event: &mut E) -> SdkResult<()> {
     ctx.enter_dispatch()?;
     let handlers = ctx.event_bus().snapshot(TypeId::of::<E>());
     for handler in handlers {
@@ -340,11 +335,11 @@ mod tests {
         }
 
         let mut host = LiveServerHost::new();
-        let id_a1 = host
-            .event_bus_mut()
-            .subscribe("alpha", EventPriority::Low, |e: &mut PingEvent, _| {
-                e.hits.push("a1");
-            });
+        let id_a1 =
+            host.event_bus_mut()
+                .subscribe("alpha", EventPriority::Low, |e: &mut PingEvent, _| {
+                    e.hits.push("a1");
+                });
         host.event_bus_mut()
             .subscribe("alpha", EventPriority::Normal, |e: &mut PingEvent, _| {
                 e.hits.push("a2");
@@ -506,14 +501,11 @@ mod tests {
                 e.radius = 5.0;
             },
         );
-        host.event_bus_mut().subscribe(
-            "p",
-            EventPriority::Normal,
-            |e: &mut ParentDamage, _| {
+        host.event_bus_mut()
+            .subscribe("p", EventPriority::Normal, |e: &mut ParentDamage, _| {
                 e.damage *= 2.0;
                 e.cancelled = true;
-            },
-        );
+            });
 
         let mut event = ChildExplosionDamage {
             damage: 6.0,

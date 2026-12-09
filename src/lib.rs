@@ -60,6 +60,7 @@ pub mod prelude {
     pub use crate::config::{
         ConfigFormat, ConfigStore, FileConfigStore, MemoryConfigStore, load_or_default_raw,
     };
+    pub use crate::data_components::{DataComponentMap, ItemRarity};
     pub use crate::entity::{
         Entity, EntityId, EntityUuid, EquipmentSlot, EquipmentSlotGroup, LivingEntity, SpawnReason,
     };
@@ -72,8 +73,8 @@ pub mod prelude {
         dispatch_sub_event,
     };
     pub use crate::events::{
-        AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent,
-        EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, InventoryClickEvent,
+        AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,
+        EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, EventResult, InventoryClickEvent,
         InventoryCloseEvent, InventoryOpenEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
     };
     pub use crate::feedback::{
@@ -85,8 +86,10 @@ pub mod prelude {
         AsyncOnceTask, AsyncRepeatingTask, FoliaTaskHandle, FoliaTaskId, OnceTask, RepeatingTask,
         TaskExecutionState, TestFoliaScheduler,
     };
-    pub use crate::identity::{PlayerId, PlayerRef, WorldId};
-    pub use crate::inventory::{Inventory, InventoryKind};
+    pub use crate::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
+    pub use crate::inventory::{
+        Inventory, InventoryHolder, InventoryKind, InventorySection, InventoryView,
+    };
     pub use crate::item::{ItemStack, MaterialId};
     pub use crate::item_meta::{
         ArmorTrim, BannerPattern, BookGeneration, FireworkEffect, ItemFlag, ItemMetaData,
@@ -101,7 +104,7 @@ pub mod prelude {
     pub use crate::permission::{
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
     };
-    pub use crate::player::{MockPlayer, Player};
+    pub use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
     pub use crate::plugin::{CommandResult, PluginMeta, ServiceRegistry};
     pub use crate::potion::{PotionEffect, PotionEffectType};
     pub use crate::progression::{
@@ -119,7 +122,7 @@ pub mod prelude {
     pub use crate::server::{MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
-    pub use crate::world::{BlockState, EntitySnapshot, MockWorld, World};
+    pub use crate::world::{BlockState, EntitySnapshot, MockWorld, RayTraceHit, World};
     pub use crate::world_services::{
         BoundingBox, CuboidRegion, EconomyProvider, GameMode, PlaceholderResolver,
     };

@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
+use crate::attribute::AttributeModifier;
 use crate::component::Component;
+use crate::data_components::{
+    DataComponentMap, EquippableProperties, FoodProperties, ToolProperties,
+};
 use crate::error::{SdkError, SdkResult};
-use crate::item_meta::{ItemFlag, ItemMetaData};
-use crate::pdc::{NamespacedKey, PersistentDataContainer};
+use crate::item_meta::{ArmorTrim, ItemFlag, ItemMetaData};
+use crate::pdc::NamespacedKey;
 
 pub const MAX_STACK_SIZE: u8 = 99;
 
@@ -50,14 +53,8 @@ impl FromStr for MaterialId {
 pub struct ItemStack {
     pub material: MaterialId,
     pub amount: u8,
-    pub display_name: Option<Component>,
-    pub lore: Vec<Component>,
-    pub enchantments: BTreeMap<NamespacedKey, u16>,
-    pub custom_model_data: Option<i32>,
-    pub unbreakable: bool,
-    pub pdc: PersistentDataContainer,
-    pub flags: BTreeSet<ItemFlag>,
-    pub meta: Option<ItemMetaData>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub components: DataComponentMap,
 }
 
 impl ItemStack {
@@ -70,14 +67,7 @@ impl ItemStack {
         Ok(Self {
             material,
             amount,
-            display_name: None,
-            lore: Vec::new(),
-            enchantments: BTreeMap::new(),
-            custom_model_data: None,
-            unbreakable: false,
-            pdc: PersistentDataContainer::new(),
-            flags: BTreeSet::new(),
-            meta: None,
+            components: DataComponentMap::default(),
         })
     }
 
@@ -85,57 +75,100 @@ impl ItemStack {
         self.amount == 0
     }
 
+    pub fn max_stack_size(&self) -> u8 {
+        self.components.max_stack_size.unwrap_or(64)
+    }
+
     pub fn with_display_name(mut self, name: Component) -> Self {
-        self.display_name = Some(name);
+        self.components.custom_name = Some(name);
         self
     }
 
     pub fn with_lore(mut self, lore: Vec<Component>) -> Self {
-        self.lore = lore;
+        self.components.lore = lore;
         self
     }
 
     pub fn with_enchantment(mut self, key: NamespacedKey, level: u16) -> Self {
-        self.enchantments.insert(key, level);
+        self.components.enchantments.insert(key, level);
         self
     }
 
     pub fn with_custom_model_data(mut self, data: i32) -> Self {
-        self.custom_model_data = Some(data);
+        self.components.custom_model_data = Some(data);
         self
     }
 
     pub fn with_unbreakable(mut self, unbreakable: bool) -> Self {
-        self.unbreakable = unbreakable;
+        self.components.unbreakable = unbreakable;
         self
     }
 
     pub fn with_flag(mut self, flag: ItemFlag) -> Self {
-        self.flags.insert(flag);
+        self.components.flags.insert(flag);
         self
     }
 
     pub fn with_meta(mut self, meta: ItemMetaData) -> Self {
-        self.meta = Some(meta);
+        self.components.apply_meta(meta);
+        self
+    }
+
+    pub fn with_dyed_color(mut self, color: (u8, u8, u8)) -> Self {
+        self.components.dyed_color = Some(color);
+        self
+    }
+
+    pub fn with_trim(mut self, trim: ArmorTrim) -> Self {
+        self.components.trim = Some(trim);
+        self
+    }
+
+    pub fn with_damage(mut self, damage: u32) -> Self {
+        self.components.damage = Some(damage);
+        self
+    }
+
+    pub fn with_max_damage(mut self, max_damage: u32) -> Self {
+        self.components.max_damage = Some(max_damage);
+        self
+    }
+
+    pub fn with_max_stack_size(mut self, size: u8) -> SdkResult<Self> {
+        self.components.set_max_stack_size(size)?;
+        Ok(self)
+    }
+
+    pub fn with_food(mut self, food: FoodProperties) -> Self {
+        self.components.food = Some(food);
+        self
+    }
+
+    pub fn with_tool(mut self, tool: ToolProperties) -> Self {
+        self.components.tool = Some(tool);
+        self
+    }
+
+    pub fn with_equippable(mut self, equippable: EquippableProperties) -> Self {
+        self.components.equippable = Some(equippable);
+        self
+    }
+
+    pub fn with_attribute_modifier(mut self, modifier: AttributeModifier) -> Self {
+        self.components.attribute_modifiers.push(modifier);
         self
     }
 
     pub fn can_stack_with(&self, other: &Self) -> bool {
-        self.material == other.material
-            && self.display_name == other.display_name
-            && self.lore == other.lore
-            && self.enchantments == other.enchantments
-            && self.custom_model_data == other.custom_model_data
-            && self.unbreakable == other.unbreakable
-            && self.pdc == other.pdc
-            && self.flags == other.flags
-            && self.meta == other.meta
+        self.material == other.material && self.components == other.components
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attribute::AttributeOperation;
+    use crate::entity::{EquipmentSlot, EquipmentSlotGroup};
     use crate::pdc::PdcValue;
 
     #[test]
@@ -167,6 +200,7 @@ mod tests {
 
         let empty = ItemStack::new(stone.clone(), 0)?;
         assert!(empty.is_empty());
+        assert_eq!(empty.max_stack_size(), 64);
 
         let normal = ItemStack::new(stone.clone(), 64)?;
         assert!(!normal.is_empty());
@@ -174,8 +208,16 @@ mod tests {
         let max_cap = ItemStack::new(stone.clone(), MAX_STACK_SIZE)?;
         assert!(!max_cap.is_empty());
 
-        let overflow = ItemStack::new(stone, MAX_STACK_SIZE + 1);
+        let overflow = ItemStack::new(stone.clone(), MAX_STACK_SIZE + 1);
         assert!(matches!(overflow, Err(SdkError::InvalidArgument(_))));
+
+        let custom_cap = ItemStack::new(stone.clone(), 1)?.with_max_stack_size(16)?;
+        assert_eq!(custom_cap.max_stack_size(), 16);
+
+        assert!(matches!(
+            ItemStack::new(stone, 1)?.with_max_stack_size(0),
+            Err(SdkError::InvalidArgument(_))
+        ));
         Ok(())
     }
 
@@ -220,7 +262,8 @@ mod tests {
 
         let mut diff_pdc = b.clone();
         diff_pdc
-            .pdc
+            .components
+            .custom_data
             .set(NamespacedKey::new("plugin", "id")?, PdcValue::Int(1));
         assert!(!a.can_stack_with(&diff_pdc));
 
@@ -239,6 +282,80 @@ mod tests {
                 max_damage: Some(1561),
             }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_dyed_trimmed_leather_chestplate_composes_cleanly() -> SdkResult<()> {
+        let trim = ArmorTrim {
+            material: NamespacedKey::minecraft("amethyst")?,
+            pattern: NamespacedKey::minecraft("silence")?,
+        };
+        let modifier = AttributeModifier::new(
+            NamespacedKey::new("sunrise", "chest_armor")?,
+            4.0,
+            AttributeOperation::AddNumber,
+            EquipmentSlotGroup::Chest,
+        )?;
+
+        let chestplate = ItemStack::new(MaterialId::minecraft("leather_chestplate")?, 1)?
+            .with_damage(18)
+            .with_max_damage(80)
+            .with_dyed_color((140, 32, 220))
+            .with_trim(trim.clone())
+            .with_equippable(EquippableProperties {
+                slot: EquipmentSlot::Chest,
+                dispensable: true,
+                swappable: true,
+                damage_on_hurt: true,
+            })
+            .with_attribute_modifier(modifier.clone());
+
+        assert_eq!(chestplate.components.damage, Some(18));
+        assert_eq!(chestplate.components.max_damage, Some(80));
+        assert_eq!(chestplate.components.dyed_color, Some((140, 32, 220)));
+        assert_eq!(chestplate.components.trim, Some(trim));
+        assert_eq!(
+            chestplate.components.equippable,
+            Some(EquippableProperties {
+                slot: EquipmentSlot::Chest,
+                dispensable: true,
+                swappable: true,
+                damage_on_hurt: true,
+            })
+        );
+        assert_eq!(chestplate.components.attribute_modifiers, vec![modifier]);
+
+        let via_meta = ItemStack::new(MaterialId::minecraft("leather_chestplate")?, 1)?
+            .with_meta(ItemMetaData::Damageable {
+                damage: 18,
+                max_damage: Some(80),
+            })
+            .with_meta(ItemMetaData::LeatherArmor {
+                color: (140, 32, 220),
+            })
+            .with_meta(ItemMetaData::Armor {
+                trim: chestplate.components.trim.clone(),
+            });
+
+        assert_eq!(via_meta.components.damage, Some(18));
+        assert_eq!(via_meta.components.max_damage, Some(80));
+        assert_eq!(via_meta.components.dyed_color, Some((140, 32, 220)));
+        assert_eq!(via_meta.components.trim, chestplate.components.trim);
+
+        let food_tool = ItemStack::new(MaterialId::minecraft("golden_apple")?, 1)?
+            .with_food(FoodProperties {
+                nutrition: 4,
+                saturation: 9.6,
+                can_always_eat: true,
+            })
+            .with_tool(ToolProperties {
+                default_mining_speed: 1.5,
+                damage_per_block: 1,
+            });
+        assert!(food_tool.components.food.is_some());
+        assert!(food_tool.components.tool.is_some());
+
         Ok(())
     }
 }

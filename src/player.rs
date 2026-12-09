@@ -1,13 +1,118 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::admin::ResourcePackRequest;
+use crate::attribute::{Attribute, AttributeInstance};
 use crate::component::Component;
 use crate::error::{SdkError, SdkResult};
-use crate::identity::{PlayerId, PlayerRef};
-use crate::inventory::{Inventory, InventoryKind};
+use crate::feedback::Title;
+use crate::identity::{InventoryId, PlayerId, PlayerRef};
+use crate::inventory::{Inventory, InventoryKind, InventoryView};
 use crate::item::MaterialId;
-use crate::spatial::Location;
+use crate::pdc::PersistentDataContainer;
+use crate::potion::{PotionEffect, PotionEffectType};
+use crate::spatial::{Location, Vec3};
 use crate::world_services::GameMode;
+
+pub trait OfflinePlayer {
+    fn id(&self) -> PlayerId;
+    fn name(&self) -> Option<&str>;
+    fn is_online(&self) -> bool;
+    fn is_op(&self) -> bool;
+    fn set_op(&mut self, op: bool);
+    fn is_banned(&self) -> bool;
+    fn is_whitelisted(&self) -> bool;
+    fn first_played_ms(&self) -> u64;
+    fn last_seen_ms(&self) -> u64;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockOfflinePlayer {
+    id: PlayerId,
+    name: Option<String>,
+    online: bool,
+    op: bool,
+    banned: bool,
+    whitelisted: bool,
+    first_played_ms: u64,
+    last_seen_ms: u64,
+}
+
+impl MockOfflinePlayer {
+    pub fn new(id: PlayerId, name: Option<String>) -> Self {
+        Self {
+            id,
+            name,
+            online: false,
+            op: false,
+            banned: false,
+            whitelisted: false,
+            first_played_ms: 0,
+            last_seen_ms: 0,
+        }
+    }
+
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.name = name;
+    }
+
+    pub fn set_online(&mut self, online: bool) {
+        self.online = online;
+    }
+
+    pub fn set_banned(&mut self, banned: bool) {
+        self.banned = banned;
+    }
+
+    pub fn set_whitelisted(&mut self, whitelisted: bool) {
+        self.whitelisted = whitelisted;
+    }
+
+    pub fn set_first_played_ms(&mut self, ts_ms: u64) {
+        self.first_played_ms = ts_ms;
+    }
+
+    pub fn set_last_seen_ms(&mut self, ts_ms: u64) {
+        self.last_seen_ms = ts_ms;
+    }
+}
+
+impl OfflinePlayer for MockOfflinePlayer {
+    fn id(&self) -> PlayerId {
+        self.id
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn is_online(&self) -> bool {
+        self.online
+    }
+
+    fn is_op(&self) -> bool {
+        self.op
+    }
+
+    fn set_op(&mut self, op: bool) {
+        self.op = op;
+    }
+
+    fn is_banned(&self) -> bool {
+        self.banned
+    }
+
+    fn is_whitelisted(&self) -> bool {
+        self.whitelisted
+    }
+
+    fn first_played_ms(&self) -> u64 {
+        self.first_played_ms
+    }
+
+    fn last_seen_ms(&self) -> u64 {
+        self.last_seen_ms
+    }
+}
 
 pub trait Player {
     fn id(&self) -> PlayerId;
@@ -55,6 +160,37 @@ pub trait Player {
     fn ping_ms(&self) -> u32;
     fn locale(&self) -> &str;
     fn send_resource_pack(&mut self, req: ResourcePackRequest);
+
+    fn open_inventory(&mut self, inventory: Inventory, title: Component) -> SdkResult<InventoryId>;
+    fn close_inventory(&mut self);
+    fn open_view(&self) -> Option<&InventoryView>;
+    fn open_view_mut(&mut self) -> Option<&mut InventoryView>;
+    fn ender_chest(&self) -> &Inventory;
+    fn ender_chest_mut(&mut self) -> &mut Inventory;
+
+    fn has_permission(&self, node: &str) -> bool;
+    fn is_op(&self) -> bool;
+    fn set_op(&mut self, op: bool);
+
+    fn pdc(&self) -> &PersistentDataContainer;
+    fn pdc_mut(&mut self) -> &mut PersistentDataContainer;
+    fn potion_effects(&self) -> &[PotionEffect];
+    fn add_potion_effect(&mut self, effect: PotionEffect);
+    fn remove_potion_effect(&mut self, kind: &PotionEffectType);
+    fn attribute(&self, attr: Attribute) -> Option<&AttributeInstance>;
+    fn attribute_mut(&mut self, attr: Attribute) -> Option<&mut AttributeInstance>;
+
+    fn velocity(&self) -> Vec3;
+    fn set_velocity(&mut self, v: Vec3);
+    fn is_sneaking(&self) -> bool;
+    fn set_sneaking(&mut self, sneaking: bool);
+    fn eye_location(&self) -> Location;
+    fn is_vanished(&self) -> bool;
+    fn set_vanished(&mut self, vanished: bool);
+    fn ip_address(&self) -> Option<&str>;
+    fn perform_command(&mut self, cmd: &str) -> SdkResult<bool>;
+    fn send_action_bar(&mut self, msg: &Component);
+    fn send_title(&mut self, title: &Title);
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +219,43 @@ pub struct MockPlayer {
     ping_ms: u32,
     locale: String,
     sent_resource_packs: Vec<ResourcePackRequest>,
+    open_view: Option<InventoryView>,
+    next_inventory_id: u64,
+    ender_chest: Inventory,
+    op: bool,
+    permissions: BTreeMap<String, bool>,
+    pdc: PersistentDataContainer,
+    potion_effects: Vec<PotionEffect>,
+    attributes: HashMap<Attribute, AttributeInstance>,
+    velocity: Vec3,
+    sneaking: bool,
+    vanished: bool,
+    ip_address: Option<String>,
+    performed_commands: Vec<String>,
+    sent_action_bars: Vec<Component>,
+    sent_titles: Vec<Title>,
+}
+
+fn default_player_attributes() -> HashMap<Attribute, AttributeInstance> {
+    let all = [
+        Attribute::MaxHealth,
+        Attribute::FollowRange,
+        Attribute::KnockbackResistance,
+        Attribute::MovementSpeed,
+        Attribute::FlyingSpeed,
+        Attribute::AttackDamage,
+        Attribute::AttackKnockback,
+        Attribute::AttackSpeed,
+        Attribute::Armor,
+        Attribute::ArmorToughness,
+        Attribute::Luck,
+        Attribute::Scale,
+        Attribute::StepHeight,
+        Attribute::Gravity,
+    ];
+    all.into_iter()
+        .map(|attr| (attr, AttributeInstance::new(attr)))
+        .collect()
 }
 
 impl MockPlayer {
@@ -112,6 +285,21 @@ impl MockPlayer {
             ping_ms: 0,
             locale: "en_us".to_owned(),
             sent_resource_packs: Vec::new(),
+            open_view: None,
+            next_inventory_id: 0,
+            ender_chest: Inventory::new(InventoryKind::EnderChest),
+            op: false,
+            permissions: BTreeMap::new(),
+            pdc: PersistentDataContainer::new(),
+            potion_effects: Vec::new(),
+            attributes: default_player_attributes(),
+            velocity: Vec3::default(),
+            sneaking: false,
+            vanished: false,
+            ip_address: None,
+            performed_commands: Vec::new(),
+            sent_action_bars: Vec::new(),
+            sent_titles: Vec::new(),
         }
     }
 
@@ -133,6 +321,30 @@ impl MockPlayer {
 
     pub fn set_locale(&mut self, locale: impl Into<String>) {
         self.locale = locale.into();
+    }
+
+    pub fn set_permission(&mut self, node: impl Into<String>, value: bool) {
+        self.permissions.insert(node.into(), value);
+    }
+
+    pub fn clear_permission(&mut self, node: &str) {
+        self.permissions.remove(node);
+    }
+
+    pub fn set_ip_address(&mut self, ip: Option<String>) {
+        self.ip_address = ip;
+    }
+
+    pub fn performed_commands(&self) -> &[String] {
+        &self.performed_commands
+    }
+
+    pub fn sent_action_bars(&self) -> &[Component] {
+        &self.sent_action_bars
+    }
+
+    pub fn sent_titles(&self) -> &[Title] {
+        &self.sent_titles
     }
 }
 
@@ -336,6 +548,153 @@ impl Player for MockPlayer {
     fn send_resource_pack(&mut self, req: ResourcePackRequest) {
         self.sent_resource_packs.push(req);
     }
+
+    fn open_inventory(&mut self, inventory: Inventory, title: Component) -> SdkResult<InventoryId> {
+        if !self.online {
+            return Err(SdkError::InvalidArgument(
+                "cannot open inventory for an offline player".to_owned(),
+            ));
+        }
+        let (id, top) = if inventory.id() == InventoryId(0) {
+            self.next_inventory_id = self.next_inventory_id.saturating_add(1);
+            let assigned = InventoryId::new(self.next_inventory_id);
+            (assigned, inventory.with_id(assigned))
+        } else {
+            (inventory.id(), inventory)
+        };
+        self.open_view = Some(InventoryView {
+            viewer: self.id,
+            top,
+            bottom_kind: InventoryKind::Player,
+            title,
+        });
+        Ok(id)
+    }
+
+    fn close_inventory(&mut self) {
+        self.open_view = None;
+    }
+
+    fn open_view(&self) -> Option<&InventoryView> {
+        self.open_view.as_ref()
+    }
+
+    fn open_view_mut(&mut self) -> Option<&mut InventoryView> {
+        self.open_view.as_mut()
+    }
+
+    fn ender_chest(&self) -> &Inventory {
+        &self.ender_chest
+    }
+
+    fn ender_chest_mut(&mut self) -> &mut Inventory {
+        &mut self.ender_chest
+    }
+
+    fn has_permission(&self, node: &str) -> bool {
+        self.permissions.get(node).copied().unwrap_or(self.op)
+    }
+
+    fn is_op(&self) -> bool {
+        self.op
+    }
+
+    fn set_op(&mut self, op: bool) {
+        self.op = op;
+    }
+
+    fn pdc(&self) -> &PersistentDataContainer {
+        &self.pdc
+    }
+
+    fn pdc_mut(&mut self) -> &mut PersistentDataContainer {
+        &mut self.pdc
+    }
+
+    fn potion_effects(&self) -> &[PotionEffect] {
+        &self.potion_effects
+    }
+
+    fn add_potion_effect(&mut self, effect: PotionEffect) {
+        if let Some(existing) = self
+            .potion_effects
+            .iter_mut()
+            .find(|e| e.effect_type() == effect.effect_type())
+        {
+            *existing = effect;
+        } else {
+            self.potion_effects.push(effect);
+        }
+    }
+
+    fn remove_potion_effect(&mut self, kind: &PotionEffectType) {
+        self.potion_effects.retain(|e| e.effect_type() != kind);
+    }
+
+    fn attribute(&self, attr: Attribute) -> Option<&AttributeInstance> {
+        self.attributes.get(&attr)
+    }
+
+    fn attribute_mut(&mut self, attr: Attribute) -> Option<&mut AttributeInstance> {
+        self.attributes.get_mut(&attr)
+    }
+
+    fn velocity(&self) -> Vec3 {
+        self.velocity
+    }
+
+    fn set_velocity(&mut self, v: Vec3) {
+        self.velocity = v;
+    }
+
+    fn is_sneaking(&self) -> bool {
+        self.sneaking
+    }
+
+    fn set_sneaking(&mut self, sneaking: bool) {
+        self.sneaking = sneaking;
+    }
+
+    fn eye_location(&self) -> Location {
+        let mut loc = self.location.clone();
+        loc.y += if self.sneaking { 1.27 } else { 1.62 };
+        loc
+    }
+
+    fn is_vanished(&self) -> bool {
+        self.vanished
+    }
+
+    fn set_vanished(&mut self, vanished: bool) {
+        self.vanished = vanished;
+    }
+
+    fn ip_address(&self) -> Option<&str> {
+        self.ip_address.as_deref()
+    }
+
+    fn perform_command(&mut self, cmd: &str) -> SdkResult<bool> {
+        if !self.online {
+            return Err(SdkError::InvalidArgument(
+                "cannot perform command for an offline player".to_owned(),
+            ));
+        }
+        if cmd.trim().is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "command must not be empty".to_owned(),
+            ));
+        }
+        self.performed_commands.push(cmd.to_owned());
+        Ok(true)
+    }
+
+    fn send_action_bar(&mut self, msg: &Component) {
+        self.sent_action_bars.push(msg.clone());
+    }
+
+    fn send_title(&mut self, title: &Title) {
+        self.sent_titles.push(title.clone());
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +702,7 @@ mod tests {
     use super::*;
     use crate::identity::WorldId;
     use crate::item::{ItemStack, MaterialId};
+    use crate::pdc::{NamespacedKey, PdcValue};
 
     #[test]
     fn mock_player_state_and_mutations() -> SdkResult<()> {
@@ -358,44 +718,30 @@ mod tests {
         assert_eq!(player.food_level(), 20);
         assert!(player.is_online());
 
-        let dest = Location::new(world, 10.0, 72.0, -5.0, 90.0, 0.0);
+        let dest = Location::at(world.clone(), 10.0, 70.0, -5.0);
         player.teleport(dest.clone())?;
         assert_eq!(player.location(), dest);
 
         player.set_game_mode(GameMode::Creative);
         assert_eq!(player.game_mode(), GameMode::Creative);
 
-        player.set_health(12.5)?;
-        assert_eq!(player.health(), 12.5);
+        player.set_health(15.5)?;
+        assert_eq!(player.health(), 15.5);
         assert!(player.set_health(-1.0).is_err());
         assert!(player.set_health(f32::NAN).is_err());
 
-        player.set_food_level(15);
-        assert_eq!(player.food_level(), 15);
-        player.set_food_level(99);
+        player.set_food_level(25);
         assert_eq!(player.food_level(), 20);
 
-        let apple = ItemStack::new(MaterialId::minecraft("apple")?, 4)?;
-        player.inventory_mut().set(0, Some(apple.clone()))?;
-        assert_eq!(player.inventory().get(0)?, Some(&apple));
-        Ok(())
-    }
+        let stone = ItemStack::new(MaterialId::minecraft("stone")?, 16)?;
+        player.inventory_mut().set(0, Some(stone.clone()))?;
+        assert_eq!(player.inventory().get(0)?, Some(&stone));
 
-    #[test]
-    fn mock_player_messages_and_kick() -> SdkResult<()> {
-        let world = WorldId::new("overworld")?;
-        let mut player = MockPlayer::new(
-            PlayerId::new(7),
-            "Alex",
-            Location::at(world.clone(), 0.0, 64.0, 0.0),
-        );
+        let greeting = Component::text("Welcome!");
+        player.send_component(&greeting);
+        assert_eq!(player.sent_components(), &[greeting]);
 
-        let welcome = Component::text("Welcome!");
-        player.send_component(&welcome);
-        assert_eq!(player.sent_components(), &[welcome]);
-        assert!(player.kick_reason().is_none());
-
-        let reason = Component::text("Server restarting");
+        let reason = Component::text("Goodbye");
         player.kick(&reason);
         assert!(!player.is_online());
         assert_eq!(player.kick_reason(), Some(&reason));
@@ -527,6 +873,191 @@ mod tests {
         };
         player.send_resource_pack(pack.clone());
         assert_eq!(player.sent_resource_packs(), &[pack]);
+        Ok(())
+    }
+
+    #[test]
+    fn mock_offline_player_lifecycle() {
+        let id = PlayerId::new(77);
+        let mut offline = MockOfflinePlayer::new(id, Some("Alex".to_owned()));
+
+        assert_eq!(offline.id(), id);
+        assert_eq!(offline.name(), Some("Alex"));
+        assert!(!offline.is_online());
+        assert!(!offline.is_op());
+        assert!(!offline.is_banned());
+        assert!(!offline.is_whitelisted());
+        assert_eq!(offline.first_played_ms(), 0);
+        assert_eq!(offline.last_seen_ms(), 0);
+
+        offline.set_online(true);
+        offline.set_op(true);
+        offline.set_banned(true);
+        offline.set_whitelisted(true);
+        offline.set_first_played_ms(1_700_000_000_000);
+        offline.set_last_seen_ms(1_700_000_500_000);
+        offline.set_name(None);
+
+        assert_eq!(offline.name(), None);
+        assert!(offline.is_online());
+        assert!(offline.is_op());
+        assert!(offline.is_banned());
+        assert!(offline.is_whitelisted());
+        assert_eq!(offline.first_played_ms(), 1_700_000_000_000);
+        assert_eq!(offline.last_seen_ms(), 1_700_000_500_000);
+    }
+
+    #[test]
+    fn mock_player_gui_and_ender_chest() -> SdkResult<()> {
+        let world = WorldId::new("overworld")?;
+        let mut player = MockPlayer::new(
+            PlayerId::new(20),
+            "Builder",
+            Location::at(world, 0.0, 64.0, 0.0),
+        );
+
+        assert!(player.open_view().is_none());
+        let chest = Inventory::new(InventoryKind::Chest(3));
+        let title = Component::text("Shop");
+        let inv_id = player.open_inventory(chest, title.clone())?;
+        assert_ne!(inv_id, InventoryId(0));
+
+        let view = player
+            .open_view()
+            .ok_or_else(|| SdkError::InvalidArgument("expected open view".to_owned()))?;
+        assert_eq!(view.viewer, PlayerId::new(20));
+        assert_eq!(view.title, title);
+        assert_eq!(view.top.id(), inv_id);
+
+        if let Some(view_mut) = player.open_view_mut() {
+            view_mut.title = Component::text("Updated Shop");
+        }
+        assert_eq!(
+            player.open_view().map(|v| &v.title),
+            Some(&Component::text("Updated Shop"))
+        );
+
+        player.close_inventory();
+        assert!(player.open_view().is_none());
+
+        let diamond = ItemStack::new(MaterialId::minecraft("diamond")?, 4)?;
+        player.ender_chest_mut().set(0, Some(diamond.clone()))?;
+        assert_eq!(player.ender_chest().get(0)?, Some(&diamond));
+        assert_eq!(player.ender_chest().kind(), InventoryKind::EnderChest);
+
+        player.kick(&Component::text("bye"));
+        assert!(
+            player
+                .open_inventory(Inventory::new(InventoryKind::Hopper), Component::text("x"))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mock_player_permissions_pdc_potions_and_attributes() -> SdkResult<()> {
+        let world = WorldId::new("overworld")?;
+        let mut player = MockPlayer::new(
+            PlayerId::new(21),
+            "Mage",
+            Location::at(world, 0.0, 64.0, 0.0),
+        );
+
+        assert!(!player.is_op());
+        assert!(!player.has_permission("sunrise.fly"));
+        player.set_permission("sunrise.fly", true);
+        assert!(player.has_permission("sunrise.fly"));
+        player.set_op(true);
+        assert!(player.is_op());
+        assert!(player.has_permission("sunrise.anything"));
+        player.set_permission("sunrise.blocked", false);
+        assert!(!player.has_permission("sunrise.blocked"));
+        player.clear_permission("sunrise.blocked");
+        assert!(player.has_permission("sunrise.blocked"));
+
+        let key = NamespacedKey::new("sunrise", "mana")?;
+        player.pdc_mut().set(key.clone(), PdcValue::Int(100));
+        assert_eq!(player.pdc().get(&key), Some(&PdcValue::Int(100)));
+
+        let speed1 = PotionEffect::new(PotionEffectType::speed(), 200, 0, false, true, true)?;
+        let speed2 = PotionEffect::new(PotionEffectType::speed(), 400, 1, false, true, true)?;
+        let regen = PotionEffect::new(PotionEffectType::regeneration(), 100, 0, false, true, true)?;
+        player.add_potion_effect(speed1);
+        player.add_potion_effect(regen.clone());
+        assert_eq!(player.potion_effects().len(), 2);
+        player.add_potion_effect(speed2.clone());
+        assert_eq!(player.potion_effects().len(), 2);
+        assert_eq!(player.potion_effects()[0], speed2);
+        player.remove_potion_effect(&PotionEffectType::speed());
+        assert_eq!(player.potion_effects(), &[regen]);
+
+        let max_hp = player
+            .attribute(Attribute::MaxHealth)
+            .ok_or_else(|| SdkError::InvalidArgument("missing MaxHealth".to_owned()))?;
+        assert_eq!(
+            max_hp.base_value(),
+            Attribute::MaxHealth.default_base_value()
+        );
+        if let Some(inst) = player.attribute_mut(Attribute::MaxHealth) {
+            inst.set_base_value(40.0)?;
+        }
+        assert_eq!(
+            player
+                .attribute(Attribute::MaxHealth)
+                .map(|a| a.base_value()),
+            Some(40.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mock_player_physics_vanish_commands_and_feedback() -> SdkResult<()> {
+        let world = WorldId::new("overworld")?;
+        let mut player = MockPlayer::new(
+            PlayerId::new(22),
+            "Scout",
+            Location::at(world, 10.0, 64.0, -4.0),
+        );
+
+        assert_eq!(player.velocity(), Vec3::default());
+        let vel = Vec3::new(0.5, 0.42, -0.25);
+        player.set_velocity(vel);
+        assert_eq!(player.velocity(), vel);
+
+        assert!(!player.is_sneaking());
+        assert!((player.eye_location().y - 65.62).abs() < 1e-9);
+        player.set_sneaking(true);
+        assert!(player.is_sneaking());
+        assert!((player.eye_location().y - 65.27).abs() < 1e-9);
+
+        assert!(!player.is_vanished());
+        player.set_vanished(true);
+        assert!(player.is_vanished());
+
+        assert_eq!(player.ip_address(), None);
+        player.set_ip_address(Some("127.0.0.1".to_owned()));
+        assert_eq!(player.ip_address(), Some("127.0.0.1"));
+
+        assert!(player.perform_command("spawn")?);
+        assert_eq!(player.performed_commands(), &["spawn".to_owned()]);
+        assert!(player.perform_command("   ").is_err());
+
+        let bar = Component::text("HP: 20/20");
+        player.send_action_bar(&bar);
+        assert_eq!(player.sent_action_bars(), &[bar]);
+
+        let title = Title::new(
+            Component::text("Victory"),
+            Component::text("Well played"),
+            10,
+            60,
+            10,
+        );
+        player.send_title(&title);
+        assert_eq!(player.sent_titles(), &[title]);
+
+        player.kick(&Component::text("offline"));
+        assert!(player.perform_command("help").is_err());
         Ok(())
     }
 }

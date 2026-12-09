@@ -1,6 +1,9 @@
 use crate::component::Component;
+use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
+use crate::identity::{InventoryId, PlayerId, WorldId};
 use crate::item::{ItemStack, MAX_STACK_SIZE, MaterialId};
+use crate::spatial::BlockPos;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -94,27 +97,64 @@ pub enum InventoryAction {
     Nothing,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum InventoryHolder {
+    Player(PlayerId),
+    Block { world: WorldId, pos: BlockPos },
+    Entity(EntityId),
+    Custom { plugin: String, tag: String },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum InventorySection {
+    Top,
+    Bottom,
+    Outside,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "RawInventory"))]
 pub struct Inventory {
+    #[cfg_attr(feature = "serde", serde(default))]
+    id: InventoryId,
     kind: InventoryKind,
     title: Option<Component>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    holder: Option<InventoryHolder>,
     slots: Vec<Option<ItemStack>>,
 }
 
 impl Inventory {
     pub fn new(kind: InventoryKind) -> Self {
         Self {
+            id: InventoryId(0),
             kind,
             title: None,
+            holder: None,
             slots: vec![None; kind.size()],
         }
+    }
+
+    pub fn with_id(mut self, id: InventoryId) -> Self {
+        self.id = id;
+        self
     }
 
     pub fn with_title(mut self, title: Component) -> Self {
         self.title = Some(title);
         self
+    }
+
+    pub fn with_holder(mut self, holder: InventoryHolder) -> Self {
+        self.holder = Some(holder);
+        self
+    }
+
+    pub fn id(&self) -> InventoryId {
+        self.id
     }
 
     pub fn size(&self) -> usize {
@@ -127,6 +167,10 @@ impl Inventory {
 
     pub fn title(&self) -> Option<&Component> {
         self.title.as_ref()
+    }
+
+    pub fn holder(&self) -> Option<&InventoryHolder> {
+        self.holder.as_ref()
     }
 
     pub fn get(&self, slot: usize) -> SdkResult<Option<&ItemStack>> {
@@ -153,7 +197,7 @@ impl Inventory {
         if item.is_empty() {
             return None;
         }
-        let limit = max_stack.min(MAX_STACK_SIZE);
+        let limit = max_stack.min(item.max_stack_size()).min(MAX_STACK_SIZE);
         if limit == 0 {
             return Some(item);
         }
@@ -218,11 +262,53 @@ impl Inventory {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InventoryView {
+    pub viewer: PlayerId,
+    pub top: Inventory,
+    pub bottom_kind: InventoryKind,
+    pub title: Component,
+}
+
+impl InventoryView {
+    pub fn top_size(&self) -> usize {
+        self.top.size()
+    }
+
+    pub fn is_top_slot(&self, raw_slot: i32) -> bool {
+        raw_slot >= 0 && (raw_slot as usize) < self.top.size()
+    }
+
+    pub fn convert_slot(&self, raw_slot: i32) -> Option<(InventorySection, usize)> {
+        if raw_slot < 0 {
+            return Some((InventorySection::Outside, 0));
+        }
+        let slot = raw_slot as usize;
+        let top_size = self.top_size();
+        if slot < top_size {
+            return Some((InventorySection::Top, slot));
+        }
+        let bottom_offset = slot - top_size;
+        if bottom_offset < 27 {
+            return Some((InventorySection::Bottom, 9 + bottom_offset));
+        }
+        if bottom_offset < 36 {
+            return Some((InventorySection::Bottom, bottom_offset - 27));
+        }
+        None
+    }
+}
+
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 struct RawInventory {
+    #[serde(default)]
+    id: InventoryId,
     kind: InventoryKind,
     title: Option<Component>,
+    #[serde(default)]
+    holder: Option<InventoryHolder>,
     slots: Vec<Option<ItemStack>>,
 }
 
@@ -240,8 +326,10 @@ impl TryFrom<RawInventory> for Inventory {
             )));
         }
         Ok(Self {
+            id: raw.id,
             kind: raw.kind,
             title: raw.title,
+            holder: raw.holder,
             slots: raw.slots,
         })
     }
@@ -364,6 +452,56 @@ mod tests {
         assert_eq!(inv.get(2)?, None);
 
         assert_eq!(inv.remove_item(&dirt, 0), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_id_holder_and_view_slot_conversion() -> SdkResult<()> {
+        let holder = InventoryHolder::Block {
+            world: WorldId::new("overworld")?,
+            pos: BlockPos::new(1, 64, -2),
+        };
+        let inv = Inventory::new(InventoryKind::Chest(3))
+            .with_id(InventoryId(7))
+            .with_holder(holder.clone());
+        assert_eq!(inv.id(), InventoryId(7));
+        assert_eq!(inv.holder(), Some(&holder));
+
+        let view = InventoryView {
+            viewer: PlayerId(1),
+            top: inv,
+            bottom_kind: InventoryKind::Player,
+            title: Component::text("Chest"),
+        };
+        assert_eq!(view.top_size(), 27);
+        assert!(view.is_top_slot(0));
+        assert!(view.is_top_slot(26));
+        assert!(!view.is_top_slot(-1));
+        assert!(!view.is_top_slot(27));
+
+        assert_eq!(
+            view.convert_slot(-999),
+            Some((InventorySection::Outside, 0))
+        );
+        assert_eq!(view.convert_slot(0), Some((InventorySection::Top, 0)));
+        assert_eq!(view.convert_slot(26), Some((InventorySection::Top, 26)));
+        assert_eq!(view.convert_slot(27), Some((InventorySection::Bottom, 9)));
+        assert_eq!(view.convert_slot(53), Some((InventorySection::Bottom, 35)));
+        assert_eq!(view.convert_slot(54), Some((InventorySection::Bottom, 0)));
+        assert_eq!(view.convert_slot(62), Some((InventorySection::Bottom, 8)));
+        assert_eq!(view.convert_slot(63), None);
+        Ok(())
+    }
+
+    #[test]
+    fn add_item_respects_item_max_stack_size_component() -> SdkResult<()> {
+        let mut inv = Inventory::new(InventoryKind::Beacon);
+        let mut stack = ItemStack::new(MaterialId::minecraft("ender_pearl")?, 20)?;
+        stack.components.set_max_stack_size(16)?;
+
+        let leftover = inv.add_item(stack, 64);
+        assert_eq!(inv.get(0)?.map(|s| s.amount), Some(16));
+        assert_eq!(leftover.as_ref().map(|s| s.amount), Some(4));
         Ok(())
     }
 }

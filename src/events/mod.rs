@@ -8,9 +8,14 @@ pub mod player;
 pub mod server;
 pub mod world;
 
-pub use block::{BlockBreakEvent, BlockPlaceEvent};
-pub use entity::{EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent};
+pub use block::{
+    BlockBreakEvent, BlockDispenseEvent, BlockPistonExtendEvent, BlockPistonRetractEvent,
+    BlockPlaceEvent,
+};
+pub use entity::{EntityChangeBlockEvent, EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent};
 pub use inventory::{InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent};
 pub use player::{
-    AsyncChatEvent, AsyncPlayerPreLoginEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
+    AsyncChatEvent, AsyncPlayerPreLoginEvent, ChatRenderer, EventResult,
+    PlayerArmorStandManipulateEvent, PlayerBucketEmptyEvent, PlayerBucketFillEvent,
+    PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
 };
