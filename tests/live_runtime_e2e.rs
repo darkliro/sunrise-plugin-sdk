@@ -264,7 +264,6 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
     );
     assert_eq!(server.server().broadcasts().len(), 1);
 
-    let mut dispatcher = CommandDispatcher::new();
     let shop_spec = CommandSpec::new("shop")
         .alias("s")
         .permission("shop.use")
@@ -281,7 +280,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
 
     let purchased_log = Arc::new(Mutex::new(Vec::<ShopPurchaseEvent>::new()));
     let purchased_for_handler = Arc::clone(&purchased_log);
-    dispatcher.register(
+    server.plugin_context("shop").register_command(
         shop_spec,
         Box::new(move |ctx, _server, sink| {
             let item = ctx.args.get(1).cloned().unwrap_or_default();
@@ -300,7 +299,8 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
             sink.send_message(&format!("Purchased {amount}x {item}"));
             CommandResult::Ok(None)
         }),
-    );
+    )?;
+    let dispatcher = std::mem::take(server.commands_mut());
 
     let alice_actor = CommandActor::Player {
         player: PlayerRef::new(alice_id, "Alice"),

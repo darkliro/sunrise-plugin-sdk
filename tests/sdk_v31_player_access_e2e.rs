@@ -88,14 +88,14 @@ fn names_from_context(context: &dyn ServerContext, prefix: &str) -> Vec<String> 
 
 #[test]
 fn tab_completer_reads_online_players_through_dyn_server_context() -> SdkResult<()> {
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_with_completer(
-        CommandSpec::new("msg").arg(ArgSpec::required("player")),
-        Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
-        Box::new(|_ctx, server, _arg_index, prefix| names_from_context(server, prefix)),
-    );
-
     let mut host = LiveServerHost::new();
+    host.plugin_context("messaging")
+        .register_command_with_completer(
+            CommandSpec::new("msg").arg(ArgSpec::required("player")),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+            Box::new(|_ctx, server, _arg_index, prefix| names_from_context(server, prefix)),
+        )?;
+
     let world = WorldId::new("overworld")?;
     host.server_mut().add_player(MockPlayer::new(
         PlayerId::new(1),
@@ -111,11 +111,11 @@ fn tab_completer_reads_online_players_through_dyn_server_context() -> SdkResult<
     let actor = CommandActor::console();
     let context: &dyn ServerContext = &host;
     assert_eq!(
-        dispatcher.tab_complete(&actor, context, "/msg al"),
+        host.commands().tab_complete(&actor, context, "/msg al"),
         vec!["Alex"]
     );
     assert_eq!(
-        dispatcher.tab_complete(&actor, context, "/msg "),
+        host.commands().tab_complete(&actor, context, "/msg "),
         vec!["Alex", "Bob"]
     );
     Ok(())

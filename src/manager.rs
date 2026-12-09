@@ -7,6 +7,7 @@ use crate::error::{SdkError, SdkResult};
 use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
 use crate::folia::FoliaSchedulerHandle;
 use crate::lifecycle::PluginLogger;
+use crate::live_host::LiveServerHost;
 use crate::plugin::PluginMeta;
 use crate::server::ServerContext;
 
@@ -19,13 +20,28 @@ pub enum PluginState {
     Failed(String),
 }
 
+/// Per-plugin view of the server; the owner name is fixed when the manager creates it.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let mut host = LiveServerHost::new();
+/// let ctx = PluginContext::new(&mut host, "victim");
+/// ```
 pub struct PluginContext<'a> {
     server: &'a mut dyn ServerContext,
     plugin_name: &'a str,
 }
 
+impl LiveServerHost {
+    /// Host-side entry point for owner-bound registration; plugins only receive contexts from the manager.
+    pub fn plugin_context<'a>(&'a mut self, plugin_name: &'a str) -> PluginContext<'a> {
+        PluginContext::new(self, plugin_name)
+    }
+}
+
 impl<'a> PluginContext<'a> {
-    pub fn new(server: &'a mut dyn ServerContext, plugin_name: &'a str) -> Self {
+    pub(crate) fn new(server: &'a mut dyn ServerContext, plugin_name: &'a str) -> Self {
         Self {
             server,
             plugin_name,

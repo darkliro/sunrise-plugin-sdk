@@ -92,51 +92,49 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
             .map_err(|err| plugin_error(&err.to_string()))?;
     assert_eq!(parsed_amount, ParsedArg::Integer(2));
 
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_for_with_completer(
-        "admin-tools",
-        tp_spec,
-        Box::new(|ctx, server, sink| {
-            let Some(actor_id) = ctx.actor.player_id() else {
-                return CommandResult::Error("players only".to_owned());
-            };
-            let Some(target_name) = ctx.args.first() else {
-                return CommandResult::Usage("/tp <player>".to_owned());
-            };
-            let Some(target_id) = server.player_by_name(target_name) else {
-                sink.send_message(&format!("Unknown player: {target_name}"));
-                return CommandResult::Error("unknown player".to_owned());
-            };
-            let mut dest = None;
-            server.with_player(target_id, &mut |player| {
-                dest = Some(player.location());
-            });
-            let Some(dest) = dest else {
-                sink.send_message(&format!("{target_name} is offline"));
-                return CommandResult::Error("offline target".to_owned());
-            };
-            let mut teleported = None;
-            server.with_player(actor_id, &mut |actor| {
-                teleported = Some(actor.teleport(dest.clone()));
-            });
-            match teleported {
-                Some(Ok(())) => CommandResult::Ok(Some(format!("Teleported to {target_name}"))),
-                Some(Err(err)) => CommandResult::Error(err.to_string()),
-                None => CommandResult::Error("actor missing".to_owned()),
-            }
-        }),
-        Box::new(|_ctx, server, _arg_index, prefix| {
-            server
-                .online_players()
-                .into_iter()
-                .map(|player| player.name)
-                .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
-                .collect()
-        }),
-    )?;
+    host.plugin_context("admin-tools")
+        .register_command_with_completer(
+            tp_spec,
+            Box::new(|ctx, server, sink| {
+                let Some(actor_id) = ctx.actor.player_id() else {
+                    return CommandResult::Error("players only".to_owned());
+                };
+                let Some(target_name) = ctx.args.first() else {
+                    return CommandResult::Usage("/tp <player>".to_owned());
+                };
+                let Some(target_id) = server.player_by_name(target_name) else {
+                    sink.send_message(&format!("Unknown player: {target_name}"));
+                    return CommandResult::Error("unknown player".to_owned());
+                };
+                let mut dest = None;
+                server.with_player(target_id, &mut |player| {
+                    dest = Some(player.location());
+                });
+                let Some(dest) = dest else {
+                    sink.send_message(&format!("{target_name} is offline"));
+                    return CommandResult::Error("offline target".to_owned());
+                };
+                let mut teleported = None;
+                server.with_player(actor_id, &mut |actor| {
+                    teleported = Some(actor.teleport(dest.clone()));
+                });
+                match teleported {
+                    Some(Ok(())) => CommandResult::Ok(Some(format!("Teleported to {target_name}"))),
+                    Some(Err(err)) => CommandResult::Error(err.to_string()),
+                    None => CommandResult::Error("actor missing".to_owned()),
+                }
+            }),
+            Box::new(|_ctx, server, _arg_index, prefix| {
+                server
+                    .online_players()
+                    .into_iter()
+                    .map(|player| player.name)
+                    .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
+                    .collect()
+            }),
+        )?;
 
-    dispatcher.register_for(
-        "admin-tools",
+    host.plugin_context("admin-tools").register_command(
         give_spec,
         Box::new(|ctx, server, sink| {
             let Some(target_name) = ctx.args.first() else {
@@ -185,8 +183,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
         }),
     )?;
 
-    dispatcher.register_for(
-        "admin-tools",
+    host.plugin_context("admin-tools").register_command(
         ban_spec,
         Box::new(|ctx, server, sink| {
             let Some(name) = ctx.args.first() else {
@@ -209,6 +206,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
         }),
     )?;
 
+    let mut dispatcher = std::mem::take(host.commands_mut());
     assert_eq!(dispatcher.command_count(), 3);
 
     let alex_actor = player_actor(alex, "Alex", &world_id);

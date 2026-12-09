@@ -162,6 +162,23 @@ struct RegisteredCommand {
     completer: Option<TabCompleter>,
 }
 
+/// Registry of plugin commands; plugins register through [`PluginContext`](crate::manager::PluginContext) only.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let mut dispatcher = CommandDispatcher::new();
+/// let handler: CommandHandler = Box::new(|_ctx, _server, _sink| CommandResult::Ok(None));
+/// dispatcher.register(CommandSpec::new("pay"), handler);
+/// ```
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let mut dispatcher = CommandDispatcher::new();
+/// let handler: CommandHandler = Box::new(|_ctx, _server, _sink| CommandResult::Ok(None));
+/// dispatcher.register_for("rogue", CommandSpec::new("pay"), handler);
+/// ```
 #[derive(Default)]
 pub struct CommandDispatcher {
     commands: HashMap<String, RegisteredCommand>,
@@ -184,11 +201,13 @@ impl CommandDispatcher {
         Self::default()
     }
 
-    pub fn register(&mut self, spec: CommandSpec, handler: CommandHandler) {
+    #[cfg(test)]
+    pub(crate) fn register(&mut self, spec: CommandSpec, handler: CommandHandler) {
         self.insert(None, spec, handler, None);
     }
 
-    pub fn register_with_completer(
+    #[cfg(test)]
+    pub(crate) fn register_with_completer(
         &mut self,
         spec: CommandSpec,
         handler: CommandHandler,
@@ -197,7 +216,7 @@ impl CommandDispatcher {
         self.insert(None, spec, handler, Some(completer));
     }
 
-    pub fn register_for(
+    pub(crate) fn register_for(
         &mut self,
         plugin: impl Into<String>,
         spec: CommandSpec,
@@ -206,7 +225,7 @@ impl CommandDispatcher {
         self.insert_for(plugin.into(), spec, handler, None)
     }
 
-    pub fn register_for_with_completer(
+    pub(crate) fn register_for_with_completer(
         &mut self,
         plugin: impl Into<String>,
         spec: CommandSpec,
@@ -239,6 +258,7 @@ impl CommandDispatcher {
         handler: CommandHandler,
         completer: Option<TabCompleter>,
     ) -> SdkResult<()> {
+        validate_arg_layout(&spec)?;
         self.ensure_available(&spec, &owner)?;
         self.insert(Some(owner), spec, handler, completer);
         Ok(())
@@ -477,6 +497,25 @@ fn has_spec_permission(
         .is_none_or(|p| actor.has_permission(perms, p))
 }
 
+fn validate_arg_layout(spec: &CommandSpec) -> SdkResult<()> {
+    let mut first_optional = None;
+    for arg in &spec.args {
+        if arg.required {
+            if let Some(optional) = first_optional {
+                return Err(SdkError::PluginError(format!(
+                    "optional argument '{optional}' must follow all required arguments"
+                )));
+            }
+        } else if first_optional.is_none() {
+            first_optional = Some(arg.name.as_str());
+        }
+    }
+    for sub in &spec.subcommands {
+        validate_arg_layout(sub)?;
+    }
+    Ok(())
+}
+
 fn validate_spec_chain(
     spec: &CommandSpec,
     args: &[String],
@@ -496,14 +535,24 @@ fn validate_spec_chain(
     if args.len() < spec.min_required_args() {
         return Ok(Some(spec.usage_or_default()));
     }
-    validate_arg_types(spec, args)?;
+    let consumed = validate_arg_types(spec, args)?;
+    let last_is_greedy = spec
+        .args
+        .last()
+        .and_then(|arg| arg.arg_type.as_ref())
+        .is_some_and(|arg_type| matches!(arg_type, ArgumentType::GreedyString));
+    if consumed < args.len() && !last_is_greedy {
+        return Err(SdkError::InvalidArgument("too many arguments".to_owned()));
+    }
     Ok(None)
 }
 
-fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<()> {
+fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<usize> {
     let mut index = 0;
-    while index < spec.args.len() && index < args.len() {
-        let arg = &spec.args[index];
+    for arg in &spec.args {
+        if index >= args.len() {
+            break;
+        }
         let Some(arg_type) = arg.arg_type.as_ref() else {
             index += 1;
             continue;
@@ -521,7 +570,7 @@ fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<()> {
             }
             ArgumentType::GreedyString => {
                 parse_typed_arg(arg_type, arg, &args[index..].join(" "))?;
-                index = args.len();
+                return Ok(args.len());
             }
             ArgumentType::QuotedString => {
                 let escaped = args[index].replace('\\', "\\\\").replace('"', "\\\"");
@@ -534,7 +583,7 @@ fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<()> {
             }
         }
     }
-    Ok(())
+    Ok(index)
 }
 
 fn parse_typed_arg(arg_type: &ArgumentType, arg: &ArgSpec, input: &str) -> SdkResult<()> {
@@ -556,7 +605,7 @@ fn denial_message(err: &SdkError) -> String {
         SdkError::PermissionDenied { node } => {
             format!("You do not have permission to run this command (requires '{node}').")
         }
-        other => format!("Command denied: {other}"),
+        other => other.to_string(),
     }
 }
 
@@ -666,8 +715,9 @@ mod tests {
         let mut dispatcher = CommandDispatcher::new();
         let spec = CommandSpec::new("broadcast")
             .alias("bc")
-            .usage("/bc <message>")
-            .arg(ArgSpec::required("message"));
+            .usage("/bc <message> <source>")
+            .arg(ArgSpec::required("message"))
+            .arg(ArgSpec::required("source"));
 
         dispatcher.register(
             spec,

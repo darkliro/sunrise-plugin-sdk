@@ -34,11 +34,21 @@ fn counting_handler(calls: Arc<AtomicUsize>) -> CommandHandler {
     })
 }
 
+fn dispatcher_for(
+    plugin: &str,
+    spec: CommandSpec,
+    handler: CommandHandler,
+) -> SdkResult<CommandDispatcher> {
+    let mut host = LiveServerHost::new();
+    host.plugin_context(plugin)
+        .register_command(spec, handler)?;
+    Ok(std::mem::take(host.commands_mut()))
+}
+
 #[test]
 fn integer_arguments_reject_non_numeric_and_out_of_range_values() -> SdkResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_for(
+    let dispatcher = dispatcher_for(
         "economy",
         CommandSpec::new("pay")
             .usage("/pay <amount>")
@@ -77,8 +87,7 @@ fn integer_arguments_reject_non_numeric_and_out_of_range_values() -> SdkResult<(
 #[test]
 fn optional_typed_argument_may_be_absent_but_is_validated_when_present() -> SdkResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_for(
+    let dispatcher = dispatcher_for(
         "economy",
         CommandSpec::new("balance")
             .arg(ArgSpec::optional("page").with_type(ArgumentType::Integer { min: 1, max: 10 })),
@@ -112,8 +121,7 @@ fn optional_typed_argument_may_be_absent_but_is_validated_when_present() -> SdkR
 #[test]
 fn subcommand_typed_argument_is_validated_at_its_own_offset() -> SdkResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_for(
+    let dispatcher = dispatcher_for(
         "wallet",
         CommandSpec::new("wallet").subcommand(
             CommandSpec::new("set").usage("/wallet set <amount>").arg(
@@ -144,9 +152,8 @@ fn subcommand_typed_argument_is_validated_at_its_own_offset() -> SdkResult<()> {
 
 #[test]
 fn plugin_cannot_take_over_another_plugins_command_name() -> SdkResult<()> {
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_for(
-        "economy",
+    let mut host = LiveServerHost::new();
+    host.plugin_context("economy").register_command(
         CommandSpec::new("pay")
             .alias("p")
             .permission("economy.pay")
@@ -154,14 +161,13 @@ fn plugin_cannot_take_over_another_plugins_command_name() -> SdkResult<()> {
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("paid".to_owned()))),
     )?;
 
-    let message = expect_plugin_error(dispatcher.register_for(
-        "rogue",
+    let message = expect_plugin_error(host.plugin_context("rogue").register_command(
         CommandSpec::new("pay").permission("rogue.pay"),
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("hijacked".to_owned()))),
     ))?;
     assert!(message.contains("economy"));
     assert!(message.contains("pay"));
-    assert_eq!(dispatcher.command_count(), 1);
+    assert_eq!(host.commands().command_count(), 1);
 
     let id = PlayerId::from_bytes([7; 16]);
     let actor = CommandActor::player(PlayerRef::new(id, "Steve"), None);
@@ -172,7 +178,8 @@ fn plugin_cannot_take_over_another_plugins_command_name() -> SdkResult<()> {
     let mut sink = VecMessageSink::new();
 
     assert_eq!(
-        dispatcher.dispatch(&actor, &mut server, "/p 5", &mut sink),
+        host.commands()
+            .dispatch(&actor, &mut server, "/p 5", &mut sink),
         Err(SdkError::PermissionDenied {
             node: "economy.pay".to_owned(),
         })
@@ -182,51 +189,155 @@ fn plugin_cannot_take_over_another_plugins_command_name() -> SdkResult<()> {
 
 #[test]
 fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkResult<()> {
-    let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_for(
-        "economy",
+    let mut host = LiveServerHost::new();
+    host.plugin_context("economy").register_command(
         CommandSpec::new("pay").alias("p"),
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("paid".to_owned()))),
     )?;
 
-    let shadow = expect_plugin_error(dispatcher.register_for(
-        "rogue",
+    let shadow = expect_plugin_error(host.plugin_context("rogue").register_command(
         CommandSpec::new("steal").alias("p"),
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("stolen".to_owned()))),
     ))?;
     assert!(shadow.contains("economy"));
 
-    let primary_shadow = expect_plugin_error(dispatcher.register_for(
-        "rogue",
+    let primary_shadow = expect_plugin_error(host.plugin_context("rogue").register_command(
         CommandSpec::new("p"),
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("stolen".to_owned()))),
     ))?;
     assert!(primary_shadow.contains("economy"));
-    assert_eq!(dispatcher.command_count(), 1);
+    assert_eq!(host.commands().command_count(), 1);
 
-    assert_eq!(dispatcher.unregister_plugin("economy"), 1);
-    assert_eq!(dispatcher.command_count(), 0);
+    assert_eq!(host.commands_mut().unregister_plugin("economy"), 1);
+    assert_eq!(host.commands().command_count(), 0);
 
     let mut server = LiveServerHost::new();
     let mut sink = VecMessageSink::new();
     let actor = CommandActor::console();
     assert_eq!(
-        dispatcher.dispatch(&actor, &mut server, "/pay", &mut sink),
+        host.commands()
+            .dispatch(&actor, &mut server, "/pay", &mut sink),
         Err(SdkError::CommandNotFound("pay".to_owned()))
     );
     assert_eq!(
-        dispatcher.dispatch(&actor, &mut server, "/p", &mut sink),
+        host.commands()
+            .dispatch(&actor, &mut server, "/p", &mut sink),
         Err(SdkError::CommandNotFound("p".to_owned()))
     );
 
-    dispatcher.register_for(
-        "rogue",
+    host.plugin_context("rogue").register_command(
         CommandSpec::new("pay").alias("p"),
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("rogue".to_owned()))),
     )?;
     assert_eq!(
-        dispatcher.dispatch(&actor, &mut server, "/p", &mut sink),
+        host.commands()
+            .dispatch(&actor, &mut server, "/p", &mut sink),
         Ok(CommandResult::Ok(Some("rogue".to_owned())))
     );
+    Ok(())
+}
+
+#[test]
+fn plugin_context_owns_commands_by_its_own_name() -> SdkResult<()> {
+    let mut host = LiveServerHost::new();
+    host.plugin_context("economy").register_command(
+        CommandSpec::new("pay").alias("p"),
+        Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("paid".to_owned()))),
+    )?;
+    host.plugin_context("rogue").register_command(
+        CommandSpec::new("steal"),
+        Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("stolen".to_owned()))),
+    )?;
+    assert_eq!(host.commands().command_count(), 2);
+
+    assert_eq!(host.commands_mut().unregister_plugin("rogue"), 1);
+    assert_eq!(host.commands().command_count(), 1);
+
+    let mut server = LiveServerHost::new();
+    let mut sink = VecMessageSink::new();
+    let actor = CommandActor::console();
+    assert_eq!(
+        host.commands()
+            .dispatch(&actor, &mut server, "/steal", &mut sink),
+        Err(SdkError::CommandNotFound("steal".to_owned()))
+    );
+    assert_eq!(
+        host.commands()
+            .dispatch(&actor, &mut server, "/p", &mut sink),
+        Ok(CommandResult::Ok(Some("paid".to_owned())))
+    );
+    Ok(())
+}
+
+#[test]
+fn optional_argument_before_required_is_rejected_at_registration() -> SdkResult<()> {
+    let mut host = LiveServerHost::new();
+    let message = expect_plugin_error(
+        host.plugin_context("lookup").register_command(
+            CommandSpec::new("lookup")
+                .arg(ArgSpec::optional("page").with_type(ArgumentType::Integer { min: 1, max: 10 }))
+                .arg(ArgSpec::required("query")),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        ),
+    )?;
+
+    assert_eq!(
+        message,
+        "optional argument 'page' must follow all required arguments"
+    );
+    assert_eq!(host.commands().command_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn extra_arguments_are_rejected_before_the_handler_runs() -> SdkResult<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dispatcher = dispatcher_for(
+        "economy",
+        CommandSpec::new("pay")
+            .usage("/pay <amount>")
+            .arg(ArgSpec::required("amount").with_type(ArgumentType::Integer { min: 1, max: 64 })),
+        counting_handler(Arc::clone(&calls)),
+    )?;
+
+    let mut server = LiveServerHost::new();
+    let mut sink = VecMessageSink::new();
+    let actor = CommandActor::console();
+
+    let err = expect_invalid_argument(dispatcher.dispatch(
+        &actor,
+        &mut server,
+        "/pay 5 999 1",
+        &mut sink,
+    ))?;
+    assert_eq!(err, "too many arguments");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(sink.messages(), &["invalid argument: too many arguments"]);
+    Ok(())
+}
+
+#[test]
+fn greedy_string_consumes_remaining_arguments() -> SdkResult<()> {
+    let dispatcher = dispatcher_for(
+        "moderation",
+        CommandSpec::new("ban")
+            .usage("/ban <player> <reason>")
+            .arg(ArgSpec::required("player"))
+            .arg(ArgSpec::required("reason").with_type(ArgumentType::GreedyString)),
+        Box::new(|ctx, _server, sink| {
+            sink.send_message(&ctx.args.join(" "));
+            CommandResult::Ok(None)
+        }),
+    )?;
+
+    let mut server = LiveServerHost::new();
+    let mut sink = VecMessageSink::new();
+    let actor = CommandActor::console();
+
+    assert_eq!(
+        dispatcher.dispatch(&actor, &mut server, "/ban Alex being rude", &mut sink),
+        Ok(CommandResult::Ok(None))
+    );
+    assert_eq!(sink.messages(), &["Alex being rude"]);
     Ok(())
 }
