@@ -1,3 +1,9 @@
+//! Namespaced keys and persistent data containers.
+//!
+//! Keys store `Cow<'static, str>` parts so vanilla constants are allocation-free while
+//! parsed keys stay owned; see [`NamespacedKey::from_static`].
+
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -10,8 +16,8 @@ const DEFAULT_NAMESPACE: &str = "minecraft";
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String"))]
 pub struct NamespacedKey {
-    namespace: String,
-    key: String,
+    namespace: Cow<'static, str>,
+    key: Cow<'static, str>,
 }
 
 impl NamespacedKey {
@@ -21,7 +27,24 @@ impl NamespacedKey {
         if !is_valid_namespace(&namespace) || !is_valid_key(&key) {
             return Err(SdkError::InvalidNamespacedKey(format!("{namespace}:{key}")));
         }
-        Ok(Self { namespace, key })
+        Ok(Self {
+            namespace: Cow::Owned(namespace),
+            key: Cow::Owned(key),
+        })
+    }
+
+    /// Builds a key from trusted `'static` parts without allocating or validating.
+    /// Callers are responsible for passing a valid namespace and key.
+    pub const fn from_static(namespace: &'static str, key: &'static str) -> Self {
+        Self {
+            namespace: Cow::Borrowed(namespace),
+            key: Cow::Borrowed(key),
+        }
+    }
+
+    /// Builds a trusted `minecraft:` key without allocating; see [`Self::from_static`].
+    pub const fn minecraft_static(key: &'static str) -> Self {
+        Self::from_static(DEFAULT_NAMESPACE, key)
     }
 
     pub fn minecraft(key: impl Into<String>) -> SdkResult<Self> {
@@ -239,6 +262,20 @@ mod tests {
         assert!(NamespacedKey::parse("Upper:key").is_err());
         assert!(NamespacedKey::parse("ns:Key").is_err());
         assert!(NamespacedKey::parse("ns:has space").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn static_constructors_round_trip_to_string() -> SdkResult<()> {
+        let vanilla = NamespacedKey::minecraft_static("diamond_sword");
+        assert_eq!(vanilla.to_string(), "minecraft:diamond_sword");
+        assert_eq!(vanilla.namespace(), "minecraft");
+        assert_eq!(vanilla.key(), "diamond_sword");
+        assert_eq!(NamespacedKey::parse(&vanilla.to_string())?, vanilla);
+
+        let custom = NamespacedKey::from_static("sunrise", "items/ruby");
+        assert_eq!(custom.to_string(), "sunrise:items/ruby");
+        assert_eq!(custom, NamespacedKey::new("sunrise", "items/ruby")?);
         Ok(())
     }
 

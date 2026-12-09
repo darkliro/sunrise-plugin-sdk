@@ -1,3 +1,8 @@
+//! Item stacks and material identifiers.
+//!
+//! Vanilla materials, enchantments and trim keys are exposed as allocation-free constants
+//! (backed by [`NamespacedKey::from_static`]) so plugins avoid fallible parsing.
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -21,6 +26,11 @@ impl MaterialId {
         Self(key)
     }
 
+    /// Wraps a trusted vanilla material name without allocating or validating.
+    pub const fn vanilla(key: &'static str) -> Self {
+        Self(NamespacedKey::minecraft_static(key))
+    }
+
     pub fn minecraft(key: &str) -> SdkResult<Self> {
         NamespacedKey::minecraft(key).map(Self)
     }
@@ -31,6 +41,121 @@ impl MaterialId {
 
     pub fn key(&self) -> &NamespacedKey {
         &self.0
+    }
+}
+
+/// Common vanilla materials as allocation-free constants.
+impl MaterialId {
+    pub const AIR: Self = Self::vanilla("air");
+    pub const STONE: Self = Self::vanilla("stone");
+    pub const DIRT: Self = Self::vanilla("dirt");
+    pub const GRASS_BLOCK: Self = Self::vanilla("grass_block");
+    pub const COBBLESTONE: Self = Self::vanilla("cobblestone");
+    pub const OAK_LOG: Self = Self::vanilla("oak_log");
+    pub const OAK_PLANKS: Self = Self::vanilla("oak_planks");
+    pub const STICK: Self = Self::vanilla("stick");
+    pub const COAL: Self = Self::vanilla("coal");
+    pub const IRON_INGOT: Self = Self::vanilla("iron_ingot");
+    pub const GOLD_INGOT: Self = Self::vanilla("gold_ingot");
+    pub const DIAMOND: Self = Self::vanilla("diamond");
+    pub const EMERALD: Self = Self::vanilla("emerald");
+    pub const NETHERITE_INGOT: Self = Self::vanilla("netherite_ingot");
+    pub const IRON_SWORD: Self = Self::vanilla("iron_sword");
+    pub const DIAMOND_SWORD: Self = Self::vanilla("diamond_sword");
+    pub const BOW: Self = Self::vanilla("bow");
+    pub const ARROW: Self = Self::vanilla("arrow");
+    pub const SHIELD: Self = Self::vanilla("shield");
+    pub const BREAD: Self = Self::vanilla("bread");
+    pub const GOLDEN_APPLE: Self = Self::vanilla("golden_apple");
+    pub const ENDER_PEARL: Self = Self::vanilla("ender_pearl");
+    pub const LEATHER_CHESTPLATE: Self = Self::vanilla("leather_chestplate");
+    pub const IRON_CHESTPLATE: Self = Self::vanilla("iron_chestplate");
+    pub const DIAMOND_CHESTPLATE: Self = Self::vanilla("diamond_chestplate");
+    pub const NETHERITE_CHESTPLATE: Self = Self::vanilla("netherite_chestplate");
+    pub const ELYTRA: Self = Self::vanilla("elytra");
+    pub const TOTEM_OF_UNDYING: Self = Self::vanilla("totem_of_undying");
+    pub const EXPERIENCE_BOTTLE: Self = Self::vanilla("experience_bottle");
+}
+
+/// Builds a vanilla [`MaterialId`] from an ident without fallible parsing, e.g. `material!(stone)`.
+#[macro_export]
+macro_rules! material {
+    ($name:ident) => {
+        $crate::item::MaterialId::vanilla(stringify!($name))
+    };
+}
+
+/// Vanilla enchantment keys as allocation-free constants.
+pub mod enchantment {
+    use super::NamespacedKey;
+
+    pub const PROTECTION: NamespacedKey = NamespacedKey::minecraft_static("protection");
+    pub const FIRE_PROTECTION: NamespacedKey = NamespacedKey::minecraft_static("fire_protection");
+    pub const FEATHER_FALLING: NamespacedKey = NamespacedKey::minecraft_static("feather_falling");
+    pub const RESPIRATION: NamespacedKey = NamespacedKey::minecraft_static("respiration");
+    pub const AQUA_AFFINITY: NamespacedKey = NamespacedKey::minecraft_static("aqua_affinity");
+    pub const THORNS: NamespacedKey = NamespacedKey::minecraft_static("thorns");
+    pub const SHARPNESS: NamespacedKey = NamespacedKey::minecraft_static("sharpness");
+    pub const SMITE: NamespacedKey = NamespacedKey::minecraft_static("smite");
+    pub const KNOCKBACK: NamespacedKey = NamespacedKey::minecraft_static("knockback");
+    pub const FIRE_ASPECT: NamespacedKey = NamespacedKey::minecraft_static("fire_aspect");
+    pub const LOOTING: NamespacedKey = NamespacedKey::minecraft_static("looting");
+    pub const EFFICIENCY: NamespacedKey = NamespacedKey::minecraft_static("efficiency");
+    pub const SILK_TOUCH: NamespacedKey = NamespacedKey::minecraft_static("silk_touch");
+    pub const UNBREAKING: NamespacedKey = NamespacedKey::minecraft_static("unbreaking");
+    pub const FORTUNE: NamespacedKey = NamespacedKey::minecraft_static("fortune");
+    pub const POWER: NamespacedKey = NamespacedKey::minecraft_static("power");
+    pub const PUNCH: NamespacedKey = NamespacedKey::minecraft_static("punch");
+    pub const FLAME: NamespacedKey = NamespacedKey::minecraft_static("flame");
+    pub const INFINITY: NamespacedKey = NamespacedKey::minecraft_static("infinity");
+    pub const MENDING: NamespacedKey = NamespacedKey::minecraft_static("mending");
+    pub const VANISHING_CURSE: NamespacedKey = NamespacedKey::minecraft_static("vanishing_curse");
+    pub const SWIFT_SNEAK: NamespacedKey = NamespacedKey::minecraft_static("swift_sneak");
+}
+
+/// Vanilla armor trim keys as allocation-free constants.
+pub mod trim {
+    use super::NamespacedKey;
+
+    /// Trim pattern keys.
+    pub mod pattern {
+        use super::NamespacedKey;
+
+        pub const COAST: NamespacedKey = NamespacedKey::minecraft_static("coast");
+        pub const DUNE: NamespacedKey = NamespacedKey::minecraft_static("dune");
+        pub const EYE: NamespacedKey = NamespacedKey::minecraft_static("eye");
+        pub const HOST: NamespacedKey = NamespacedKey::minecraft_static("host");
+        pub const RAISER: NamespacedKey = NamespacedKey::minecraft_static("raiser");
+        pub const RIB: NamespacedKey = NamespacedKey::minecraft_static("rib");
+        pub const SENTRY: NamespacedKey = NamespacedKey::minecraft_static("sentry");
+        pub const SHAPER: NamespacedKey = NamespacedKey::minecraft_static("shaper");
+        pub const SILENCE: NamespacedKey = NamespacedKey::minecraft_static("silence");
+        pub const SNOUT: NamespacedKey = NamespacedKey::minecraft_static("snout");
+        pub const SPIRE: NamespacedKey = NamespacedKey::minecraft_static("spire");
+        pub const TIDE: NamespacedKey = NamespacedKey::minecraft_static("tide");
+        pub const VEX: NamespacedKey = NamespacedKey::minecraft_static("vex");
+        pub const WARD: NamespacedKey = NamespacedKey::minecraft_static("ward");
+        pub const WAYFINDER: NamespacedKey = NamespacedKey::minecraft_static("wayfinder");
+        pub const WILD: NamespacedKey = NamespacedKey::minecraft_static("wild");
+        pub const FLOW: NamespacedKey = NamespacedKey::minecraft_static("flow");
+        pub const BOLT: NamespacedKey = NamespacedKey::minecraft_static("bolt");
+    }
+
+    /// Trim material keys.
+    pub mod material {
+        use super::NamespacedKey;
+
+        pub const AMETHYST: NamespacedKey = NamespacedKey::minecraft_static("amethyst");
+        pub const COPPER: NamespacedKey = NamespacedKey::minecraft_static("copper");
+        pub const DIAMOND: NamespacedKey = NamespacedKey::minecraft_static("diamond");
+        pub const EMERALD: NamespacedKey = NamespacedKey::minecraft_static("emerald");
+        pub const GOLD: NamespacedKey = NamespacedKey::minecraft_static("gold");
+        pub const IRON: NamespacedKey = NamespacedKey::minecraft_static("iron");
+        pub const LAPIS: NamespacedKey = NamespacedKey::minecraft_static("lapis");
+        pub const NETHERITE: NamespacedKey = NamespacedKey::minecraft_static("netherite");
+        pub const QUARTZ: NamespacedKey = NamespacedKey::minecraft_static("quartz");
+        pub const REDSTONE: NamespacedKey = NamespacedKey::minecraft_static("redstone");
+        pub const RESIN: NamespacedKey = NamespacedKey::minecraft_static("resin");
     }
 }
 
@@ -356,6 +481,53 @@ mod tests {
         assert!(food_tool.components.food.is_some());
         assert!(food_tool.components.tool.is_some());
 
+        Ok(())
+    }
+
+    #[test]
+    fn ergonomic_vanilla_item_stack_without_parsing() -> SdkResult<()> {
+        let trim = ArmorTrim {
+            material: trim::material::AMETHYST,
+            pattern: trim::pattern::SILENCE,
+        };
+
+        let chestplate = ItemStack::new(crate::material!(leather_chestplate), 1)?
+            .with_damage(18)
+            .with_max_damage(80)
+            .with_dyed_color((140, 32, 220))
+            .with_trim(trim.clone())
+            .with_enchantment(enchantment::PROTECTION, 4)
+            .with_unbreakable(false);
+
+        assert_eq!(chestplate.material, MaterialId::LEATHER_CHESTPLATE);
+        assert_eq!(chestplate.components.damage, Some(18));
+        assert_eq!(chestplate.components.max_damage, Some(80));
+        assert_eq!(chestplate.components.dyed_color, Some((140, 32, 220)));
+        assert_eq!(chestplate.components.trim, Some(trim));
+        assert_eq!(
+            chestplate
+                .components
+                .enchantments
+                .get(&enchantment::PROTECTION),
+            Some(&4)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vanilla_constants_round_trip_to_string_key() -> SdkResult<()> {
+        let sharpness = NamespacedKey::parse(&enchantment::SHARPNESS.to_string())?;
+        assert_eq!(sharpness, enchantment::SHARPNESS);
+        assert_eq!(enchantment::SHARPNESS.to_string(), "minecraft:sharpness");
+
+        assert_eq!(trim::pattern::SILENCE.namespace(), "minecraft");
+        assert_eq!(trim::pattern::SILENCE.key(), "silence");
+        assert_eq!(trim::material::AMETHYST.to_string(), "minecraft:amethyst");
+        assert_eq!(
+            MaterialId::DIAMOND_SWORD.to_string(),
+            "minecraft:diamond_sword"
+        );
+        assert_eq!(crate::material!(diamond_sword), MaterialId::DIAMOND_SWORD);
         Ok(())
     }
 }
