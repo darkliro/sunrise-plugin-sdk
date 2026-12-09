@@ -326,7 +326,7 @@ impl LiveServerHost {
 
         for (id, mut task) in due_tasks {
             if self.runtime.folia.is_retired_target(task.target()) {
-                self.runtime.folia.mark_retired_cancelled(id);
+                self.runtime.folia.clear_task(id);
                 if let Some(cb) = TestFoliaScheduler::take_retired_callback(task) {
                     cb(self);
                 }
@@ -374,6 +374,11 @@ impl LiveServerHost {
         for _ in 0..ticks {
             self.tick_folia();
         }
+    }
+
+    /// Host-only: advances the Bukkit-style scheduler to `now` and runs due tasks.
+    pub fn tick_scheduler(&mut self, now: u64) -> usize {
+        self.server.tick_scheduler(now)
     }
 }
 
@@ -722,10 +727,6 @@ impl ServerContext for LiveServerHost {
         self.server.scheduler_mut()
     }
 
-    fn tick_scheduler(&mut self, now: u64) -> usize {
-        self.server.tick_scheduler(now)
-    }
-
     fn services(&self) -> &ServiceRegistry {
         self.runtime.services()
     }
@@ -903,14 +904,13 @@ mod tests {
             )?
         };
 
-        let ctx: &mut dyn ServerContext = &mut host;
-        assert_eq!(ctx.tick_scheduler(1), 1);
+        assert_eq!(host.tick_scheduler(1), 1);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert_eq!(ctx.tick_scheduler(2), 1);
+        assert_eq!(host.tick_scheduler(2), 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        ctx.scheduler_mut().cancel(id)?;
-        assert_eq!(ctx.tick_scheduler(3), 0);
+        ServerContext::scheduler_mut(&mut host).cancel(id)?;
+        assert_eq!(host.tick_scheduler(3), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         Ok(())
     }

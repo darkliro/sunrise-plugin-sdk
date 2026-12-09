@@ -40,12 +40,17 @@ fn with_player_unknown_id_returns_false_without_calling_closure() {
 }
 
 #[test]
-fn online_players_lists_join_order_and_names_match_case_insensitively() -> SdkResult<()> {
+fn online_players_lists_player_id_order_and_names_match_case_insensitively() -> SdkResult<()> {
     let mut host = LiveServerHost::new();
     let world = WorldId::new("overworld")?;
     let alex = PlayerId::new(11);
     let bob = PlayerId::new(22);
     let carol = PlayerId::new(33);
+    host.server_mut().add_player(MockPlayer::new(
+        carol,
+        "Carol",
+        Location::at(world.clone(), 2.0, 64.0, 0.0),
+    ));
     host.server_mut().add_player(MockPlayer::new(
         alex,
         "Alex",
@@ -54,12 +59,7 @@ fn online_players_lists_join_order_and_names_match_case_insensitively() -> SdkRe
     host.server_mut().add_player(MockPlayer::new(
         bob,
         "Bob",
-        Location::at(world.clone(), 1.0, 64.0, 0.0),
-    ));
-    host.server_mut().add_player(MockPlayer::new(
-        carol,
-        "Carol",
-        Location::at(world, 2.0, 64.0, 0.0),
+        Location::at(world, 1.0, 64.0, 0.0),
     ));
 
     assert_eq!(

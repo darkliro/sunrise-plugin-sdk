@@ -79,6 +79,7 @@ pub enum FoliaTaskTarget {
 pub struct PendingFoliaTask {
     id: FoliaTaskId,
     target: FoliaTaskTarget,
+    owner: Option<String>,
     task: OnceTask,
 }
 
@@ -107,6 +108,7 @@ struct FoliaHandleInner {
 #[derive(Clone)]
 pub struct FoliaSchedulerHandle {
     inner: Arc<FoliaHandleInner>,
+    owner: Option<String>,
 }
 
 impl Default for FoliaSchedulerHandle {
@@ -126,22 +128,44 @@ impl FoliaSchedulerHandle {
                 next_id,
                 queue: Mutex::new(VecDeque::new()),
             }),
+            owner: None,
+        }
+    }
+
+    /// Handle whose submissions are attributed to `plugin` for cancellation on disable.
+    pub(crate) fn owned_by(&self, plugin: &str) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            owner: Some(plugin.to_owned()),
         }
     }
 
     pub fn submit(&self, target: FoliaTaskTarget, task: OnceTask) -> FoliaTaskId {
         let id = FoliaTaskId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let mut queue = lock_queue(&self.inner.queue);
-        queue.push_back(PendingFoliaTask { id, target, task });
+        queue.push_back(PendingFoliaTask {
+            id,
+            target,
+            owner: self.owner.clone(),
+            task,
+        });
         id
     }
 
     /// Withdraws a submission that has not been drained yet, returning whether it was queued.
-    pub fn cancel(&self, id: FoliaTaskId) -> bool {
+    pub(crate) fn cancel(&self, id: FoliaTaskId) -> bool {
         let mut queue = lock_queue(&self.inner.queue);
         let before = queue.len();
         queue.retain(|task| task.id != id);
         queue.len() != before
+    }
+
+    /// Drops queued submissions owned by `plugin`, returning how many were withdrawn.
+    pub(crate) fn cancel_plugin(&self, plugin: &str) -> usize {
+        let mut queue = lock_queue(&self.inner.queue);
+        let before = queue.len();
+        queue.retain(|task| task.owner.as_deref() != Some(plugin));
+        before - queue.len()
     }
 
     pub fn pending_len(&self) -> usize {
@@ -152,7 +176,7 @@ impl FoliaSchedulerHandle {
         self.pending_len() == 0
     }
 
-    pub fn drain(&self) -> Vec<PendingFoliaTask> {
+    pub(crate) fn drain(&self) -> Vec<PendingFoliaTask> {
         lock_queue(&self.inner.queue).drain(..).collect()
     }
 }
@@ -225,6 +249,8 @@ pub trait RegionScheduler {
     fn cancel_plugin(&mut self, plugin: &str) -> usize;
 }
 
+/// Schedules work against a single entity. Entity ids are unique across every world on a
+/// server, so retiring one world's entity never cancels another world's task.
 pub trait EntityScheduler {
     fn run(
         &mut self,
@@ -434,7 +460,6 @@ impl TestFoliaScheduler {
         let id = self.alloc_id();
         if let TickTaskTarget::Entity { entity, retired } = target {
             if self.is_retired(entity) {
-                self.states.insert(id, TaskExecutionState::Cancelled);
                 if let Some(cb) = retired {
                     self.pending_retired.push(cb);
                 }
@@ -516,7 +541,7 @@ impl TestFoliaScheduler {
             self.states.remove(&id);
             self.running.remove(&id);
         }
-        ids.len()
+        ids.len() + self.handle.cancel_plugin(plugin)
     }
 
     fn cancel_plugin_async(&mut self, plugin: &str) -> usize {
@@ -530,7 +555,7 @@ impl TestFoliaScheduler {
             self.states.remove(&id);
             self.running.remove(&id);
         }
-        ids.len()
+        ids.len() + self.handle.cancel_plugin(plugin)
     }
 
     pub(crate) fn drain_due_tick_tasks(
@@ -578,9 +603,9 @@ impl TestFoliaScheduler {
         }
     }
 
-    pub(crate) fn mark_retired_cancelled(&mut self, id: FoliaTaskId) {
-        self.states.insert(id, TaskExecutionState::Cancelled);
-        self.running.remove(&id);
+    #[cfg(test)]
+    pub(crate) fn state_len(&self) -> usize {
+        self.states.len()
     }
 
     pub(crate) fn clear_task(&mut self, id: FoliaTaskId) {
@@ -621,7 +646,7 @@ impl TestFoliaScheduler {
             return;
         }
         if self.is_retired_target(&task.target) {
-            self.states.insert(id, TaskExecutionState::Cancelled);
+            self.states.remove(&id);
             if let TickTaskTarget::Entity {
                 retired: Some(cb), ..
             } = task.target
@@ -657,7 +682,7 @@ impl TestFoliaScheduler {
 
         for (id, mut task) in due_tasks {
             if self.is_retired_target(task.target()) {
-                self.mark_retired_cancelled(id);
+                self.clear_task(id);
                 if let Some(cb) = Self::take_retired_callback(task) {
                     cb(ctx);
                 }
@@ -715,7 +740,7 @@ impl TestFoliaScheduler {
     }
 
     pub(crate) fn cancel_submitted(&mut self, id: FoliaTaskId) {
-        self.mark_retired_cancelled(id);
+        self.clear_task(id);
     }
 
     pub fn advance_with(&mut self, ticks: u64, ctx: &mut dyn ServerContext) {
@@ -784,7 +809,7 @@ impl TestFoliaScheduler {
         let count = entity_ids.len();
         for id in entity_ids {
             if let Some(task) = self.tick_tasks.remove(&id) {
-                self.states.insert(id, TaskExecutionState::Cancelled);
+                self.states.remove(&id);
                 self.running.remove(&id);
                 if let TickTaskTarget::Entity {
                     retired: Some(cb), ..
@@ -1283,10 +1308,44 @@ mod tests {
 
         assert_eq!(entity_hits.load(Ordering::SeqCst), 0);
         assert_eq!(global_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            sched.task_state(entity_task),
-            Some(TaskExecutionState::Cancelled)
-        );
+        assert_eq!(sched.task_state(entity_task), None);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_entity_tasks_leave_no_cancelled_state() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let entity = EntityId::new(53);
+
+        for _ in 0..16 {
+            EntityScheduler::run_at_fixed_rate(
+                &mut sched,
+                "demo",
+                entity,
+                1,
+                1,
+                Box::new(|_ctx, _handle| {}),
+                None,
+            )?;
+        }
+        assert_eq!(sched.retire_entity(entity), 16);
+        assert_eq!(sched.state_len(), 0);
+
+        for _ in 0..16 {
+            EntityScheduler::run_delayed(
+                &mut sched,
+                "demo",
+                entity,
+                1,
+                Box::new(|_ctx| {}),
+                Some(Box::new(|_ctx| {})),
+            )?;
+        }
+        assert_eq!(sched.state_len(), 0);
+
+        sched.advance_with(5, &mut host);
+        assert_eq!(sched.state_len(), 0);
         Ok(())
     }
 

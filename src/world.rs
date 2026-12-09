@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::component::Component;
@@ -193,6 +194,8 @@ pub struct RayTraceHit {
     pub block: BlockState,
 }
 
+/// A world view. Entity ids spawned through any world are unique across every world on the
+/// same server, so ids can be used as server-wide keys.
 pub trait World {
     fn id(&self) -> &WorldId;
     fn get_block(&self, pos: BlockPos) -> BlockState;
@@ -246,7 +249,7 @@ pub struct MockWorld {
     blocks: BTreeMap<(i32, i32, i32), BlockState>,
     loaded_chunks: BTreeSet<(i32, i32)>,
     entities: Vec<MockEntity>,
-    next_entity_id: u64,
+    entity_ids: Arc<AtomicU64>,
     environment: Environment,
     difficulty: Difficulty,
     time: i64,
@@ -267,7 +270,7 @@ impl MockWorld {
             blocks: BTreeMap::new(),
             loaded_chunks: BTreeSet::new(),
             entities: Vec::new(),
-            next_entity_id: 1,
+            entity_ids: Arc::new(AtomicU64::new(1)),
             environment: Environment::default(),
             difficulty: Difficulty::default(),
             time: 0,
@@ -289,6 +292,11 @@ impl MockWorld {
         self.retired_entities = Some(retired_entities);
     }
 
+    /// Shares one entity-id allocator with the server's other worlds so ids never collide.
+    pub(crate) fn share_entity_ids(&mut self, entity_ids: Arc<AtomicU64>) {
+        self.entity_ids = entity_ids;
+    }
+
     pub fn load_chunk(&mut self, chunk: ChunkPos) {
         self.loaded_chunks.insert((chunk.x, chunk.z));
     }
@@ -298,9 +306,8 @@ impl MockWorld {
     }
 
     pub fn spawn_entity(&mut self, entity: EntitySnapshot) {
-        if entity.id >= self.next_entity_id {
-            self.next_entity_id = entity.id.saturating_add(1);
-        }
+        self.entity_ids
+            .fetch_max(entity.id.saturating_add(1), Ordering::AcqRel);
         self.entities.push(MockEntity::from_snapshot(entity));
     }
 
@@ -321,9 +328,7 @@ impl MockWorld {
     }
 
     fn allocate_entity_id(&mut self) -> EntityId {
-        let id = self.next_entity_id;
-        self.next_entity_id = self.next_entity_id.saturating_add(1);
-        EntityId(id)
+        EntityId(self.entity_ids.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -852,6 +857,77 @@ mod tests {
         let stone = BlockState::new(MaterialId::minecraft("stone")?);
         world.set_block(BlockPos::new(500, 64, 0), stone)?;
         assert!(world.ray_trace_blocks(start, direction, f64::MAX).is_some());
+        Ok(())
+    }
+
+    fn retire_one_world_entity_and_tick(retired_world: &str) -> SdkResult<(u32, u32)> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use crate::folia::EntityScheduler;
+        use crate::live_host::LiveServerHost;
+        use crate::server::Server;
+
+        let mut host = LiveServerHost::new();
+        let alpha = WorldId::new("alpha")?;
+        let beta = WorldId::new("beta")?;
+        host.server_mut().add_world(MockWorld::new(alpha.clone()));
+        host.server_mut().add_world(MockWorld::new(beta.clone()));
+
+        let spawn = |host: &mut LiveServerHost, world: &WorldId| -> SdkResult<EntityId> {
+            let view = Server::world_mut(host.server_mut(), world)
+                .ok_or_else(|| SdkError::PluginError("missing world".to_owned()))?;
+            view.spawn_entity(
+                NamespacedKey::minecraft("zombie")?,
+                Location::at(world.clone(), 0.5, 64.0, 0.5),
+            )
+        };
+        let alpha_entity = spawn(&mut host, &alpha)?;
+        let beta_entity = spawn(&mut host, &beta)?;
+        assert_ne!(alpha_entity, beta_entity);
+
+        let alpha_hits = Arc::new(AtomicU32::new(0));
+        let beta_hits = Arc::new(AtomicU32::new(0));
+        for (entity, hits) in [(alpha_entity, &alpha_hits), (beta_entity, &beta_hits)] {
+            let counted = Arc::clone(hits);
+            EntityScheduler::run_at_fixed_rate(
+                &mut host,
+                "demo",
+                entity,
+                1,
+                1,
+                Box::new(move |_ctx, _handle| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }),
+                None,
+            )?;
+        }
+
+        host.tick_folia();
+        let removed_world = if retired_world == "alpha" {
+            &alpha
+        } else {
+            &beta
+        };
+        let removed_entity = if retired_world == "alpha" {
+            alpha_entity
+        } else {
+            beta_entity
+        };
+        let removed = Server::world_mut(host.server_mut(), removed_world)
+            .is_some_and(|world| world.remove_entity(removed_entity));
+        assert!(removed);
+
+        host.advance_folia(2);
+        Ok((
+            alpha_hits.load(Ordering::SeqCst),
+            beta_hits.load(Ordering::SeqCst),
+        ))
+    }
+
+    #[test]
+    fn retiring_one_worlds_entity_keeps_other_worlds_task_running() -> SdkResult<()> {
+        assert_eq!(retire_one_world_entity_and_tick("alpha")?, (1, 3));
+        assert_eq!(retire_one_world_entity_and_tick("beta")?, (3, 1));
         Ok(())
     }
 }

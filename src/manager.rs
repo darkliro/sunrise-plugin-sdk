@@ -5,6 +5,7 @@ use crate::command::{CommandHandler, CommandSpec, TabCompleter};
 use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
+use crate::folia::FoliaSchedulerHandle;
 use crate::lifecycle::PluginLogger;
 use crate::plugin::PluginMeta;
 use crate::server::ServerContext;
@@ -49,6 +50,11 @@ impl<'a> PluginContext<'a> {
 
     pub fn data_dir(&self) -> PathBuf {
         self.server.data_dir().join(self.plugin_name)
+    }
+
+    /// Handle whose queued submissions are withdrawn when this plugin is disabled.
+    pub fn folia_handle(&self) -> FoliaSchedulerHandle {
+        self.server.folia_handle().owned_by(self.plugin_name)
     }
 
     pub fn register_command(
@@ -545,6 +551,59 @@ mod tests {
                 message: "enabled".to_owned(),
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_a_plugin_drops_its_queued_folia_submissions() -> SdkResult<()> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use crate::folia::FoliaTaskTarget;
+
+        struct SubmitPlugin {
+            meta: PluginMeta,
+            hits: Arc<AtomicU32>,
+        }
+
+        impl Plugin for SubmitPlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                let hits = Arc::clone(&self.hits);
+                ctx.folia_handle().submit(
+                    FoliaTaskTarget::Global,
+                    Box::new(move |_ctx| {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+                Ok(())
+            }
+        }
+
+        let retired_hits = Arc::new(AtomicU32::new(0));
+        let sibling_hits = Arc::new(AtomicU32::new(0));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(SubmitPlugin {
+            meta: PluginMeta::new("retired", "1.0.0"),
+            hits: Arc::clone(&retired_hits),
+        }))?;
+        manager.register(Box::new(SubmitPlugin {
+            meta: PluginMeta::new("sibling", "1.0.0"),
+            hits: Arc::clone(&sibling_hits),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+        assert_eq!(host.folia().folia_handle().pending_len(), 2);
+
+        manager.disable_plugin("retired", &mut host)?;
+        assert_eq!(host.folia().folia_handle().pending_len(), 1);
+
+        host.advance_folia(2);
+        assert_eq!(retired_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

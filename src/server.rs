@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
@@ -70,7 +71,8 @@ pub trait Server {
     fn world(&self, id: &WorldId) -> Option<&dyn World>;
     fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
     fn world_ids(&self) -> Vec<WorldId>;
-    /// Online players in join order, id and name only.
+    /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
+    /// live adapters may return join order.
     fn online_players(&self) -> Vec<PlayerRef>;
     /// Runs `f` with the live view of `id`, returning `false` without calling `f` if no online player has that id.
     ///
@@ -87,7 +89,8 @@ pub trait ServerContext {
     fn world(&self, id: &WorldId) -> Option<&dyn World>;
     fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
     fn world_ids(&self) -> Vec<WorldId>;
-    /// Online players in join order, id and name only.
+    /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
+    /// live adapters may return join order.
     fn online_players(&self) -> Vec<PlayerRef>;
     /// Runs `f` with the live view of `id`, returning `false` without calling `f` if no online player has that id.
     ///
@@ -107,8 +110,6 @@ pub trait ServerContext {
     fn data_dir(&self) -> &Path;
     fn folia_handle(&self) -> FoliaSchedulerHandle;
     fn scheduler_mut(&mut self) -> &mut dyn DynScheduler;
-    /// Advances the Bukkit-style scheduler to `now` and runs due tasks.
-    fn tick_scheduler(&mut self, now: u64) -> usize;
     fn services(&self) -> &ServiceRegistry;
     fn services_mut(&mut self) -> &mut ServiceRegistry;
     fn scoreboard(&self) -> &Scoreboard;
@@ -131,6 +132,7 @@ pub trait ServerContext {
 
 pub struct MockServer {
     worlds: BTreeMap<WorldId, MockWorld>,
+    entity_ids: Arc<AtomicU64>,
     players: BTreeMap<PlayerId, MockPlayer>,
     offline_players: BTreeMap<PlayerId, MockOfflinePlayer>,
     permissions: Box<dyn PermissionProvider>,
@@ -153,6 +155,7 @@ impl MockServer {
     pub fn new() -> Self {
         Self {
             worlds: BTreeMap::new(),
+            entity_ids: Arc::new(AtomicU64::new(1)),
             players: BTreeMap::new(),
             offline_players: BTreeMap::new(),
             permissions: Box::new(AllowAll),
@@ -180,6 +183,7 @@ impl MockServer {
     pub fn add_world(&mut self, mut world: MockWorld) {
         let id = world.id().clone();
         world.share_retired_entities(Arc::clone(&self.retired_entities));
+        world.share_entity_ids(Arc::clone(&self.entity_ids));
         self.worlds.insert(id, world);
     }
 
@@ -246,6 +250,7 @@ impl MockServer {
             .map(|player| player as &dyn OfflinePlayer)
     }
 
+    /// Host handle: submissions are untagged, so disabling a plugin never withdraws them.
     pub fn folia_handle(&self) -> FoliaSchedulerHandle {
         self.folia_handle.clone()
     }
@@ -293,7 +298,11 @@ impl Server for MockServer {
     }
 
     fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool {
-        let Some(player) = self.players.get_mut(&id) else {
+        let Some(player) = self
+            .players
+            .get_mut(&id)
+            .filter(|player| player.is_online())
+        else {
             return false;
         };
         f(player as &mut dyn Player);
@@ -430,6 +439,12 @@ mod tests {
         }));
         assert_eq!(server.online_player_ids(), vec![p1]);
 
+        let mut reached_kicked = false;
+        assert!(!server.with_player(p2, &mut |_bob| {
+            reached_kicked = true;
+        }));
+        assert!(!reached_kicked);
+
         let announcement = Component::text("Hello server!");
         server.broadcast(&announcement);
         assert_eq!(server.broadcasts(), std::slice::from_ref(&announcement));
@@ -440,6 +455,29 @@ mod tests {
         assert_eq!(
             server.mock_player(p2).map(MockPlayer::sent_components),
             Some(&[][..])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn online_players_follow_the_documented_player_id_order() -> SdkResult<()> {
+        let mut server = MockServer::new();
+        let world = WorldId::new("overworld")?;
+        for (raw, name) in [(9, "Nine"), (3, "Three"), (7, "Seven")] {
+            server.add_player(MockPlayer::new(
+                PlayerId::new(raw),
+                name,
+                Location::at(world.clone(), 0.0, 64.0, 0.0),
+            ));
+        }
+
+        assert_eq!(
+            server.online_players(),
+            vec![
+                PlayerRef::new(PlayerId::new(3), "Three"),
+                PlayerRef::new(PlayerId::new(7), "Seven"),
+                PlayerRef::new(PlayerId::new(9), "Nine"),
+            ]
         );
         Ok(())
     }
