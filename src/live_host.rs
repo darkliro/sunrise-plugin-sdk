@@ -1,25 +1,28 @@
+use std::path::Path;
 use std::time::Duration;
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
 use crate::command::CommandDispatcher;
 use crate::component::Component;
+use crate::config::ConfigStore;
 use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
 use crate::event::EventBus;
 use crate::feedback::{BossBar, FeedbackSink, Particle, RecordingFeedbackSink, Sound, Title};
 use crate::folia::{
-    AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaTaskHandle,
-    FoliaTaskId, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
+    AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaSchedulerHandle,
+    FoliaTaskHandle, FoliaTaskId, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
     TestFoliaScheduler, TickTaskCallback,
 };
 use crate::identity::{PlayerId, WorldId};
-use crate::lifecycle::LifecycleEventManager;
+use crate::lifecycle::{LifecycleEventManager, PluginLogger};
 use crate::manager::PluginManager;
-use crate::player::Player;
+use crate::permission::PermissionProvider;
+use crate::player::{OfflinePlayer, Player};
 use crate::plugin::ServiceRegistry;
 use crate::recipe::RecipeRegistry;
 use crate::scoreboard::Scoreboard;
-use crate::server::{MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
+use crate::server::{DynScheduler, MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
 use crate::spatial::{ChunkPos, Location};
 use crate::world::World;
 
@@ -640,12 +643,48 @@ impl ServerContext for LiveServerHost {
         self.server.online_player_ids()
     }
 
+    fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer> {
+        self.server.offline_player(id)
+    }
+
+    fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer> {
+        self.server.offline_player_by_name(name)
+    }
+
     fn broadcast(&mut self, msg: &Component) {
         self.server.broadcast(msg);
     }
 
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
         &mut self.feedback
+    }
+
+    fn permissions(&self) -> &dyn PermissionProvider {
+        self.server.permissions()
+    }
+
+    fn permissions_mut(&mut self) -> &mut dyn PermissionProvider {
+        self.server.permissions_mut()
+    }
+
+    fn config(&self) -> &dyn ConfigStore {
+        self.server.config()
+    }
+
+    fn logger(&self) -> &dyn PluginLogger {
+        self.server.logger()
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.server.data_dir()
+    }
+
+    fn folia_handle(&self) -> FoliaSchedulerHandle {
+        self.server.folia_handle()
+    }
+
+    fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
+        self.server.scheduler_mut()
     }
 
     fn services(&self) -> &ServiceRegistry {

@@ -149,6 +149,7 @@ struct RegisteredCommand {
 pub struct CommandDispatcher {
     commands: HashMap<String, RegisteredCommand>,
     aliases: HashMap<String, String>,
+    owners: HashMap<String, String>,
 }
 
 impl fmt::Debug for CommandDispatcher {
@@ -167,14 +168,39 @@ impl CommandDispatcher {
     }
 
     pub fn register(&mut self, spec: CommandSpec, handler: CommandHandler) {
+        self.insert(None, spec, handler);
+    }
+
+    pub fn register_for(
+        &mut self,
+        plugin: impl Into<String>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+    ) {
+        self.insert(Some(plugin.into()), spec, handler);
+    }
+
+    pub fn unregister_plugin(&mut self, plugin: &str) -> usize {
+        let primaries: Vec<String> = self
+            .owners
+            .iter()
+            .filter_map(|(primary, owner)| (owner == plugin).then_some(primary.clone()))
+            .collect();
+        for primary in &primaries {
+            self.remove_registered(primary);
+        }
+        primaries.len()
+    }
+
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    fn insert(&mut self, owner: Option<String>, spec: CommandSpec, handler: CommandHandler) {
         let primary = spec.name.to_ascii_lowercase();
-        if let Some(existing) = self.commands.remove(&primary) {
-            for old_alias in existing.spec.aliases {
-                let key = old_alias.to_ascii_lowercase();
-                if self.aliases.get(&key).map(String::as_str) == Some(primary.as_str()) {
-                    self.aliases.remove(&key);
-                }
-            }
+        self.remove_registered(&primary);
+        if let Some(owner) = owner {
+            self.owners.insert(primary.clone(), owner);
         }
         for alias in &spec.aliases {
             let key = alias.to_ascii_lowercase();
@@ -184,6 +210,18 @@ impl CommandDispatcher {
         }
         self.commands
             .insert(primary, RegisteredCommand { spec, handler });
+    }
+
+    fn remove_registered(&mut self, primary: &str) {
+        self.owners.remove(primary);
+        if let Some(existing) = self.commands.remove(primary) {
+            for old_alias in existing.spec.aliases {
+                let key = old_alias.to_ascii_lowercase();
+                if self.aliases.get(&key).map(String::as_str) == Some(primary) {
+                    self.aliases.remove(&key);
+                }
+            }
+        }
     }
 
     pub fn dispatch(

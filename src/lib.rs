@@ -83,8 +83,9 @@ pub mod prelude {
     };
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{
-        AsyncOnceTask, AsyncRepeatingTask, FoliaTaskHandle, FoliaTaskId, OnceTask, RepeatingTask,
-        TaskExecutionState, TestFoliaScheduler,
+        AsyncOnceTask, AsyncRepeatingTask, FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId,
+        FoliaTaskTarget, OnceTask, PendingFoliaTask, RepeatingTask, TaskExecutionState,
+        TestFoliaScheduler,
     };
     pub use crate::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
     pub use crate::inventory::{

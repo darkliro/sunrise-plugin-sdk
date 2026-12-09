@@ -1,17 +1,23 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
 use crate::command::CommandDispatcher;
 use crate::component::Component;
+use crate::config::{ConfigStore, MemoryConfigStore};
 use crate::error::SdkResult;
 use crate::event::EventBus;
 use crate::feedback::FeedbackSink;
-use crate::folia::{AsyncScheduler, EntityScheduler, GlobalRegionScheduler, RegionScheduler};
+use crate::folia::{
+    AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, GlobalRegionScheduler, RegionScheduler,
+};
 use crate::identity::{PlayerId, WorldId};
-use crate::player::{MockPlayer, Player};
+use crate::lifecycle::{PluginLogger, RecordingLogger};
+use crate::permission::{AllowAll, PermissionProvider};
+use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
 use crate::plugin::ServiceRegistry;
 use crate::recipe::RecipeRegistry;
-use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule};
+use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
 use crate::scoreboard::Scoreboard;
 use crate::world::{MockWorld, World};
 
@@ -78,8 +84,17 @@ pub trait ServerContext {
     fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player>;
     fn player_by_name(&self, name: &str) -> Option<PlayerId>;
     fn online_player_ids(&self) -> Vec<PlayerId>;
+    fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer>;
+    fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer>;
     fn broadcast(&mut self, msg: &Component);
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink;
+    fn permissions(&self) -> &dyn PermissionProvider;
+    fn permissions_mut(&mut self) -> &mut dyn PermissionProvider;
+    fn config(&self) -> &dyn ConfigStore;
+    fn logger(&self) -> &dyn PluginLogger;
+    fn data_dir(&self) -> &Path;
+    fn folia_handle(&self) -> FoliaSchedulerHandle;
+    fn scheduler_mut(&mut self) -> &mut dyn DynScheduler;
     fn services(&self) -> &ServiceRegistry;
     fn services_mut(&mut self) -> &mut ServiceRegistry;
     fn scoreboard(&self) -> &Scoreboard;
@@ -103,6 +118,13 @@ pub trait ServerContext {
 pub struct MockServer {
     worlds: BTreeMap<WorldId, MockWorld>,
     players: BTreeMap<PlayerId, MockPlayer>,
+    offline_players: BTreeMap<PlayerId, MockOfflinePlayer>,
+    permissions: Box<dyn PermissionProvider>,
+    config: MemoryConfigStore,
+    logger: RecordingLogger,
+    data_dir: PathBuf,
+    folia_handle: FoliaSchedulerHandle,
+    scheduler: TestScheduler,
     broadcasts: Vec<Component>,
 }
 
@@ -117,6 +139,13 @@ impl MockServer {
         Self {
             worlds: BTreeMap::new(),
             players: BTreeMap::new(),
+            offline_players: BTreeMap::new(),
+            permissions: Box::new(AllowAll),
+            config: MemoryConfigStore::new(),
+            logger: RecordingLogger::new(),
+            data_dir: PathBuf::from("plugins"),
+            folia_handle: FoliaSchedulerHandle::new(),
+            scheduler: TestScheduler::new(),
             broadcasts: Vec::new(),
         }
     }
@@ -127,6 +156,63 @@ impl MockServer {
 
     pub fn add_player(&mut self, player: MockPlayer) {
         self.players.insert(player.id(), player);
+    }
+
+    pub fn add_offline_player(&mut self, player: MockOfflinePlayer) {
+        self.offline_players.insert(player.id(), player);
+    }
+
+    pub fn set_permission_provider(&mut self, provider: Box<dyn PermissionProvider>) {
+        self.permissions = provider;
+    }
+
+    pub fn set_data_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.data_dir = dir.into();
+    }
+
+    pub fn config(&self) -> &MemoryConfigStore {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut MemoryConfigStore {
+        &mut self.config
+    }
+
+    pub fn logger(&self) -> &RecordingLogger {
+        &self.logger
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn permissions(&self) -> &dyn PermissionProvider {
+        self.permissions.as_ref()
+    }
+
+    pub fn permissions_mut(&mut self) -> &mut dyn PermissionProvider {
+        self.permissions.as_mut()
+    }
+
+    pub fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer> {
+        self.offline_players
+            .get(&id)
+            .map(|player| player as &dyn OfflinePlayer)
+    }
+
+    pub fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer> {
+        self.offline_players
+            .values()
+            .find(|player| player.name().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .map(|player| player as &dyn OfflinePlayer)
+    }
+
+    pub fn folia_handle(&self) -> FoliaSchedulerHandle {
+        self.folia_handle.clone()
+    }
+
+    pub fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
+        &mut self.scheduler
     }
 
     pub fn broadcasts(&self) -> &[Component] {
@@ -250,6 +336,50 @@ mod tests {
             server.mock_player(p2).map(MockPlayer::sent_components),
             Some(&[][..])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mock_server_offline_players_permissions_and_context() -> SdkResult<()> {
+        use crate::permission::{MapPermissionProvider, Tristate};
+
+        let mut server = MockServer::new();
+        let alice = PlayerId::new(7);
+        server.add_offline_player(MockOfflinePlayer::new(alice, Some("Alice".to_owned())));
+
+        assert_eq!(
+            server.offline_player(alice).map(|player| player.id()),
+            Some(alice)
+        );
+        assert_eq!(
+            server
+                .offline_player_by_name("aLiCe")
+                .and_then(|player| player.name()),
+            Some("Alice")
+        );
+        assert!(server.offline_player(PlayerId::new(8)).is_none());
+        assert!(server.offline_player_by_name("Nobody").is_none());
+
+        assert!(server.permissions().has_permission(alice, "anything"));
+        let mut perms = MapPermissionProvider::new();
+        perms.set(alice, "sunrise.fly", Tristate::False);
+        server.set_permission_provider(Box::new(perms));
+        assert_eq!(
+            server.permissions().check_permission(alice, "sunrise.fly"),
+            Tristate::False
+        );
+        assert!(
+            !server
+                .permissions_mut()
+                .has_permission(alice, "sunrise.fly")
+        );
+
+        assert_eq!(server.config().load_raw("missing.toml")?, None);
+        assert_eq!(server.data_dir(), Path::new("plugins"));
+        server.set_data_dir("srv/plugins");
+        assert_eq!(server.data_dir(), Path::new("srv/plugins"));
+        assert!(server.logger().entries().is_empty());
+        assert!(server.folia_handle().is_empty());
         Ok(())
     }
 }

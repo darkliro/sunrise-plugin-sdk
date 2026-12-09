@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::entity::EntityId;
@@ -64,6 +66,100 @@ pub type OnceTask = Box<dyn FnOnce(&mut dyn ServerContext) + Send>;
 pub type RepeatingTask = Box<dyn FnMut(&mut dyn ServerContext, &mut FoliaTaskHandle) + Send>;
 pub type AsyncOnceTask = Box<dyn FnOnce() + Send>;
 pub type AsyncRepeatingTask = Box<dyn FnMut(&mut FoliaTaskHandle) + Send>;
+
+/// Scheduler a task submitted through [`FoliaSchedulerHandle`] is destined for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoliaTaskTarget {
+    Global,
+    Region { world: WorldId, chunk: ChunkPos },
+    Entity(EntityId),
+}
+
+pub struct PendingFoliaTask {
+    id: FoliaTaskId,
+    target: FoliaTaskTarget,
+    task: OnceTask,
+}
+
+impl PendingFoliaTask {
+    pub const fn id(&self) -> FoliaTaskId {
+        self.id
+    }
+
+    pub const fn target(&self) -> &FoliaTaskTarget {
+        &self.target
+    }
+
+    pub fn run(self, ctx: &mut dyn ServerContext) {
+        (self.task)(ctx);
+    }
+}
+
+struct FoliaHandleInner {
+    next_id: AtomicU64,
+    queue: Mutex<VecDeque<PendingFoliaTask>>,
+}
+
+/// Cheap, cloneable handle for submitting Folia work from contexts that cannot hold a
+/// `&mut dyn ServerContext`, such as async callbacks. Submitted tasks are queued until the
+/// owning server drains them on the matching scheduler.
+#[derive(Clone)]
+pub struct FoliaSchedulerHandle {
+    inner: Arc<FoliaHandleInner>,
+}
+
+impl Default for FoliaSchedulerHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FoliaSchedulerHandle {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(FoliaHandleInner {
+                next_id: AtomicU64::new(1),
+                queue: Mutex::new(VecDeque::new()),
+            }),
+        }
+    }
+
+    pub fn submit(&self, target: FoliaTaskTarget, task: OnceTask) -> FoliaTaskId {
+        let id = FoliaTaskId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
+        let mut queue = lock_queue(&self.inner.queue);
+        queue.push_back(PendingFoliaTask { id, target, task });
+        id
+    }
+
+    pub fn pending_len(&self) -> usize {
+        lock_queue(&self.inner.queue).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending_len() == 0
+    }
+
+    pub fn drain(&self) -> Vec<PendingFoliaTask> {
+        lock_queue(&self.inner.queue).drain(..).collect()
+    }
+}
+
+impl fmt::Debug for FoliaSchedulerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FoliaSchedulerHandle")
+            .field("pending", &self.pending_len())
+            .finish()
+    }
+}
+
+fn lock_queue(
+    queue: &Mutex<VecDeque<PendingFoliaTask>>,
+) -> std::sync::MutexGuard<'_, VecDeque<PendingFoliaTask>> {
+    match queue.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 pub trait GlobalRegionScheduler {
     fn run(&mut self, plugin: &str, task: OnceTask) -> SdkResult<FoliaTaskId>;
@@ -873,5 +969,43 @@ mod tests {
         assert_eq!(ticks.load(Ordering::SeqCst), 2);
         assert_eq!(sched.task_state(id), Some(TaskExecutionState::Cancelled));
         Ok(())
+    }
+
+    #[test]
+    fn folia_handle_clones_share_queue_across_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FoliaSchedulerHandle>();
+
+        let handle = FoliaSchedulerHandle::new();
+        assert!(handle.is_empty());
+
+        let threaded = handle.clone();
+        let joined = std::thread::spawn(move || {
+            let id = threaded.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}));
+            (id, threaded.pending_len())
+        })
+        .join();
+
+        let (id, pending_in_thread) = match joined {
+            Ok(result) => result,
+            Err(_) => panic!("folia handle submission thread panicked"),
+        };
+
+        assert_eq!(pending_in_thread, 1);
+        assert_eq!(handle.pending_len(), 1);
+        assert!(!handle.is_empty());
+
+        let local_id = handle.submit(FoliaTaskTarget::Entity(EntityId::new(3)), Box::new(|_| {}));
+        assert_ne!(id, local_id);
+
+        let mut host = LiveServerHost::new();
+        let drained = handle.drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].id(), id);
+        assert_eq!(drained[0].target(), &FoliaTaskTarget::Global);
+        for task in drained {
+            task.run(&mut host);
+        }
+        assert!(handle.is_empty());
     }
 }

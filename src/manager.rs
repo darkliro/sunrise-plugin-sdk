@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
+use crate::command::{CommandHandler, CommandSpec};
+use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
+use crate::lifecycle::PluginLogger;
 use crate::plugin::PluginMeta;
 use crate::server::ServerContext;
 
@@ -33,6 +37,25 @@ impl<'a> PluginContext<'a> {
 
     pub fn server(&mut self) -> &mut dyn ServerContext {
         self.server
+    }
+
+    pub fn config(&self) -> &dyn ConfigStore {
+        self.server.config()
+    }
+
+    pub fn logger(&self) -> &dyn PluginLogger {
+        self.server.logger()
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.server.data_dir().join(self.plugin_name)
+    }
+
+    pub fn register_command(&mut self, spec: CommandSpec, handler: CommandHandler) {
+        let plugin_name = self.plugin_name;
+        self.server
+            .commands_mut()
+            .register_for(plugin_name, spec, handler);
     }
 
     pub fn subscribe<E: 'static>(
@@ -234,8 +257,12 @@ impl PluginManager {
             entry.plugin.on_disable(&mut ctx)
         };
         server.event_bus_mut().unsubscribe_plugin(name);
+        server.scheduler_mut().cancel_plugin(name);
         server.global_scheduler_mut().cancel_plugin(name);
+        server.region_scheduler_mut().cancel_plugin(name);
+        server.entity_scheduler_mut().cancel_plugin(name);
         server.async_scheduler_mut().cancel_plugin(name);
+        server.commands_mut().unregister_plugin(name);
         self.enable_order.retain(|n| n != name);
 
         match result {
@@ -288,10 +315,17 @@ impl PluginManager {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::entity::EntityId;
+    use crate::folia::TaskExecutionState;
+    use crate::identity::WorldId;
     use crate::live_host::LiveServerHost;
+    use crate::plugin::CommandResult;
+    use crate::scheduler::TaskSchedule;
+    use crate::spatial::ChunkPos;
 
     struct DemoEvent {
         hits: u32,
@@ -351,13 +385,17 @@ mod tests {
                 guard.push(format!("{}:enable", ctx.plugin_name()));
             }
             if self.register_hooks {
+                let name = ctx.plugin_name().to_string();
                 ctx.subscribe(EventPriority::Normal, |e: &mut DemoEvent, _| {
                     e.hits += 1;
                 });
-                let name = ctx.plugin_name().to_string();
                 ctx.server()
                     .global_scheduler_mut()
                     .run_delayed(&name, 5, Box::new(|_| {}))?;
+                ctx.register_command(
+                    CommandSpec::new(name.as_str()),
+                    Box::new(|_ctx, _sink| CommandResult::Ok(None)),
+                );
             }
             Ok(())
         }
@@ -393,9 +431,43 @@ mod tests {
         let mut ev = DemoEvent { hits: 0 };
         dispatch_event(&mut host, &mut ev)?;
         assert_eq!(ev.hits, 1);
+        assert_eq!(host.commands().command_count(), 1);
+
+        let world = WorldId::new("overworld")?;
+        let global_id = host
+            .global_scheduler_mut()
+            .run_delayed("core", 5, Box::new(|_| {}))?;
+        let region_id = host.region_scheduler_mut().run_delayed(
+            "core",
+            world,
+            ChunkPos::new(0, 0),
+            5,
+            Box::new(|_| {}),
+        )?;
+        let entity_id = host.entity_scheduler_mut().run_delayed(
+            "core",
+            EntityId::new(9),
+            5,
+            Box::new(|_| {}),
+            None,
+        )?;
+        let async_id = host
+            .async_scheduler_mut()
+            .run_now("core", Box::new(|| {}))?;
+        let scheduler_id =
+            host.scheduler_mut()
+                .schedule("core", TaskSchedule::Immediate, Box::new(|_| {}))?;
 
         manager.disable_all(&mut host)?;
         assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 0);
+        assert_eq!(host.commands().command_count(), 0);
+        for id in [global_id, region_id, entity_id, async_id] {
+            assert_eq!(
+                host.folia().task_state(id),
+                Some(TaskExecutionState::Cancelled)
+            );
+        }
+        assert!(!host.scheduler_mut().is_scheduled(scheduler_id));
         assert_eq!(manager.state("core"), Some(&PluginState::Disabled));
         assert_eq!(manager.state("addon"), Some(&PluginState::Disabled));
 
@@ -410,6 +482,47 @@ mod tests {
                 "addon:disable",
                 "core:disable",
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_context_exposes_config_logger_and_data_dir() -> SdkResult<()> {
+        struct EnvPlugin {
+            meta: PluginMeta,
+        }
+
+        impl Plugin for EnvPlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                assert_eq!(ctx.data_dir(), Path::new("plugins").join(&self.meta.name));
+                ctx.logger().info(&self.meta.name, "enabled");
+                ctx.config().save_raw("settings.toml", "enabled = true")
+            }
+        }
+
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(EnvPlugin {
+            meta: PluginMeta::new("env", "1.0.0"),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+
+        assert_eq!(
+            host.server().config().load_raw("settings.toml")?.as_deref(),
+            Some("enabled = true")
+        );
+        assert_eq!(
+            host.server().logger().entries(),
+            vec![crate::lifecycle::LogEntry {
+                level: crate::lifecycle::LogLevel::Info,
+                plugin: "env".to_owned(),
+                message: "enabled".to_owned(),
+            }]
         );
         Ok(())
     }
