@@ -1,3 +1,5 @@
+use crate::pdc::NamespacedKey;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NamedColor {
@@ -38,6 +40,27 @@ impl NamedColor {
             Self::LightPurple => 'd',
             Self::Yellow => 'e',
             Self::White => 'f',
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::DarkBlue => "dark_blue",
+            Self::DarkGreen => "dark_green",
+            Self::DarkAqua => "dark_aqua",
+            Self::DarkRed => "dark_red",
+            Self::DarkPurple => "dark_purple",
+            Self::Gold => "gold",
+            Self::Gray => "gray",
+            Self::DarkGray => "dark_gray",
+            Self::Blue => "blue",
+            Self::Green => "green",
+            Self::Aqua => "aqua",
+            Self::Red => "red",
+            Self::LightPurple => "light_purple",
+            Self::Yellow => "yellow",
+            Self::White => "white",
         }
     }
 
@@ -189,22 +212,56 @@ pub enum ClickEvent {
     SuggestCommand(String),
     OpenUrl(String),
     CopyToClipboard(String),
+    ChangePage(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HoverEvent {
     ShowText(Box<Component>),
+    ShowItem {
+        id: NamespacedKey,
+        count: u8,
+        components: Option<String>,
+    },
+    ShowEntity {
+        kind: NamespacedKey,
+        id: u128,
+        name: Option<Box<Component>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ComponentContent {
+    Text(String),
+    Translatable {
+        key: String,
+        fallback: Option<String>,
+        args: Vec<Component>,
+    },
+    Keybind(String),
+    Score {
+        name: String,
+        objective: String,
+    },
+    Selector {
+        pattern: String,
+        separator: Option<Box<Component>>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Component {
     pub content: String,
+    pub kind: Option<ComponentContent>,
     pub color: Option<TextColor>,
     pub decorations: TextDecorations,
     pub click_event: Option<ClickEvent>,
     pub hover_event: Option<HoverEvent>,
+    pub insertion: Option<String>,
+    pub font: Option<NamespacedKey>,
     pub children: Vec<Component>,
 }
 
@@ -218,6 +275,48 @@ impl Component {
 
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    pub fn translatable(
+        key: impl Into<String>,
+        fallback: Option<String>,
+        args: Vec<Component>,
+    ) -> Self {
+        Self {
+            kind: Some(ComponentContent::Translatable {
+                key: key.into(),
+                fallback,
+                args,
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn keybind(key: impl Into<String>) -> Self {
+        Self {
+            kind: Some(ComponentContent::Keybind(key.into())),
+            ..Self::default()
+        }
+    }
+
+    pub fn score(name: impl Into<String>, objective: impl Into<String>) -> Self {
+        Self {
+            kind: Some(ComponentContent::Score {
+                name: name.into(),
+                objective: objective.into(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn selector(pattern: impl Into<String>, separator: Option<Box<Component>>) -> Self {
+        Self {
+            kind: Some(ComponentContent::Selector {
+                pattern: pattern.into(),
+                separator,
+            }),
+            ..Self::default()
+        }
     }
 
     pub fn color(mut self, color: TextColor) -> Self {
@@ -255,8 +354,23 @@ impl Component {
         self
     }
 
+    pub fn hover_event(mut self, event: HoverEvent) -> Self {
+        self.hover_event = Some(event);
+        self
+    }
+
     pub fn hover_text(mut self, text: Component) -> Self {
         self.hover_event = Some(HoverEvent::ShowText(Box::new(text)));
+        self
+    }
+
+    pub fn insertion(mut self, insertion: impl Into<String>) -> Self {
+        self.insertion = Some(insertion.into());
+        self
+    }
+
+    pub fn font(mut self, font: NamespacedKey) -> Self {
+        self.font = Some(font);
         self
     }
 
@@ -272,7 +386,20 @@ impl Component {
     }
 
     fn write_plain_text(&self, out: &mut String) {
-        out.push_str(&self.content);
+        match &self.kind {
+            None => out.push_str(&self.content),
+            Some(ComponentContent::Text(s)) => out.push_str(s),
+            Some(ComponentContent::Translatable { key, fallback, .. }) => {
+                out.push_str(fallback.as_deref().unwrap_or(key));
+            }
+            Some(ComponentContent::Keybind(k)) => out.push_str(k),
+            Some(ComponentContent::Score { name, objective }) => {
+                out.push_str(name);
+                out.push(':');
+                out.push_str(objective);
+            }
+            Some(ComponentContent::Selector { pattern, .. }) => out.push_str(pattern),
+        }
         for child in &self.children {
             child.write_plain_text(out);
         }
@@ -294,9 +421,7 @@ impl Component {
                     content: std::mem::take(buf),
                     color,
                     decorations,
-                    click_event: None,
-                    hover_event: None,
-                    children: Vec::new(),
+                    ..Component::default()
                 });
             }
         };
@@ -417,7 +542,18 @@ impl Component {
         let eff_color = self.color.or(parent_color);
         let eff_decorations = self.decorations.merge_over(&parent_decorations);
 
-        if !self.content.is_empty() {
+        let text = match &self.kind {
+            None => self.content.as_str(),
+            Some(ComponentContent::Text(s)) => s.as_str(),
+            Some(ComponentContent::Translatable { key, fallback, .. }) => {
+                fallback.as_deref().unwrap_or(key.as_str())
+            }
+            Some(ComponentContent::Keybind(k)) => k.as_str(),
+            Some(ComponentContent::Selector { pattern, .. }) => pattern.as_str(),
+            Some(ComponentContent::Score { .. }) => "",
+        };
+
+        if !text.is_empty() {
             let eff_bold = eff_decorations.bold.is_true();
             let eff_italic = eff_decorations.italic.is_true();
             let eff_underlined = eff_decorations.underlined.is_true();
@@ -470,7 +606,7 @@ impl Component {
                 emitted.obfuscated = true;
             }
 
-            out.push_str(&self.content);
+            out.push_str(text);
         }
 
         for child in &self.children {
@@ -500,11 +636,33 @@ impl Component {
             {
                 let raw_tag: String = chars[i + 1..close_idx].iter().collect();
                 if let Some(action) = parse_minimessage_tag(&raw_tag) {
-                    flush_minimessage_buf(&mut buf, &stack, &mut segments);
                     match action {
-                        TagAction::Reset => stack.clear(),
-                        TagAction::Open(tag) => stack.push(tag),
+                        TagAction::Newline => {
+                            buf.push('\n');
+                        }
+                        TagAction::Emit(kind) => {
+                            flush_minimessage_buf(&mut buf, &stack, &mut segments);
+                            let (color, decorations, click_event, hover_event, _) =
+                                resolve_minimessage_style(&stack);
+                            segments.push(Component {
+                                kind: Some(kind),
+                                color,
+                                decorations,
+                                click_event,
+                                hover_event,
+                                ..Component::default()
+                            });
+                        }
+                        TagAction::Reset => {
+                            flush_minimessage_buf(&mut buf, &stack, &mut segments);
+                            stack.clear();
+                        }
+                        TagAction::Open(tag) => {
+                            flush_minimessage_buf(&mut buf, &stack, &mut segments);
+                            stack.push(tag);
+                        }
                         TagAction::Close(kind) => {
+                            flush_minimessage_buf(&mut buf, &stack, &mut segments);
                             if let Some(pos) = stack.iter().rposition(|t| t.matches_close(&kind)) {
                                 stack.remove(pos);
                             }
@@ -576,6 +734,8 @@ enum MiniTag {
     Color(TextColor, String),
     Decoration(DecorationKind, bool),
     Gradient(Vec<(u8, u8, u8)>),
+    Rainbow { reversed: bool, phase: f64 },
+    Transition(TextColor),
     Click(ClickEvent),
     Hover(HoverEvent),
 }
@@ -586,6 +746,8 @@ enum CloseKind {
     AnyColor,
     Decoration(DecorationKind, bool),
     Gradient,
+    Rainbow,
+    Transition,
     Click,
     Hover,
 }
@@ -593,6 +755,8 @@ enum CloseKind {
 enum TagAction {
     Open(MiniTag),
     Close(CloseKind),
+    Emit(ComponentContent),
+    Newline,
     Reset,
 }
 
@@ -605,6 +769,8 @@ impl MiniTag {
                 d1 == d2 && neg1 == neg2
             }
             (Self::Gradient(_), CloseKind::Gradient) => true,
+            (Self::Rainbow { .. }, CloseKind::Rainbow) => true,
+            (Self::Transition(_), CloseKind::Transition) => true,
             (Self::Click(_), CloseKind::Click) => true,
             (Self::Hover(_), CloseKind::Hover) => true,
             _ => false,
@@ -660,6 +826,40 @@ fn unquote(s: &str) -> String {
     }
 }
 
+fn split_tag_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                cur.push(next);
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == ':' {
+            args.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    args.push(cur);
+    args
+}
+
+fn parse_color_token(token: &str) -> Option<TextColor> {
+    TextColor::from_hex(token).or_else(|| NamedColor::from_name(token).map(TextColor::Named))
+}
+
 fn parse_minimessage_tag(raw: &str) -> Option<TagAction> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -670,6 +870,12 @@ fn parse_minimessage_tag(raw: &str) -> Option<TagAction> {
         let lower = closing.to_ascii_lowercase();
         if lower == "gradient" {
             return Some(TagAction::Close(CloseKind::Gradient));
+        }
+        if lower == "rainbow" {
+            return Some(TagAction::Close(CloseKind::Rainbow));
+        }
+        if lower == "transition" {
+            return Some(TagAction::Close(CloseKind::Transition));
         }
         if lower == "click" {
             return Some(TagAction::Close(CloseKind::Click));
@@ -698,6 +904,27 @@ fn parse_minimessage_tag(raw: &str) -> Option<TagAction> {
     if lower == "reset" {
         return Some(TagAction::Reset);
     }
+    if lower == "br" || lower == "newline" {
+        return Some(TagAction::Newline);
+    }
+    if lower == "rainbow" {
+        return Some(TagAction::Open(MiniTag::Rainbow {
+            reversed: false,
+            phase: 0.0,
+        }));
+    }
+    if let Some(rest) = lower.strip_prefix("rainbow:") {
+        let (reversed, num_part) = match rest.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let phase = if num_part.is_empty() {
+            0.0
+        } else {
+            num_part.parse::<f64>().ok()?
+        };
+        return Some(TagAction::Open(MiniTag::Rainbow { reversed, phase }));
+    }
 
     if let Some(neg) = lower.strip_prefix('!')
         && let Some(dec) = parse_decoration_name(neg)
@@ -725,14 +952,83 @@ fn parse_minimessage_tag(raw: &str) -> Option<TagAction> {
     if let Some(rest) = trimmed.strip_prefix("gradient:") {
         let mut stops = Vec::new();
         for part in rest.split(':') {
-            let color = TextColor::from_hex(part)
-                .or_else(|| NamedColor::from_name(part).map(TextColor::Named))?;
+            let color = parse_color_token(part)?;
             stops.push(color.to_rgb());
         }
         if stops.len() >= 2 {
             return Some(TagAction::Open(MiniTag::Gradient(stops)));
         }
         return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("transition:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let (color_parts, phase) = if parts.len() >= 3
+            && let Ok(p) = parts[parts.len() - 1].parse::<f64>()
+        {
+            (&parts[..parts.len() - 1], p)
+        } else {
+            (parts.as_slice(), 0.0)
+        };
+        let mut stops = Vec::with_capacity(color_parts.len());
+        for part in color_parts {
+            stops.push(parse_color_token(part)?.to_rgb());
+        }
+        if stops.len() < 2 {
+            return None;
+        }
+        let t = phase.clamp(0.0, 1.0);
+        let (r, g, b) = interpolate_gradient(&stops, t);
+        return Some(TagAction::Open(MiniTag::Transition(TextColor::Rgb(
+            r, g, b,
+        ))));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("key:") {
+        let key = unquote(rest);
+        if key.is_empty() {
+            return None;
+        }
+        return Some(TagAction::Emit(ComponentContent::Keybind(key)));
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("lang:")
+        .or_else(|| trimmed.strip_prefix("translate:"))
+        .or_else(|| trimmed.strip_prefix("tr:"))
+    {
+        let args = split_tag_args(rest);
+        let key = args.first()?.clone();
+        if key.is_empty() {
+            return None;
+        }
+        let extra_args = args[1..]
+            .iter()
+            .map(|a| Component::from_minimessage(a))
+            .collect();
+        return Some(TagAction::Emit(ComponentContent::Translatable {
+            key,
+            fallback: None,
+            args: extra_args,
+        }));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("selector:") {
+        let args = split_tag_args(rest);
+        let pattern = args.first()?.clone();
+        if pattern.is_empty() {
+            return None;
+        }
+        let separator = args
+            .get(1)
+            .map(|s| Box::new(Component::from_minimessage(s)));
+        return Some(TagAction::Emit(ComponentContent::Selector {
+            pattern,
+            separator,
+        }));
     }
 
     if let Some(rest) = trimmed.strip_prefix("click:") {
@@ -743,6 +1039,7 @@ fn parse_minimessage_tag(raw: &str) -> Option<TagAction> {
             "suggest_command" => ClickEvent::SuggestCommand(value),
             "open_url" => ClickEvent::OpenUrl(value),
             "copy_to_clipboard" => ClickEvent::CopyToClipboard(value),
+            "change_page" => ClickEvent::ChangePage(value.parse::<u32>().ok()?),
             _ => return None,
         };
         return Some(TagAction::Open(MiniTag::Click(event)));
@@ -785,23 +1082,54 @@ fn interpolate_gradient(stops: &[(u8, u8, u8)], t: f64) -> (u8, u8, u8) {
     (lerp(r1, r2), lerp(g1, g2), lerp(b1, b2))
 }
 
-fn flush_minimessage_buf(buf: &mut String, stack: &[MiniTag], segments: &mut Vec<Component>) {
-    if buf.is_empty() {
-        return;
-    }
-    let text = std::mem::take(buf);
+fn hsv_to_rgb(hue_deg: f64) -> (u8, u8, u8) {
+    let h = hue_deg.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = if h < 1.0 {
+        (1.0, x, 0.0)
+    } else if h < 2.0 {
+        (x, 1.0, 0.0)
+    } else if h < 3.0 {
+        (0.0, 1.0, x)
+    } else if h < 4.0 {
+        (0.0, x, 1.0)
+    } else if h < 5.0 {
+        (x, 0.0, 1.0)
+    } else {
+        (1.0, 0.0, x)
+    };
+    (
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+    )
+}
 
+enum ColorEffect<'a> {
+    Gradient(&'a [(u8, u8, u8)]),
+    Rainbow { reversed: bool, phase: f64 },
+}
+
+fn resolve_minimessage_style(
+    stack: &[MiniTag],
+) -> (
+    Option<TextColor>,
+    TextDecorations,
+    Option<ClickEvent>,
+    Option<HoverEvent>,
+    Option<ColorEffect<'_>>,
+) {
     let mut color: Option<TextColor> = None;
     let mut decorations = TextDecorations::default();
     let mut click_event: Option<ClickEvent> = None;
     let mut hover_event: Option<HoverEvent> = None;
-    let mut gradient: Option<&[(u8, u8, u8)]> = None;
+    let mut effect: Option<ColorEffect<'_>> = None;
 
     for tag in stack {
         match tag {
-            MiniTag::Color(c, _) => {
+            MiniTag::Color(c, _) | MiniTag::Transition(c) => {
                 color = Some(*c);
-                gradient = None;
+                effect = None;
             }
             MiniTag::Decoration(kind, negated) => {
                 let state = if *negated {
@@ -818,7 +1146,13 @@ fn flush_minimessage_buf(buf: &mut String, stack: &[MiniTag], segments: &mut Vec
                 }
             }
             MiniTag::Gradient(stops) => {
-                gradient = Some(stops.as_slice());
+                effect = Some(ColorEffect::Gradient(stops.as_slice()));
+            }
+            MiniTag::Rainbow { reversed, phase } => {
+                effect = Some(ColorEffect::Rainbow {
+                    reversed: *reversed,
+                    phase: *phase,
+                });
             }
             MiniTag::Click(event) => {
                 click_event = Some(event.clone());
@@ -829,34 +1163,69 @@ fn flush_minimessage_buf(buf: &mut String, stack: &[MiniTag], segments: &mut Vec
         }
     }
 
-    if let Some(stops) = gradient {
-        let chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        for (idx, ch) in chars.into_iter().enumerate() {
-            let t = if len <= 1 {
-                0.0
-            } else {
-                idx as f64 / (len - 1) as f64
-            };
-            let (r, g, b) = interpolate_gradient(stops, t);
+    (color, decorations, click_event, hover_event, effect)
+}
+
+fn flush_minimessage_buf(buf: &mut String, stack: &[MiniTag], segments: &mut Vec<Component>) {
+    if buf.is_empty() {
+        return;
+    }
+    let text = std::mem::take(buf);
+    let (color, decorations, click_event, hover_event, effect) = resolve_minimessage_style(stack);
+
+    match effect {
+        Some(ColorEffect::Gradient(stops)) => {
+            let chars: Vec<char> = text.chars().collect();
+            let len = chars.len();
+            for (idx, ch) in chars.into_iter().enumerate() {
+                let t = if len <= 1 {
+                    0.0
+                } else {
+                    idx as f64 / (len - 1) as f64
+                };
+                let (r, g, b) = interpolate_gradient(stops, t);
+                segments.push(Component {
+                    content: ch.to_string(),
+                    color: Some(TextColor::Rgb(r, g, b)),
+                    decorations,
+                    click_event: click_event.clone(),
+                    hover_event: hover_event.clone(),
+                    ..Component::default()
+                });
+            }
+        }
+        Some(ColorEffect::Rainbow { reversed, phase }) => {
+            let chars: Vec<char> = text.chars().collect();
+            let len = chars.len();
+            for (idx, ch) in chars.into_iter().enumerate() {
+                let frac = if len <= 1 {
+                    0.0
+                } else {
+                    idx as f64 / len as f64
+                };
+                let dir = if reversed { -1.0 } else { 1.0 };
+                let hue = (phase + dir * frac * 360.0).rem_euclid(360.0);
+                let (r, g, b) = hsv_to_rgb(hue);
+                segments.push(Component {
+                    content: ch.to_string(),
+                    color: Some(TextColor::Rgb(r, g, b)),
+                    decorations,
+                    click_event: click_event.clone(),
+                    hover_event: hover_event.clone(),
+                    ..Component::default()
+                });
+            }
+        }
+        None => {
             segments.push(Component {
-                content: ch.to_string(),
-                color: Some(TextColor::Rgb(r, g, b)),
+                content: text,
+                color,
                 decorations,
-                click_event: click_event.clone(),
-                hover_event: hover_event.clone(),
-                children: Vec::new(),
+                click_event,
+                hover_event,
+                ..Component::default()
             });
         }
-    } else {
-        segments.push(Component {
-            content: text,
-            color,
-            decorations,
-            click_event,
-            hover_event,
-            children: Vec::new(),
-        });
     }
 }
 
@@ -897,6 +1266,7 @@ mod tests {
 
         for (color, code, name, rgb) in all {
             assert_eq!(color.legacy_code(), code);
+            assert_eq!(color.name(), name);
             assert_eq!(NamedColor::from_legacy_code(code), Some(color));
             assert_eq!(
                 NamedColor::from_legacy_code(code.to_ascii_uppercase()),
@@ -1081,5 +1451,81 @@ mod tests {
                 Component::text("tip").color(TextColor::Named(NamedColor::Green))
             )))
         );
+    }
+
+    #[test]
+    fn content_constructors_and_metadata() {
+        let tr = Component::translatable(
+            "chat.type.text",
+            Some("<%s> %s".to_string()),
+            vec![Component::text("Alice"), Component::text("Hi")],
+        );
+        assert_eq!(tr.to_plain_text(), "<%s> %s");
+        assert!(matches!(
+            tr.kind,
+            Some(ComponentContent::Translatable { .. })
+        ));
+
+        let kb = Component::keybind("key.jump");
+        assert_eq!(kb.to_plain_text(), "key.jump");
+
+        let sc = Component::score("Alice", "kills");
+        assert_eq!(sc.to_plain_text(), "Alice:kills");
+
+        let sel = Component::selector("@a", Some(Box::new(Component::text(", "))));
+        assert_eq!(sel.to_plain_text(), "@a");
+
+        let font = NamespacedKey::minecraft("uniform");
+        assert!(font.is_ok());
+        if let Ok(font_key) = font {
+            let styled = Component::text("Styled")
+                .insertion("insert_me")
+                .font(font_key.clone())
+                .click_event(ClickEvent::ChangePage(3));
+            assert_eq!(styled.insertion.as_deref(), Some("insert_me"));
+            assert_eq!(styled.font, Some(font_key));
+            assert_eq!(styled.click_event, Some(ClickEvent::ChangePage(3)));
+        }
+    }
+
+    #[test]
+    fn minimessage_v2_tags() {
+        let rb = Component::from_minimessage("<rainbow>ABC</rainbow>");
+        assert_eq!(rb.to_plain_text(), "ABC");
+        assert_eq!(rb.children.len(), 3);
+        assert_ne!(rb.children[0].color, rb.children[1].color);
+
+        let tr = Component::from_minimessage("<transition:#000000:#ffffff:0.5>mid</transition>");
+        assert_eq!(tr.to_plain_text(), "mid");
+        assert_eq!(tr.color, Some(TextColor::Rgb(128, 128, 128)));
+
+        let kb = Component::from_minimessage("<gold><key:key.jump></gold>");
+        assert_eq!(
+            kb.kind,
+            Some(ComponentContent::Keybind("key.jump".to_string()))
+        );
+        assert_eq!(kb.color, Some(TextColor::Named(NamedColor::Gold)));
+
+        let lang = Component::from_minimessage("<lang:block.minecraft.stone>");
+        assert_eq!(
+            lang.kind,
+            Some(ComponentContent::Translatable {
+                key: "block.minecraft.stone".to_string(),
+                fallback: None,
+                args: Vec::new(),
+            })
+        );
+
+        let sel = Component::from_minimessage("<selector:@p>");
+        assert_eq!(
+            sel.kind,
+            Some(ComponentContent::Selector {
+                pattern: "@p".to_string(),
+                separator: None,
+            })
+        );
+
+        let br = Component::from_minimessage("line1<br>line2<newline>line3");
+        assert_eq!(br.to_plain_text(), "line1\nline2\nline3");
     }
 }

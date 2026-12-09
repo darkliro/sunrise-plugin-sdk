@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::component::Component;
 use crate::error::{SdkError, SdkResult};
 use crate::identity::PlayerId;
@@ -135,6 +137,14 @@ pub enum BossBarStyle {
     Notched20,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BossBarFlag {
+    DarkenScreen,
+    PlayBossMusic,
+    CreateWorldFog,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "RawBossBar"))]
@@ -143,6 +153,8 @@ pub struct BossBar {
     color: BossBarColor,
     style: BossBarStyle,
     progress: f32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    flags: BTreeSet<BossBarFlag>,
 }
 
 fn validate_progress(progress: f32) -> SdkResult<()> {
@@ -166,6 +178,7 @@ impl BossBar {
             color,
             style,
             progress,
+            flags: BTreeSet::new(),
         })
     }
 
@@ -202,6 +215,22 @@ impl BossBar {
         self.progress = progress;
         Ok(())
     }
+
+    pub fn add_flag(&mut self, flag: BossBarFlag) -> bool {
+        self.flags.insert(flag)
+    }
+
+    pub fn remove_flag(&mut self, flag: BossBarFlag) -> bool {
+        self.flags.remove(&flag)
+    }
+
+    pub fn has_flag(&self, flag: BossBarFlag) -> bool {
+        self.flags.contains(&flag)
+    }
+
+    pub fn flags(&self) -> &BTreeSet<BossBarFlag> {
+        &self.flags
+    }
 }
 
 pub trait FeedbackSink {
@@ -212,6 +241,7 @@ pub trait FeedbackSink {
     fn show_boss_bar(&mut self, player: PlayerId, bar: &BossBar);
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FeedbackEvent {
@@ -312,6 +342,8 @@ struct RawBossBar {
     color: BossBarColor,
     style: BossBarStyle,
     progress: f32,
+    #[serde(default)]
+    flags: BTreeSet<BossBarFlag>,
 }
 
 #[cfg(feature = "serde")]
@@ -319,7 +351,9 @@ impl TryFrom<RawBossBar> for BossBar {
     type Error = SdkError;
 
     fn try_from(raw: RawBossBar) -> Result<Self, Self::Error> {
-        Self::new(raw.title, raw.color, raw.style, raw.progress)
+        let mut bar = Self::new(raw.title, raw.color, raw.style, raw.progress)?;
+        bar.flags = raw.flags;
+        Ok(bar)
     }
 }
 
@@ -501,5 +535,26 @@ mod tests {
         let taken = sink.take_events();
         assert_eq!(taken.len(), 5);
         assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn boss_bar_flags() {
+        let Ok(mut bar) = BossBar::new(
+            Component::text("Wither"),
+            BossBarColor::Purple,
+            BossBarStyle::Progress,
+            1.0,
+        ) else {
+            panic!("expected valid boss bar");
+        };
+        assert!(bar.flags().is_empty());
+        assert!(bar.add_flag(BossBarFlag::DarkenScreen));
+        assert!(!bar.add_flag(BossBarFlag::DarkenScreen));
+        assert!(bar.add_flag(BossBarFlag::PlayBossMusic));
+        assert!(bar.has_flag(BossBarFlag::DarkenScreen));
+        assert!(!bar.has_flag(BossBarFlag::CreateWorldFog));
+        assert_eq!(bar.flags().len(), 2);
+        assert!(bar.remove_flag(BossBarFlag::DarkenScreen));
+        assert!(!bar.has_flag(BossBarFlag::DarkenScreen));
     }
 }

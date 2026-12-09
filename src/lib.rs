@@ -41,21 +41,54 @@ pub mod world_services;
 
 pub mod prelude {
     pub use crate::actor::{CommandActor, MessageSink};
+    pub use crate::admin::{BanEntry, BanList, BanType, OperatorList, ServerStatus, Whitelist};
+    pub use crate::attribute::{
+        Attribute, AttributeInstance, AttributeModifier, AttributeOperation,
+    };
+    pub use crate::block_data::{Axis, BisectedHalf, BlockEntityData, BlockFace};
+    pub use crate::brigadier::{
+        ArgumentType, BlockPositionArg, CommandParseError, CoordAxis, EntitySelector,
+        EntitySelectorKind, ParsedArg, ParsedArgs,
+    };
+    pub use crate::combat::{DamageCause, DamageSource};
     pub use crate::command::{
         ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandSpec,
     };
     pub use crate::component::{Component, DecorationState, NamedColor, TextColor};
+    pub use crate::component_json::{from_mc_json, to_mc_json};
     pub use crate::config::{
         ConfigFormat, ConfigStore, FileConfigStore, MemoryConfigStore, load_or_default_raw,
     };
+    pub use crate::entity::{
+        Entity, EntityId, EntityUuid, EquipmentSlot, EquipmentSlotGroup, LivingEntity, SpawnReason,
+    };
+    pub use crate::environment::{
+        Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
+    };
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{Cancellable, EventBus, EventPriority};
-    pub use crate::feedback::{
-        BossBar, BossBarColor, BossBarStyle, FeedbackSink, Particle, Sound, SoundCategory, Title,
+    pub use crate::events::{
+        AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent,
+        EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, InventoryClickEvent,
+        InventoryCloseEvent, InventoryOpenEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
     };
+    pub use crate::feedback::{
+        BossBar, BossBarColor, BossBarFlag, BossBarStyle, FeedbackSink, Particle, Sound,
+        SoundCategory, Title,
+    };
+    // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
+    pub use crate::folia::{FoliaTaskId, TaskExecutionState, TestFoliaScheduler};
     pub use crate::identity::{PlayerId, PlayerRef, WorldId};
     pub use crate::inventory::{Inventory, InventoryKind};
     pub use crate::item::{ItemStack, MaterialId};
+    pub use crate::item_meta::{
+        ArmorTrim, BannerPattern, BookGeneration, FireworkEffect, ItemFlag, ItemMetaData,
+    };
+    pub use crate::lifecycle::{
+        BootstrapContext, LifecycleEventManager, LifecyclePhase, LogEntry, LogLevel,
+        PluginBootstrap, PluginLogger, RecordingLogger,
+    };
+    pub use crate::live_host::{LiveServerBackend, LiveServerHost};
     pub use crate::manager::{Plugin, PluginManager, PluginState};
     pub use crate::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
     pub use crate::permission::{
@@ -63,8 +96,19 @@ pub mod prelude {
     };
     pub use crate::player::{MockPlayer, Player};
     pub use crate::plugin::{CommandResult, PluginMeta, ServiceRegistry};
-    pub use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
+    pub use crate::potion::{PotionEffect, PotionEffectType};
+    pub use crate::progression::{
+        AdvancementProgress, StatisticKey, StatisticQualifier, StatisticStore,
+    };
+    pub use crate::recipe::{
+        CookingKind, CookingRecipe, Recipe, RecipeChoice, RecipeRegistry, ShapedRecipe,
+        ShapelessRecipe, SmithingTransformRecipe, SmithingTrimRecipe, StonecuttingRecipe,
+    };
     // `DynScheduler` is intentionally omitted from prelude to avoid E0034 method ambiguity with `Scheduler`.
+    pub use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
+    pub use crate::scoreboard::{
+        DisplaySlot, Objective, ObjectiveRenderType, Scoreboard, Team, TeamOption, TeamOptionStatus,
+    };
     pub use crate::server::{MockServer, Server};
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};

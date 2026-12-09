@@ -10,18 +10,88 @@ pub enum InventoryKind {
     Dispenser,
     Anvil,
     Player,
+    Furnace,
+    BlastFurnace,
+    Smoker,
+    Workbench,
+    Enchanting,
+    Brewing,
+    Beacon,
+    ShulkerBox,
+    Barrel,
+    Loom,
+    Cartography,
+    Grindstone,
+    Stonecutter,
+    Smithing,
+    Crafter,
+    Merchant,
+    EnderChest,
+    Dropper,
+    Lectern,
 }
 
 impl InventoryKind {
     pub fn size(self) -> usize {
         match self {
             Self::Chest(rows) => rows.clamp(1, 6) as usize * 9,
-            Self::Hopper => 5,
-            Self::Dispenser => 9,
-            Self::Anvil => 3,
+            Self::Hopper | Self::Brewing => 5,
+            Self::Dispenser | Self::Dropper | Self::Crafter => 9,
+            Self::Anvil
+            | Self::Furnace
+            | Self::BlastFurnace
+            | Self::Smoker
+            | Self::Cartography
+            | Self::Grindstone
+            | Self::Merchant => 3,
             Self::Player => 41,
+            Self::Workbench => 10,
+            Self::Enchanting | Self::Stonecutter => 2,
+            Self::Beacon | Self::Lectern => 1,
+            Self::ShulkerBox | Self::Barrel | Self::EnderChest => 27,
+            Self::Loom | Self::Smithing => 4,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ClickType {
+    Left,
+    ShiftLeft,
+    Right,
+    ShiftRight,
+    WindowBorderLeft,
+    WindowBorderRight,
+    Middle,
+    NumberKey,
+    DoubleClick,
+    Drop,
+    ControlDrop,
+    SwapOffhand,
+    Creative,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum InventoryAction {
+    PickupAll,
+    PickupSome,
+    PickupHalf,
+    PickupOne,
+    PlaceAll,
+    PlaceSome,
+    PlaceOne,
+    SwapWithCursor,
+    DropAllCursor,
+    DropOneCursor,
+    DropAllSlot,
+    DropOneSlot,
+    MoveToOtherInventory,
+    HotbarSwap,
+    CloneStack,
+    CollectToCursor,
+    Nothing,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,6 +262,37 @@ mod tests {
         assert_eq!(InventoryKind::Dispenser.size(), 9);
         assert_eq!(InventoryKind::Anvil.size(), 3);
         assert_eq!(InventoryKind::Player.size(), 41);
+    }
+
+    #[test]
+    fn extended_inventory_kind_sizes_and_click_enums() {
+        assert_eq!(InventoryKind::Furnace.size(), 3);
+        assert_eq!(InventoryKind::BlastFurnace.size(), 3);
+        assert_eq!(InventoryKind::Smoker.size(), 3);
+        assert_eq!(InventoryKind::Workbench.size(), 10);
+        assert_eq!(InventoryKind::Enchanting.size(), 2);
+        assert_eq!(InventoryKind::Brewing.size(), 5);
+        assert_eq!(InventoryKind::Beacon.size(), 1);
+        assert_eq!(InventoryKind::ShulkerBox.size(), 27);
+        assert_eq!(InventoryKind::Barrel.size(), 27);
+        assert_eq!(InventoryKind::Loom.size(), 4);
+        assert_eq!(InventoryKind::Cartography.size(), 3);
+        assert_eq!(InventoryKind::Grindstone.size(), 3);
+        assert_eq!(InventoryKind::Stonecutter.size(), 2);
+        assert_eq!(InventoryKind::Smithing.size(), 4);
+        assert_eq!(InventoryKind::Crafter.size(), 9);
+        assert_eq!(InventoryKind::Merchant.size(), 3);
+        assert_eq!(InventoryKind::EnderChest.size(), 27);
+        assert_eq!(InventoryKind::Dropper.size(), 9);
+        assert_eq!(InventoryKind::Lectern.size(), 1);
+
+        assert_ne!(ClickType::Left, ClickType::ShiftLeft);
+        assert_ne!(ClickType::SwapOffhand, ClickType::Creative);
+        assert_ne!(InventoryAction::PickupAll, InventoryAction::Nothing);
+        assert_ne!(
+            InventoryAction::MoveToOtherInventory,
+            InventoryAction::CollectToCursor
+        );
     }
 
     #[test]

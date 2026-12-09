@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
 use crate::component::Component;
 use crate::error::{SdkError, SdkResult};
+use crate::item_meta::{ItemFlag, ItemMetaData};
 use crate::pdc::{NamespacedKey, PersistentDataContainer};
 
 pub const MAX_STACK_SIZE: u8 = 99;
@@ -55,6 +56,8 @@ pub struct ItemStack {
     pub custom_model_data: Option<i32>,
     pub unbreakable: bool,
     pub pdc: PersistentDataContainer,
+    pub flags: BTreeSet<ItemFlag>,
+    pub meta: Option<ItemMetaData>,
 }
 
 impl ItemStack {
@@ -73,6 +76,8 @@ impl ItemStack {
             custom_model_data: None,
             unbreakable: false,
             pdc: PersistentDataContainer::new(),
+            flags: BTreeSet::new(),
+            meta: None,
         })
     }
 
@@ -105,6 +110,16 @@ impl ItemStack {
         self
     }
 
+    pub fn with_flag(mut self, flag: ItemFlag) -> Self {
+        self.flags.insert(flag);
+        self
+    }
+
+    pub fn with_meta(mut self, meta: ItemMetaData) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
     pub fn can_stack_with(&self, other: &Self) -> bool {
         self.material == other.material
             && self.display_name == other.display_name
@@ -113,6 +128,8 @@ impl ItemStack {
             && self.custom_model_data == other.custom_model_data
             && self.unbreakable == other.unbreakable
             && self.pdc == other.pdc
+            && self.flags == other.flags
+            && self.meta == other.meta
     }
 }
 
@@ -201,11 +218,27 @@ mod tests {
         let diff_unbreakable = b.clone().with_unbreakable(false);
         assert!(!a.can_stack_with(&diff_unbreakable));
 
-        let mut diff_pdc = b;
+        let mut diff_pdc = b.clone();
         diff_pdc
             .pdc
             .set(NamespacedKey::new("plugin", "id")?, PdcValue::Int(1));
         assert!(!a.can_stack_with(&diff_pdc));
+
+        let with_flag = b.clone().with_flag(ItemFlag::HideEnchants);
+        assert!(!a.can_stack_with(&with_flag));
+        assert!(with_flag.can_stack_with(&a.clone().with_flag(ItemFlag::HideEnchants)));
+
+        let with_meta = b.clone().with_meta(ItemMetaData::Damageable {
+            damage: 5,
+            max_damage: Some(1561),
+        });
+        assert!(!a.can_stack_with(&with_meta));
+        assert!(
+            with_meta.can_stack_with(&a.clone().with_meta(ItemMetaData::Damageable {
+                damage: 5,
+                max_damage: Some(1561),
+            }))
+        );
         Ok(())
     }
 }
