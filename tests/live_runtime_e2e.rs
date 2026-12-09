@@ -283,7 +283,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
     let purchased_for_handler = Arc::clone(&purchased_log);
     dispatcher.register(
         shop_spec,
-        Box::new(move |ctx, sink| {
+        Box::new(move |ctx, _server, sink| {
             let item = ctx.args.get(1).cloned().unwrap_or_default();
             let amount = ctx
                 .args
@@ -306,27 +306,32 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
         player: PlayerRef::new(alice_id, "Alice"),
         location: Some(alice_loc),
     };
-    let mut perms = MapPermissionProvider::new();
     let mut sink = RecordingSink::default();
+    server
+        .server_mut()
+        .set_permission_provider(Box::new(MapPermissionProvider::new()));
 
     // Denied before permission is granted.
-    let denied = dispatcher.dispatch(&alice_actor, &perms, "/shop buy diamond 2", &mut sink);
+    let denied = dispatcher.dispatch(&alice_actor, &mut server, "/shop buy diamond 2", &mut sink);
     assert!(matches!(denied, Err(SdkError::PermissionDenied { .. })));
     assert!(
         dispatcher
-            .tab_complete(&alice_actor, &perms, "/sh")
+            .tab_complete(&alice_actor, &server, "/sh")
             .is_empty()
     );
+    sink.messages.clear();
 
     // Grant permissions and verify tab-completion + execution.
+    let mut perms = MapPermissionProvider::new();
     perms.set(alice_id, "shop.use", Tristate::True);
     perms.set(alice_id, "shop.buy", Tristate::True);
+    server.server_mut().set_permission_provider(Box::new(perms));
     assert_eq!(
-        dispatcher.tab_complete(&alice_actor, &perms, "/shop buy di"),
+        dispatcher.tab_complete(&alice_actor, &server, "/shop buy di"),
         vec!["diamond".to_string()]
     );
 
-    let res = dispatcher.dispatch(&alice_actor, &perms, "/s buy diamond 4", &mut sink)?;
+    let res = dispatcher.dispatch(&alice_actor, &mut server, "/s buy diamond 4", &mut sink)?;
     assert_eq!(res, CommandResult::Ok(None));
     assert_eq!(sink.messages, vec!["Purchased 4x diamond".to_string()]);
 

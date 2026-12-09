@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use crate::command::{CommandHandler, CommandSpec};
+use crate::command::{CommandHandler, CommandSpec, TabCompleter};
 use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
@@ -56,6 +56,21 @@ impl<'a> PluginContext<'a> {
         self.server
             .commands_mut()
             .register_for(plugin_name, spec, handler);
+    }
+
+    pub fn register_command_with_completer(
+        &mut self,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) {
+        let plugin_name = self.plugin_name;
+        self.server.commands_mut().register_for_with_completer(
+            plugin_name,
+            spec,
+            handler,
+            completer,
+        );
     }
 
     pub fn subscribe<E: 'static>(
@@ -394,7 +409,7 @@ mod tests {
                     .run_delayed(&name, 5, Box::new(|_| {}))?;
                 ctx.register_command(
                     CommandSpec::new(name.as_str()),
-                    Box::new(|_ctx, _sink| CommandResult::Ok(None)),
+                    Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
                 );
             }
             Ok(())

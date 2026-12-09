@@ -2,16 +2,19 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::actor::{CommandActor, MessageSink};
+use crate::brigadier::ArgumentType;
 use crate::error::{SdkError, SdkResult};
 use crate::permission::PermissionProvider;
 use crate::plugin::CommandResult;
+use crate::server::ServerContext;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArgSpec {
     pub name: String,
     pub required: bool,
     pub suggestions: Vec<String>,
+    pub arg_type: Option<ArgumentType>,
 }
 
 impl ArgSpec {
@@ -21,6 +24,7 @@ impl ArgSpec {
             name: name.into(),
             required,
             suggestions: Vec::new(),
+            arg_type: None,
         }
     }
 
@@ -43,9 +47,15 @@ impl ArgSpec {
         self.suggestions = suggestions.into_iter().map(Into::into).collect();
         self
     }
+
+    #[must_use]
+    pub fn with_type(mut self, arg_type: ArgumentType) -> Self {
+        self.arg_type = Some(arg_type);
+        self
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandSpec {
     pub name: String,
@@ -137,12 +147,19 @@ pub struct CommandContext<'a> {
     pub args: &'a [String],
 }
 
-pub type CommandHandler =
-    Box<dyn Fn(&CommandContext<'_>, &mut dyn MessageSink) -> CommandResult + Send + Sync>;
+pub type CommandHandler = Box<
+    dyn Fn(&CommandContext<'_>, &mut dyn ServerContext, &mut dyn MessageSink) -> CommandResult
+        + Send
+        + Sync,
+>;
+
+pub type TabCompleter =
+    Box<dyn Fn(&CommandContext<'_>, &dyn ServerContext, usize, &str) -> Vec<String> + Send + Sync>;
 
 struct RegisteredCommand {
     spec: CommandSpec,
     handler: CommandHandler,
+    completer: Option<TabCompleter>,
 }
 
 #[derive(Default)]
@@ -168,7 +185,16 @@ impl CommandDispatcher {
     }
 
     pub fn register(&mut self, spec: CommandSpec, handler: CommandHandler) {
-        self.insert(None, spec, handler);
+        self.insert(None, spec, handler, None);
+    }
+
+    pub fn register_with_completer(
+        &mut self,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) {
+        self.insert(None, spec, handler, Some(completer));
     }
 
     pub fn register_for(
@@ -177,7 +203,17 @@ impl CommandDispatcher {
         spec: CommandSpec,
         handler: CommandHandler,
     ) {
-        self.insert(Some(plugin.into()), spec, handler);
+        self.insert(Some(plugin.into()), spec, handler, None);
+    }
+
+    pub fn register_for_with_completer(
+        &mut self,
+        plugin: impl Into<String>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) {
+        self.insert(Some(plugin.into()), spec, handler, Some(completer));
     }
 
     pub fn unregister_plugin(&mut self, plugin: &str) -> usize {
@@ -196,7 +232,13 @@ impl CommandDispatcher {
         self.commands.len()
     }
 
-    fn insert(&mut self, owner: Option<String>, spec: CommandSpec, handler: CommandHandler) {
+    fn insert(
+        &mut self,
+        owner: Option<String>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: Option<TabCompleter>,
+    ) {
         let primary = spec.name.to_ascii_lowercase();
         self.remove_registered(&primary);
         if let Some(owner) = owner {
@@ -208,8 +250,14 @@ impl CommandDispatcher {
                 self.aliases.insert(key, primary.clone());
             }
         }
-        self.commands
-            .insert(primary, RegisteredCommand { spec, handler });
+        self.commands.insert(
+            primary,
+            RegisteredCommand {
+                spec,
+                handler,
+                completer,
+            },
+        );
     }
 
     fn remove_registered(&mut self, primary: &str) {
@@ -227,7 +275,7 @@ impl CommandDispatcher {
     pub fn dispatch(
         &self,
         actor: &CommandActor,
-        perms: &dyn PermissionProvider,
+        server: &mut dyn ServerContext,
         raw_line: &str,
         sink: &mut dyn MessageSink,
     ) -> SdkResult<CommandResult> {
@@ -242,12 +290,13 @@ impl CommandDispatcher {
             .lookup(label)
             .ok_or_else(|| SdkError::CommandNotFound(label.clone()))?;
 
-        if let Some(perm) = entry.spec.permission.as_deref() {
-            actor.require_permission(perms, perm)?;
-        }
-
-        if let Some(usage) = validate_spec_chain(&entry.spec, args, actor, perms)? {
-            return Ok(CommandResult::Usage(usage));
+        match validate_spec_chain(&entry.spec, args, actor, server.permissions()) {
+            Ok(Some(usage)) => return Ok(CommandResult::Usage(usage)),
+            Ok(None) => {}
+            Err(err) => {
+                sink.send_message(&denial_message(&err));
+                return Err(err);
+            }
         }
 
         let ctx = CommandContext {
@@ -255,16 +304,17 @@ impl CommandDispatcher {
             label: label.as_str(),
             args,
         };
-        Ok((entry.handler)(&ctx, sink))
+        Ok((entry.handler)(&ctx, server, sink))
     }
 
     #[must_use]
     pub fn tab_complete(
         &self,
         actor: &CommandActor,
-        perms: &dyn PermissionProvider,
+        server: &dyn ServerContext,
         partial_line: &str,
     ) -> Vec<String> {
+        let perms = server.permissions();
         let stripped = partial_line.strip_prefix('/').unwrap_or(partial_line);
         let ends_with_space = stripped.chars().last().is_some_and(char::is_whitespace);
         let tokens = tokenize(stripped);
@@ -345,6 +395,22 @@ impl CommandDispatcher {
                     results.push(suggestion.clone());
                 }
             }
+            if let Some(arg_type) = &arg_spec.arg_type {
+                for suggestion in type_suggestions(arg_type) {
+                    if suggestion.starts_with(&current_prefix) {
+                        results.push((*suggestion).to_owned());
+                    }
+                }
+            }
+        }
+
+        if let Some(completer) = &entry.completer {
+            let ctx = CommandContext {
+                actor,
+                label: label.as_str(),
+                args: completed_args,
+            };
+            results.extend((completer)(&ctx, server, arg_index, &current_prefix));
         }
 
         results.sort();
@@ -378,12 +444,13 @@ fn validate_spec_chain(
     actor: &CommandActor,
     perms: &dyn PermissionProvider,
 ) -> SdkResult<Option<String>> {
+    if let Some(perm) = spec.permission.as_deref() {
+        actor.require_permission(perms, perm)?;
+    }
+
     if let Some((first, rest)) = args.split_first()
         && let Some(sub) = spec.find_subcommand(&first.to_ascii_lowercase())
     {
-        if let Some(perm) = sub.permission.as_deref() {
-            actor.require_permission(perms, perm)?;
-        }
         return validate_spec_chain(sub, rest, actor, perms);
     }
 
@@ -391,6 +458,24 @@ fn validate_spec_chain(
         return Ok(Some(spec.usage_or_default()));
     }
     Ok(None)
+}
+
+fn denial_message(err: &SdkError) -> String {
+    match err {
+        SdkError::PermissionDenied { node } => {
+            format!("You do not have permission to run this command (requires '{node}').")
+        }
+        other => format!("Command denied: {other}"),
+    }
+}
+
+fn type_suggestions(arg_type: &ArgumentType) -> &'static [&'static str] {
+    match arg_type {
+        ArgumentType::Bool => &["false", "true"],
+        ArgumentType::EntitySelector => &["@a", "@e", "@p", "@r", "@s"],
+        ArgumentType::GameMode => &["adventure", "creative", "spectator", "survival"],
+        _ => &[],
+    }
 }
 
 fn tokenize(input: &str) -> Vec<String> {
@@ -441,13 +526,22 @@ fn tokenize(input: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::actor::VecMessageSink;
-    use crate::identity::{PlayerId, PlayerRef};
+    use crate::identity::{PlayerId, PlayerRef, WorldId};
+    use crate::live_host::LiveServerHost;
     use crate::permission::{AllowAll, DenyAll, MapPermissionProvider, Tristate};
+    use crate::player::MockPlayer;
+    use crate::spatial::Location;
 
     fn test_player(name: &str) -> (PlayerId, CommandActor) {
         let id = PlayerId::from_bytes([42; 16]);
         let actor = CommandActor::player(PlayerRef::new(id, name), None);
         (id, actor)
+    }
+
+    fn test_server(perms: impl PermissionProvider + 'static) -> LiveServerHost {
+        let mut server = LiveServerHost::new();
+        server.server_mut().set_permission_provider(Box::new(perms));
+        server
     }
 
     #[test]
@@ -459,7 +553,7 @@ mod tests {
             .usage("/tp <player> [target]")
             .description("Teleport to a player")
             .arg(ArgSpec::required("player").with_suggestions(["Steve", "Alex"]))
-            .arg(ArgSpec::optional("target"))
+            .arg(ArgSpec::optional("target").with_type(ArgumentType::Word))
             .subcommand(CommandSpec::new("here").permission("sunrise.tp.here"));
 
         assert_eq!(spec.name, "teleport");
@@ -470,7 +564,9 @@ mod tests {
         assert_eq!(spec.args.len(), 2);
         assert!(spec.args[0].required);
         assert_eq!(spec.args[0].suggestions, vec!["Steve", "Alex"]);
+        assert_eq!(spec.args[0].arg_type, None);
         assert!(!spec.args[1].required);
+        assert_eq!(spec.args[1].arg_type, Some(ArgumentType::Word));
         assert_eq!(spec.subcommands.len(), 1);
     }
 
@@ -484,16 +580,17 @@ mod tests {
 
         dispatcher.register(
             spec,
-            Box::new(|ctx, sink| {
+            Box::new(|ctx, _server, sink| {
                 sink.send_message(&format!("{}:{}", ctx.label, ctx.args.join("|")));
                 CommandResult::Ok(Some("sent".to_owned()))
             }),
         );
 
         let mut sink = VecMessageSink::new();
+        let mut server = LiveServerHost::new();
         let res = dispatcher.dispatch(
             &CommandActor::console(),
-            &AllowAll,
+            &mut server,
             r#"  /BC "hello world" 'from sunrise'  "#,
             &mut sink,
         );
@@ -505,14 +602,15 @@ mod tests {
     #[test]
     fn dispatch_unknown_and_empty_return_command_not_found() {
         let dispatcher = CommandDispatcher::new();
+        let mut server = LiveServerHost::new();
         let mut sink = VecMessageSink::new();
 
         assert_eq!(
-            dispatcher.dispatch(&CommandActor::console(), &AllowAll, "   ", &mut sink),
+            dispatcher.dispatch(&CommandActor::console(), &mut server, "   ", &mut sink),
             Err(SdkError::CommandNotFound(String::new()))
         );
         assert_eq!(
-            dispatcher.dispatch(&CommandActor::console(), &AllowAll, "/nope", &mut sink),
+            dispatcher.dispatch(&CommandActor::console(), &mut server, "/nope", &mut sink),
             Err(SdkError::CommandNotFound("nope".to_owned()))
         );
     }
@@ -526,27 +624,36 @@ mod tests {
             .arg(ArgSpec::required("player"))
             .arg(ArgSpec::optional("reason"));
 
-        dispatcher.register(spec, Box::new(|_ctx, _sink| CommandResult::Ok(None)));
+        dispatcher.register(
+            spec,
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
 
         let (id, player) = test_player("Steve");
         let mut sink = VecMessageSink::new();
+        let mut denied_server = test_server(DenyAll);
 
         assert_eq!(
-            dispatcher.dispatch(&player, &DenyAll, "/kick Alex", &mut sink),
+            dispatcher.dispatch(&player, &mut denied_server, "/kick Alex", &mut sink),
             Err(SdkError::PermissionDenied {
                 node: "sunrise.kick".to_owned(),
             })
         );
+        assert_eq!(
+            sink.messages(),
+            &["You do not have permission to run this command (requires 'sunrise.kick')."]
+        );
 
         let mut perms = MapPermissionProvider::new();
         perms.set(id, "sunrise.kick", Tristate::True);
+        let mut server = test_server(perms);
 
         assert_eq!(
-            dispatcher.dispatch(&player, &perms, "/kick", &mut sink),
+            dispatcher.dispatch(&player, &mut server, "/kick", &mut sink),
             Ok(CommandResult::Usage("/kick <player> [reason]".to_owned()))
         );
         assert_eq!(
-            dispatcher.dispatch(&player, &perms, "/kick Alex", &mut sink),
+            dispatcher.dispatch(&player, &mut server, "/kick Alex", &mut sink),
             Ok(CommandResult::Ok(None))
         );
     }
@@ -563,27 +670,35 @@ mod tests {
                     .arg(ArgSpec::required("name")),
             );
 
-        dispatcher.register(spec, Box::new(|_ctx, _sink| CommandResult::Ok(None)));
+        dispatcher.register(
+            spec,
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
 
         let (id, player) = test_player("Steve");
         let mut perms = MapPermissionProvider::new();
         perms.set(id, "sunrise.warp", Tristate::True);
+        let mut server = test_server(perms);
         let mut sink = VecMessageSink::new();
 
         assert_eq!(
-            dispatcher.dispatch(&player, &perms, "/warp set spawn", &mut sink),
+            dispatcher.dispatch(&player, &mut server, "/warp set spawn", &mut sink),
             Err(SdkError::PermissionDenied {
                 node: "sunrise.warp.set".to_owned(),
             })
         );
 
+        let mut perms = MapPermissionProvider::new();
+        perms.set(id, "sunrise.warp", Tristate::True);
         perms.set(id, "sunrise.warp.set", Tristate::True);
+        let mut server = test_server(perms);
+
         assert_eq!(
-            dispatcher.dispatch(&player, &perms, "/warp set", &mut sink),
+            dispatcher.dispatch(&player, &mut server, "/warp set", &mut sink),
             Ok(CommandResult::Usage("/warp set <name>".to_owned()))
         );
         assert_eq!(
-            dispatcher.dispatch(&player, &perms, "/warp set spawn", &mut sink),
+            dispatcher.dispatch(&player, &mut server, "/warp set spawn", &mut sink),
             Ok(CommandResult::Ok(None))
         );
     }
@@ -601,7 +716,7 @@ mod tests {
                     "spectator",
                 ]))
                 .arg(ArgSpec::optional("player").with_suggestions(["Steve", "Alex"])),
-            Box::new(|_ctx, _sink| CommandResult::Ok(None)),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
         );
         dispatcher.register(
             CommandSpec::new("warp")
@@ -611,39 +726,41 @@ mod tests {
                         .arg(ArgSpec::required("name").with_suggestions(["spawn", "shop"])),
                 )
                 .subcommand(CommandSpec::new("list")),
-            Box::new(|_ctx, _sink| CommandResult::Ok(None)),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
         );
 
         let (id, player) = test_player("Steve");
-        let mut perms = MapPermissionProvider::new();
+        let denied = test_server(MapPermissionProvider::new());
 
-        assert_eq!(dispatcher.tab_complete(&player, &perms, "/"), vec!["warp"]);
+        assert_eq!(dispatcher.tab_complete(&player, &denied, "/"), vec!["warp"]);
         assert_eq!(
-            dispatcher.tab_complete(&player, &perms, "/warp "),
+            dispatcher.tab_complete(&player, &denied, "/warp "),
             vec!["list"]
         );
 
+        let mut perms = MapPermissionProvider::new();
         perms.set(id, "sunrise.gamemode", Tristate::True);
         perms.set(id, "sunrise.warp.set", Tristate::True);
+        let server = test_server(perms);
 
         assert_eq!(
-            dispatcher.tab_complete(&player, &perms, "/g"),
+            dispatcher.tab_complete(&player, &server, "/g"),
             vec!["gamemode", "gm"]
         );
         assert_eq!(
-            dispatcher.tab_complete(&player, &perms, "/gm s"),
+            dispatcher.tab_complete(&player, &server, "/gm s"),
             vec!["spectator", "survival"]
         );
         assert_eq!(
-            dispatcher.tab_complete(&player, &perms, "/gm survival "),
+            dispatcher.tab_complete(&player, &server, "/gm survival "),
             vec!["Alex", "Steve"]
         );
         assert_eq!(
-            dispatcher.tab_complete(&player, &perms, "/warp "),
+            dispatcher.tab_complete(&player, &server, "/warp "),
             vec!["list", "set"]
         );
         assert_eq!(
-            dispatcher.tab_complete(&player, &perms, "/warp set s"),
+            dispatcher.tab_complete(&player, &server, "/warp set s"),
             vec!["shop", "spawn"]
         );
     }
@@ -653,21 +770,149 @@ mod tests {
         let mut dispatcher = CommandDispatcher::new();
         dispatcher.register(
             CommandSpec::new("home").alias("h"),
-            Box::new(|_ctx, _sink| CommandResult::Ok(Some("v1".to_owned()))),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("v1".to_owned()))),
         );
         dispatcher.register(
             CommandSpec::new("home").alias("hm"),
-            Box::new(|_ctx, _sink| CommandResult::Ok(Some("v2".to_owned()))),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("v2".to_owned()))),
         );
 
+        let mut server = LiveServerHost::new();
         let mut sink = VecMessageSink::new();
         assert_eq!(
-            dispatcher.dispatch(&CommandActor::console(), &AllowAll, "/h", &mut sink),
+            dispatcher.dispatch(&CommandActor::console(), &mut server, "/h", &mut sink),
             Err(SdkError::CommandNotFound("h".to_owned()))
         );
         assert_eq!(
-            dispatcher.dispatch(&CommandActor::console(), &AllowAll, "/hm", &mut sink),
+            dispatcher.dispatch(&CommandActor::console(), &mut server, "/hm", &mut sink),
             Ok(CommandResult::Ok(Some("v2".to_owned())))
+        );
+    }
+
+    #[test]
+    fn dispatch_hands_server_context_to_handlers() -> SdkResult<()> {
+        let mut dispatcher = CommandDispatcher::new();
+        dispatcher.register(
+            CommandSpec::new("who").permission("sunrise.who"),
+            Box::new(|_ctx, server, sink| {
+                let online = server.online_player_ids().len();
+                sink.send_message(&format!("{online} online"));
+                CommandResult::Ok(Some(online.to_string()))
+            }),
+        );
+
+        let (id, player) = test_player("Steve");
+        let world = WorldId::new("world")?;
+        let mut server = test_server(AllowAll);
+        server.server_mut().add_player(MockPlayer::new(
+            id,
+            "Steve",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+
+        let mut sink = VecMessageSink::new();
+        assert_eq!(
+            dispatcher.dispatch(&player, &mut server, "/who", &mut sink),
+            Ok(CommandResult::Ok(Some("1".to_owned())))
+        );
+        assert_eq!(sink.messages(), &["1 online"]);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_complete_uses_context_aware_completer() -> SdkResult<()> {
+        let mut dispatcher = CommandDispatcher::new();
+        dispatcher.register_with_completer(
+            CommandSpec::new("msg").arg(ArgSpec::required("player")),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+            Box::new(|ctx, server, arg_index, prefix| {
+                let prefix = prefix.to_ascii_lowercase();
+                server
+                    .online_player_ids()
+                    .into_iter()
+                    .filter_map(|id| server.player(id).map(|p| p.name().to_owned()))
+                    .filter(|name| {
+                        ctx.actor.name() == "Admin"
+                            && arg_index == 0
+                            && name.to_ascii_lowercase().starts_with(&prefix)
+                    })
+                    .collect()
+            }),
+        );
+
+        let world = WorldId::new("world")?;
+        let mut server = LiveServerHost::new();
+        server.server_mut().add_player(MockPlayer::new(
+            PlayerId::from_bytes([1; 16]),
+            "Alice",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        server.server_mut().add_player(MockPlayer::new(
+            PlayerId::from_bytes([2; 16]),
+            "Bob",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+
+        let actor =
+            CommandActor::player(PlayerRef::new(PlayerId::from_bytes([3; 16]), "Admin"), None);
+        assert_eq!(
+            dispatcher.tab_complete(&actor, &server, "/msg A"),
+            vec!["Alice"]
+        );
+        assert_eq!(
+            dispatcher.tab_complete(&actor, &server, "/msg "),
+            vec!["Alice", "Bob"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tab_complete_uses_argument_types() {
+        let mut dispatcher = CommandDispatcher::new();
+        dispatcher.register(
+            CommandSpec::new("gamemode")
+                .arg(ArgSpec::required("mode").with_type(ArgumentType::GameMode)),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
+
+        let server = LiveServerHost::new();
+        assert_eq!(
+            dispatcher.tab_complete(&CommandActor::console(), &server, "/gamemode "),
+            vec!["adventure", "creative", "spectator", "survival"]
+        );
+    }
+
+    #[test]
+    fn unregister_plugin_removes_owned_commands_and_aliases() {
+        let mut dispatcher = CommandDispatcher::new();
+        dispatcher.register_for(
+            "shop",
+            CommandSpec::new("shop").alias("s"),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
+        dispatcher.register_for(
+            "shop",
+            CommandSpec::new("balance"),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
+        dispatcher.register_for(
+            "core",
+            CommandSpec::new("spawn"),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
+        assert_eq!(dispatcher.command_count(), 3);
+        assert_eq!(dispatcher.unregister_plugin("shop"), 2);
+        assert_eq!(dispatcher.command_count(), 1);
+
+        let mut server = LiveServerHost::new();
+        let mut sink = VecMessageSink::new();
+        assert_eq!(
+            dispatcher.dispatch(&CommandActor::console(), &mut server, "/s", &mut sink),
+            Err(SdkError::CommandNotFound("s".to_owned()))
+        );
+        assert_eq!(
+            dispatcher.dispatch(&CommandActor::console(), &mut server, "/spawn", &mut sink),
+            Ok(CommandResult::Ok(None))
         );
     }
 }
