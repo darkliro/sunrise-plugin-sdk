@@ -1,19 +1,25 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod actor;
+pub mod command;
 pub mod component;
+pub mod config;
 pub mod error;
 pub mod event;
 pub mod feedback;
 pub mod identity;
 pub mod inventory;
 pub mod item;
+pub mod manager;
 pub mod pdc;
 pub mod permission;
+pub mod player;
 pub mod plugin;
 pub mod scheduler;
+pub mod server;
 pub mod spatial;
 pub mod text;
+pub mod world;
 pub mod world_services;
 
 pub mod prelude {

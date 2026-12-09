@@ -13,6 +13,10 @@ pub enum SdkError {
     InvalidProgress(String),
     TaskNotFound(u64),
     SlotOutOfBounds { slot: usize, size: usize },
+    PluginError(String),
+    CycleDetected(Vec<String>),
+    CommandNotFound(String),
+    ConfigError(String),
 }
 
 impl fmt::Display for SdkError {
@@ -29,6 +33,12 @@ impl fmt::Display for SdkError {
             Self::SlotOutOfBounds { slot, size } => {
                 write!(f, "inventory slot {slot} out of bounds for size {size}")
             }
+            Self::PluginError(msg) => write!(f, "plugin error: {msg}"),
+            Self::CycleDetected(cycle) => {
+                write!(f, "dependency cycle detected: {}", cycle.join(" -> "))
+            }
+            Self::CommandNotFound(cmd) => write!(f, "command not found: {cmd}"),
+            Self::ConfigError(msg) => write!(f, "config error: {msg}"),
         }
     }
 }
