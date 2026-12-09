@@ -107,23 +107,29 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
                 sink.send_message(&format!("Unknown player: {target_name}"));
                 return CommandResult::Error("unknown player".to_owned());
             };
-            let Some(dest) = server.player(target_id).map(|player| player.location()) else {
+            let mut dest = None;
+            server.with_player(target_id, &mut |player| {
+                dest = Some(player.location());
+            });
+            let Some(dest) = dest else {
                 sink.send_message(&format!("{target_name} is offline"));
                 return CommandResult::Error("offline target".to_owned());
             };
-            let Some(actor) = server.player_mut(actor_id) else {
-                return CommandResult::Error("actor missing".to_owned());
-            };
-            match actor.teleport(dest) {
-                Ok(()) => CommandResult::Ok(Some(format!("Teleported to {target_name}"))),
-                Err(err) => CommandResult::Error(err.to_string()),
+            let mut teleported = None;
+            server.with_player(actor_id, &mut |actor| {
+                teleported = Some(actor.teleport(dest.clone()));
+            });
+            match teleported {
+                Some(Ok(())) => CommandResult::Ok(Some(format!("Teleported to {target_name}"))),
+                Some(Err(err)) => CommandResult::Error(err.to_string()),
+                None => CommandResult::Error("actor missing".to_owned()),
             }
         }),
         Box::new(|_ctx, server, _arg_index, prefix| {
             server
-                .online_player_ids()
+                .online_players()
                 .into_iter()
-                .filter_map(|id| server.player(id).map(|player| player.name().to_owned()))
+                .map(|player| player.name)
                 .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
                 .collect()
         }),
@@ -160,12 +166,21 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
                 return CommandResult::Usage("/give <player> <item> [amount]".to_owned());
             };
             let max_stack = stack.max_stack_size();
-            let Some(player) = server.player_mut(target_id) else {
+            let mut stack = Some(stack);
+            let mut inventory_full = false;
+            let called = server.with_player(target_id, &mut |player| {
+                let Some(stack) = stack.take() else {
+                    return;
+                };
+                inventory_full = player.inventory_mut().add_item(stack, max_stack).is_some();
+            });
+            if !called {
                 return CommandResult::Error("target missing".to_owned());
-            };
-            match player.inventory_mut().add_item(stack, max_stack) {
-                Some(_) => CommandResult::Error("inventory full".to_owned()),
-                None => CommandResult::Ok(Some(format!("Gave {amount} {raw_item}"))),
+            }
+            if inventory_full {
+                CommandResult::Error("inventory full".to_owned())
+            } else {
+                CommandResult::Ok(Some(format!("Gave {amount} {raw_item}")))
             }
         }),
     );
@@ -237,7 +252,7 @@ fn commands_context_tp_give_ban_mutate_server_and_deny_permissions() -> SdkResul
     );
     let given = host
         .server()
-        .player(alex)
+        .mock_player(alex)
         .ok_or_else(|| plugin_error("alex"))?
         .inventory()
         .get(0)?

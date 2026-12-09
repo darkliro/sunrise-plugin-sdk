@@ -14,7 +14,7 @@ use crate::folia::{
     FoliaTaskHandle, FoliaTaskId, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
     TestFoliaScheduler, TickTaskCallback,
 };
-use crate::identity::{PlayerId, WorldId};
+use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::lifecycle::{LifecycleEventManager, PluginLogger};
 use crate::manager::PluginManager;
 use crate::permission::PermissionProvider;
@@ -370,12 +370,12 @@ impl Server for LiveServerHost {
         self.server.world_ids()
     }
 
-    fn player(&self, id: PlayerId) -> Option<&dyn Player> {
-        self.server.player(id)
+    fn online_players(&self) -> Vec<PlayerRef> {
+        self.server.online_players()
     }
 
-    fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player> {
-        self.server.player_mut(id)
+    fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool {
+        self.server.with_player(id, f)
     }
 
     fn player_by_name(&self, name: &str) -> Option<PlayerId> {
@@ -642,12 +642,12 @@ impl ServerContext for LiveServerHost {
         self.server.world_ids()
     }
 
-    fn player(&self, id: PlayerId) -> Option<&dyn Player> {
-        self.server.player(id)
+    fn online_players(&self) -> Vec<PlayerRef> {
+        self.server.online_players()
     }
 
-    fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player> {
-        self.server.player_mut(id)
+    fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool {
+        self.server.with_player(id, f)
     }
 
     fn player_by_name(&self, name: &str) -> Option<PlayerId> {

@@ -11,7 +11,7 @@ use crate::feedback::FeedbackSink;
 use crate::folia::{
     AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, GlobalRegionScheduler, RegionScheduler,
 };
-use crate::identity::{PlayerId, WorldId};
+use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::lifecycle::{PluginLogger, RecordingLogger};
 use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
@@ -68,8 +68,13 @@ pub trait Server {
     fn world(&self, id: &WorldId) -> Option<&dyn World>;
     fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
     fn world_ids(&self) -> Vec<WorldId>;
-    fn player(&self, id: PlayerId) -> Option<&dyn Player>;
-    fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player>;
+    /// Online players in join order, id and name only.
+    fn online_players(&self) -> Vec<PlayerRef>;
+    /// Runs `f` with the live view of `id`, returning `false` without calling `f` if no online player has that id.
+    ///
+    /// Non-reentrant: inside `f` no other player is reachable. `f` receives only the player view, so it cannot call `with_player` again.
+    /// Authoritative: adapters keep no cached player state, writes go straight to the live player.
+    fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool;
     fn player_by_name(&self, name: &str) -> Option<PlayerId>;
     fn online_player_ids(&self) -> Vec<PlayerId>;
     fn broadcast(&mut self, msg: &Component);
@@ -80,8 +85,13 @@ pub trait ServerContext {
     fn world(&self, id: &WorldId) -> Option<&dyn World>;
     fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
     fn world_ids(&self) -> Vec<WorldId>;
-    fn player(&self, id: PlayerId) -> Option<&dyn Player>;
-    fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player>;
+    /// Online players in join order, id and name only.
+    fn online_players(&self) -> Vec<PlayerRef>;
+    /// Runs `f` with the live view of `id`, returning `false` without calling `f` if no online player has that id.
+    ///
+    /// Non-reentrant: inside `f` no other player is reachable. `f` receives only the player view, so it cannot call `with_player` again.
+    /// Authoritative: adapters keep no cached player state, writes go straight to the live player.
+    fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool;
     fn player_by_name(&self, name: &str) -> Option<PlayerId>;
     fn online_player_ids(&self) -> Vec<PlayerId>;
     fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer>;
@@ -246,12 +256,20 @@ impl Server for MockServer {
         self.worlds.keys().cloned().collect()
     }
 
-    fn player(&self, id: PlayerId) -> Option<&dyn Player> {
-        self.players.get(&id).map(|p| p as &dyn Player)
+    fn online_players(&self) -> Vec<PlayerRef> {
+        self.players
+            .values()
+            .filter(|player| player.is_online())
+            .map(|player| PlayerRef::new(player.id(), player.name()))
+            .collect()
     }
 
-    fn player_mut(&mut self, id: PlayerId) -> Option<&mut dyn Player> {
-        self.players.get_mut(&id).map(|p| p as &mut dyn Player)
+    fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool {
+        let Some(player) = self.players.get_mut(&id) else {
+            return false;
+        };
+        f(player as &mut dyn Player);
+        true
     }
 
     fn player_by_name(&self, name: &str) -> Option<PlayerId> {
@@ -324,10 +342,14 @@ mod tests {
         assert_eq!(server.player_by_name("alice"), Some(p1));
         assert_eq!(server.player_by_name("missing"), None);
         assert_eq!(server.online_player_ids(), vec![p1, p2]);
+        assert_eq!(
+            server.online_players(),
+            vec![PlayerRef::new(p1, "Alice"), PlayerRef::new(p2, "Bob")]
+        );
 
-        if let Some(bob) = server.player_mut(p2) {
+        assert!(server.with_player(p2, &mut |bob| {
             bob.kick(&Component::text("bye"));
-        }
+        }));
         assert_eq!(server.online_player_ids(), vec![p1]);
 
         let announcement = Component::text("Hello server!");

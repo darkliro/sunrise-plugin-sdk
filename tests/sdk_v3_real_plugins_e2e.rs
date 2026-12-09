@@ -19,7 +19,8 @@ impl Plugin for JoinWelcomePlugin {
         let plugin_name = self.meta.name.clone();
         ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |ev, server| {
             let player_id = ev.player;
-            if let Some(player) = server.player_mut(player_id) {
+            let spawn = spawn.clone();
+            server.with_player(player_id, &mut |player| {
                 let _ = player.teleport(spawn.clone());
                 player.send_title(&Title::new(
                     Component::text("Welcome"),
@@ -28,15 +29,15 @@ impl Plugin for JoinWelcomePlugin {
                     40,
                     10,
                 ));
-            }
+            });
             let _ = server.global_scheduler_mut().run_delayed(
                 &plugin_name,
                 3,
                 Box::new(move |delayed_ctx| {
-                    if let Some(player) = delayed_ctx.player_mut(player_id) {
+                    delayed_ctx.with_player(player_id, &mut |player| {
                         player.set_exp_level(5);
                         player.send_component(&Component::text("Starter XP granted!"));
-                    }
+                    });
                 }),
             );
         });
@@ -89,9 +90,13 @@ impl Plugin for ShopGuiPlugin {
                         pattern: trim_pat,
                     });
 
-                if let Some(player) = server.player_mut(ev.player) {
+                let mut chestplate = Some(chestplate);
+                server.with_player(ev.player, &mut |player| {
+                    let Some(chestplate) = chestplate.take() else {
+                        return;
+                    };
                     let _ = player.inventory_mut().add_item(chestplate, 1);
-                }
+                });
             },
         );
         Ok(())
@@ -215,20 +220,26 @@ fn real_plugin_2_shop_gui_cancels_top_click_and_gives_styled_chestplate() -> Sdk
         )?),
     )?;
 
-    let inv_id = host
-        .server_mut()
-        .player_mut(player_id)
-        .ok_or_else(|| SdkError::PluginError("player".to_string()))?
-        .open_inventory(top_inv, Component::text("Main Shop"))?;
+    let mut top_inv = Some(top_inv);
+    let mut opened: Option<SdkResult<InventoryId>> = None;
+    assert!(host.server_mut().with_player(player_id, &mut |player| {
+        let Some(top_inv) = top_inv.take() else {
+            return;
+        };
+        opened = Some(player.open_inventory(top_inv, Component::text("Main Shop")));
+    }));
+    let inv_id = opened.ok_or_else(|| SdkError::PluginError("player".to_string()))??;
 
-    let view = host
-        .server()
-        .player(player_id)
-        .ok_or_else(|| SdkError::PluginError("player".to_string()))?
-        .open_view()
-        .ok_or_else(|| SdkError::PluginError("view".to_string()))?;
-    assert_eq!(view.title.to_plain_text(), "Main Shop");
-    assert_eq!(view.top.holder(), Some(&holder));
+    let mut view_title = None;
+    let mut view_holder = None;
+    assert!(host.server_mut().with_player(player_id, &mut |player| {
+        if let Some(view) = player.open_view() {
+            view_title = Some(view.title.to_plain_text());
+            view_holder = Some(view.top.holder().cloned());
+        }
+    }));
+    assert_eq!(view_title.as_deref(), Some("Main Shop"));
+    assert_eq!(view_holder, Some(Some(holder.clone())));
 
     let mut click = InventoryClickEvent {
         player: player_id,
@@ -252,14 +263,11 @@ fn real_plugin_2_shop_gui_cancels_top_click_and_gives_styled_chestplate() -> Sdk
     dispatch_event(&mut host, &mut click)?;
     assert!(click.is_cancelled());
 
-    let player = host
-        .server()
-        .player(player_id)
-        .ok_or_else(|| SdkError::PluginError("player".to_string()))?;
-    let given = player
-        .inventory()
-        .get(0)?
-        .ok_or_else(|| SdkError::PluginError("chestplate".to_string()))?;
+    let mut given = None;
+    assert!(host.server_mut().with_player(player_id, &mut |player| {
+        given = player.inventory().get(0).ok().flatten().cloned();
+    }));
+    let given = given.ok_or_else(|| SdkError::PluginError("chestplate".to_string()))?;
     assert_eq!(given.material, MaterialId::minecraft("leather_chestplate")?);
     assert_eq!(given.components.damage, Some(12));
     assert_eq!(given.components.max_damage, Some(80));

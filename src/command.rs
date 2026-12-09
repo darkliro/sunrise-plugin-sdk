@@ -828,9 +828,9 @@ mod tests {
             Box::new(|ctx, server, arg_index, prefix| {
                 let prefix = prefix.to_ascii_lowercase();
                 server
-                    .online_player_ids()
+                    .online_players()
                     .into_iter()
-                    .filter_map(|id| server.player(id).map(|p| p.name().to_owned()))
+                    .map(|player| player.name)
                     .filter(|name| {
                         ctx.actor.name() == "Admin"
                             && arg_index == 0
