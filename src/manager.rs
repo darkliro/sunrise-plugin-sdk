@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use crate::command::{CommandHandler, CommandSpec, TabCompleter};
+use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
@@ -9,7 +9,7 @@ use crate::folia::FoliaSchedulerHandle;
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
 use crate::plugin::PluginMeta;
-use crate::server::ServerContext;
+use crate::server::{CommandHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginState {
@@ -73,15 +73,14 @@ impl<'a> PluginContext<'a> {
         self.server.folia_handle().owned_by(self.plugin_name)
     }
 
+    /// Owner-bound registration; there is deliberately no way to remove or replace another plugin's commands.
     pub fn register_command(
         &mut self,
         spec: CommandSpec,
         handler: CommandHandler,
     ) -> SdkResult<()> {
-        let plugin_name = self.plugin_name;
-        self.server
-            .commands_mut()
-            .register_for(plugin_name, spec, handler)
+        let owner = CommandOwner::new(self.plugin_name);
+        self.server.register_command(owner, spec, handler)
     }
 
     pub fn register_command_with_completer(
@@ -90,13 +89,9 @@ impl<'a> PluginContext<'a> {
         handler: CommandHandler,
         completer: TabCompleter,
     ) -> SdkResult<()> {
-        let plugin_name = self.plugin_name;
-        self.server.commands_mut().register_for_with_completer(
-            plugin_name,
-            spec,
-            handler,
-            completer,
-        )
+        let owner = CommandOwner::new(self.plugin_name);
+        self.server
+            .register_command_with_completer(owner, spec, handler, completer)
     }
 
     pub fn subscribe<E: 'static>(
@@ -294,7 +289,7 @@ impl PluginManager {
         Ok(enabled)
     }
 
-    pub fn disable_plugin(&mut self, name: &str, server: &mut dyn ServerContext) -> SdkResult<()> {
+    pub fn disable_plugin(&mut self, name: &str, server: &mut dyn CommandHost) -> SdkResult<()> {
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(SdkError::PluginError(format!("plugin not found: {name}")));
         };
@@ -324,7 +319,7 @@ impl PluginManager {
         }
     }
 
-    pub fn disable_all(&mut self, server: &mut dyn ServerContext) -> SdkResult<()> {
+    pub fn disable_all(&mut self, server: &mut dyn CommandHost) -> SdkResult<()> {
         let to_disable: Vec<String> = self.enable_order.iter().rev().cloned().collect();
         let mut first_err: Option<SdkError> = None;
 

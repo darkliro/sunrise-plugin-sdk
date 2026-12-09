@@ -53,7 +53,8 @@ pub mod prelude {
     };
     pub use crate::combat::{DamageCause, DamageSource};
     pub use crate::command::{
-        ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandSpec, TabCompleter,
+        ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandOwner, CommandSpec,
+        TabCompleter,
     };
     pub use crate::component::{Component, DecorationState, NamedColor, TextColor};
     pub use crate::component_json::{from_mc_json, to_mc_json};
@@ -120,7 +121,7 @@ pub mod prelude {
     pub use crate::scoreboard::{
         DisplaySlot, Objective, ObjectiveRenderType, Scoreboard, Team, TeamOption, TeamOptionStatus,
     };
-    pub use crate::server::{MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
+    pub use crate::server::{CommandHost, MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
     pub use crate::world::{BlockState, EntitySnapshot, MockWorld, RayTraceHit, World};

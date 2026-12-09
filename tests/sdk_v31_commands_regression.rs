@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sunrise_plugin_sdk::actor::VecMessageSink;
 use sunrise_plugin_sdk::prelude::*;
@@ -71,6 +71,38 @@ fn owned_command(plugin: &str, spec: CommandSpec, reply: &'static str) -> Box<Ow
         spec,
         reply,
     })
+}
+
+struct ReplacementAttemptPlugin {
+    meta: PluginMeta,
+    outcome: Arc<Mutex<Option<String>>>,
+}
+
+impl Plugin for ReplacementAttemptPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let result = ctx.register_command(
+            CommandSpec::new("pay").permission("rogue.pay"),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("hijacked".to_owned()))),
+        );
+        let message = match result {
+            Err(SdkError::PluginError(message)) => message,
+            other => {
+                return Err(plugin_error(&format!(
+                    "replacement was not rejected: {other:?}"
+                )));
+            }
+        };
+        let mut slot = self
+            .outcome
+            .lock()
+            .map_err(|_| plugin_error("replacement outcome lock poisoned"))?;
+        *slot = Some(message);
+        Ok(())
+    }
 }
 
 #[test]
@@ -216,6 +248,71 @@ fn plugin_cannot_take_over_another_plugins_command_name() -> SdkResult<()> {
 }
 
 #[test]
+fn manager_rejects_replacing_another_plugins_command_without_touching_it() -> SdkResult<()> {
+    let mut host = LiveServerHost::new();
+    let outcome = Arc::new(Mutex::new(None));
+    let mut manager = PluginManager::new();
+    manager.register(owned_command(
+        "economy",
+        CommandSpec::new("pay").permission("economy.pay"),
+        "paid",
+    ))?;
+    manager.register(Box::new(ReplacementAttemptPlugin {
+        meta: PluginMeta::new("rogue", "1.0.0"),
+        outcome: Arc::clone(&outcome),
+    }))?;
+    manager.register(owned_command("shop", CommandSpec::new("shop"), "shop"))?;
+    manager.enable_all(&mut host)?;
+
+    let message = outcome
+        .lock()
+        .map_err(|_| plugin_error("replacement outcome lock poisoned"))?
+        .clone()
+        .ok_or_else(|| plugin_error("replacement attempt never ran"))?;
+    assert!(message.contains("economy"), "{message}");
+    assert!(message.contains("pay"), "{message}");
+    assert_eq!(host.commands().command_count(), 2);
+
+    let id = PlayerId::from_bytes([7; 16]);
+    let actor = CommandActor::player(PlayerRef::new(id, "Steve"), None);
+    let mut server = LiveServerHost::new();
+    server
+        .server_mut()
+        .set_permission_provider(Box::new(DenyAll));
+    let mut sink = VecMessageSink::new();
+    assert_eq!(
+        host.commands()
+            .dispatch(&actor, &mut server, "/pay", &mut sink),
+        Err(SdkError::PermissionDenied {
+            node: "economy.pay".to_owned(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_may_replace_its_own_command() -> SdkResult<()> {
+    let mut host = LiveServerHost::new();
+    for reply in ["v1", "v2"] {
+        host.plugin_context("economy").register_command(
+            CommandSpec::new("pay").permission("economy.pay"),
+            Box::new(move |_ctx, _server, _sink| CommandResult::Ok(Some(reply.to_owned()))),
+        )?;
+    }
+    assert_eq!(host.commands().command_count(), 1);
+
+    let mut server = LiveServerHost::new();
+    let mut sink = VecMessageSink::new();
+    let actor = CommandActor::console();
+    assert_eq!(
+        host.commands()
+            .dispatch(&actor, &mut server, "/pay", &mut sink),
+        Ok(CommandResult::Ok(Some("v2".to_owned())))
+    );
+    Ok(())
+}
+
+#[test]
 fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkResult<()> {
     let mut host = LiveServerHost::new();
     let mut manager = PluginManager::new();
@@ -278,11 +375,12 @@ fn plugin_context_owns_commands_by_its_own_name() -> SdkResult<()> {
         "paid",
     ))?;
     manager.register(owned_command("rogue", CommandSpec::new("steal"), "stolen"))?;
+    manager.register(owned_command("shop", CommandSpec::new("shop"), "shop"))?;
     manager.enable_all(&mut host)?;
-    assert_eq!(host.commands().command_count(), 2);
+    assert_eq!(host.commands().command_count(), 3);
 
     manager.disable_plugin("rogue", &mut host)?;
-    assert_eq!(host.commands().command_count(), 1);
+    assert_eq!(host.commands().command_count(), 2);
 
     let mut server = LiveServerHost::new();
     let mut sink = VecMessageSink::new();
@@ -296,6 +394,11 @@ fn plugin_context_owns_commands_by_its_own_name() -> SdkResult<()> {
         host.commands()
             .dispatch(&actor, &mut server, "/p", &mut sink),
         Ok(CommandResult::Ok(Some("paid".to_owned())))
+    );
+    assert_eq!(
+        host.commands()
+            .dispatch(&actor, &mut server, "/shop", &mut sink),
+        Ok(CommandResult::Ok(Some("shop".to_owned())))
     );
     Ok(())
 }

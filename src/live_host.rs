@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
-use crate::command::CommandDispatcher;
+use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::ConfigStore;
 use crate::entity::EntityId;
@@ -22,7 +22,9 @@ use crate::player::{OfflinePlayer, Player};
 use crate::plugin::ServiceRegistry;
 use crate::recipe::RecipeRegistry;
 use crate::scoreboard::Scoreboard;
-use crate::server::{DynScheduler, MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
+use crate::server::{
+    CommandHost, DynScheduler, MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext,
+};
 use crate::spatial::{ChunkPos, Location};
 use crate::world::World;
 
@@ -654,6 +656,12 @@ impl AsyncScheduler for LiveServerHost {
 
 impl LiveServerBackend for LiveServerHost {}
 
+impl CommandHost for LiveServerHost {
+    fn commands_mut(&mut self) -> &mut CommandDispatcher {
+        self.runtime.commands_mut()
+    }
+}
+
 impl ServerContext for LiveServerHost {
     fn world(&self, id: &WorldId) -> Option<&dyn World> {
         self.server.world(id)
@@ -755,8 +763,30 @@ impl ServerContext for LiveServerHost {
         self.runtime.operators_mut()
     }
 
-    fn commands_mut(&mut self) -> &mut CommandDispatcher {
-        self.runtime.commands_mut()
+    fn register_command(
+        &mut self,
+        owner: CommandOwner<'_>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+    ) -> SdkResult<()> {
+        self.runtime
+            .commands_mut()
+            .register_for(owner.plugin(), spec, handler)
+    }
+
+    fn register_command_with_completer(
+        &mut self,
+        owner: CommandOwner<'_>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) -> SdkResult<()> {
+        self.runtime.commands_mut().register_for_with_completer(
+            owner.plugin(),
+            spec,
+            handler,
+            completer,
+        )
     }
 
     fn recipes_mut(&mut self) -> &mut RecipeRegistry {

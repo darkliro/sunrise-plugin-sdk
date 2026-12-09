@@ -162,6 +162,27 @@ struct RegisteredCommand {
     completer: Option<TabCompleter>,
 }
 
+/// Unforgeable registration owner; only [`PluginContext`](crate::manager::PluginContext) mints one.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner = CommandOwner::new("rogue");
+/// ```
+pub struct CommandOwner<'a> {
+    plugin: &'a str,
+}
+
+impl<'a> CommandOwner<'a> {
+    pub(crate) const fn new(plugin: &'a str) -> Self {
+        Self { plugin }
+    }
+
+    pub(crate) const fn plugin(&self) -> &'a str {
+        self.plugin
+    }
+}
+
 /// Registry of plugin commands; plugins register through [`PluginContext`](crate::manager::PluginContext) only.
 ///
 /// ```compile_fail
@@ -183,9 +204,8 @@ struct RegisteredCommand {
 /// ```compile_fail
 /// use sunrise_plugin_sdk::prelude::*;
 ///
-/// let mut host = LiveServerHost::new();
-/// let mut ctx = host.plugin_context("rogue");
-/// ctx.server().commands_mut().unregister_plugin("economy");
+/// let mut dispatcher = CommandDispatcher::new();
+/// dispatcher.unregister_plugin("economy");
 /// ```
 #[derive(Default)]
 pub struct CommandDispatcher {

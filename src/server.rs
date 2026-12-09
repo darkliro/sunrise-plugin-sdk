@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
-use crate::command::CommandDispatcher;
+use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::{ConfigStore, MemoryConfigStore};
 use crate::entity::EntityId;
@@ -121,9 +121,41 @@ pub trait ServerContext {
     fn ban_list_mut(&mut self) -> &mut BanList;
     fn whitelist_mut(&mut self) -> &mut Whitelist;
     fn operators_mut(&mut self) -> &mut OperatorList;
-    /// Registration is owner-bound; plugins should register through
-    /// [`PluginContext::register_command`](crate::manager::PluginContext::register_command).
-    fn commands_mut(&mut self) -> &mut CommandDispatcher;
+    /// Registration is owner-bound and there is deliberately no way to remove or replace
+    /// another plugin's commands from the plugin surface.
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    ///
+    /// let mut host = LiveServerHost::new();
+    /// let mut ctx = host.plugin_context("rogue");
+    /// let _ = ctx.server().commands_mut();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    ///
+    /// let mut host = LiveServerHost::new();
+    /// let mut ctx = host.plugin_context("rogue");
+    /// let _ = ctx.server().register_command(
+    ///     "economy",
+    ///     CommandSpec::new("pay"),
+    ///     Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+    /// );
+    /// ```
+    fn register_command(
+        &mut self,
+        owner: CommandOwner<'_>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+    ) -> SdkResult<()>;
+    fn register_command_with_completer(
+        &mut self,
+        owner: CommandOwner<'_>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) -> SdkResult<()>;
     fn recipes_mut(&mut self) -> &mut RecipeRegistry;
     fn event_bus(&self) -> &EventBus;
     fn event_bus_mut(&mut self) -> &mut EventBus;
@@ -134,6 +166,11 @@ pub trait ServerContext {
     fn dispatch_depth(&self) -> usize;
     fn enter_dispatch(&mut self) -> SdkResult<()>;
     fn exit_dispatch(&mut self);
+}
+
+/// Host-only registry mutation for plugin shutdown; plugins only ever receive [`ServerContext`].
+pub trait CommandHost: ServerContext {
+    fn commands_mut(&mut self) -> &mut CommandDispatcher;
 }
 
 pub struct MockServer {
