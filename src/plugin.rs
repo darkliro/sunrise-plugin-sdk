@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::error::{SdkError, SdkResult};
 
-/// How the host may schedule this plugin's work relative to other plugins.
+/// Declared host-scheduling metadata queried via `PluginManager::threading_mode`; the in-memory `TestFoliaScheduler` stays single-threaded and never spawns OS threads, a host decides whether to honour it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ThreadingMode {

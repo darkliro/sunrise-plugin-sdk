@@ -13,7 +13,7 @@ use crate::event::{
 use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
-use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner};
+use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode};
 use crate::server::{PluginHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,11 +153,7 @@ impl<'a> PluginContext<'a> {
         channel: impl Into<String>,
         payload: Vec<u8>,
     ) -> SdkResult<()> {
-        let mut event = CustomPluginEvent {
-            channel: channel.into(),
-            source_plugin: self.plugin_name.to_owned(),
-            payload,
-        };
+        let mut event = CustomPluginEvent::new(channel, self.plugin_name, payload);
         dispatch_event(self.server, &mut event)
     }
 }
@@ -661,6 +657,13 @@ impl PluginManager {
             .map(String::as_str)
             .collect()
     }
+
+    /// Declared threading preference for a registered plugin, `None` if it is unknown.
+    pub fn threading_mode(&self, name: &str) -> Option<ThreadingMode> {
+        self.entries
+            .get(name)
+            .map(|entry| entry.plugin.meta().threading)
+    }
 }
 
 #[cfg(test)]
@@ -717,6 +720,11 @@ mod tests {
 
         fn requiring_api(mut self, api_version: ApiVersion) -> Self {
             self.meta = self.meta.with_api_version(api_version);
+            self
+        }
+
+        fn with_threading(mut self, threading: ThreadingMode) -> Self {
+            self.meta = self.meta.with_threading(threading);
             self
         }
     }
@@ -1349,9 +1357,36 @@ mod tests {
         let Some(event) = events.first() else {
             return Err(SdkError::PluginError("missing custom event".to_owned()));
         };
-        assert_eq!(event.channel, "trade:completed");
-        assert_eq!(event.source_plugin, "emitter");
-        assert_eq!(event.payload, vec![7, 8, 9]);
+        assert_eq!(event.channel(), "trade:completed");
+        assert_eq!(event.source_plugin(), "emitter");
+        assert_eq!(event.payload(), &[7, 8, 9]);
+        Ok(())
+    }
+
+    #[test]
+    fn threading_mode_reports_declared_preference() -> SdkResult<()> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(RecordingPlugin::new(
+            "serial",
+            &[],
+            &[],
+            Arc::clone(&log),
+        )))?;
+        manager.register(Box::new(
+            RecordingPlugin::new("concurrent", &[], &[], log)
+                .with_threading(ThreadingMode::Concurrent),
+        ))?;
+
+        assert_eq!(
+            manager.threading_mode("serial"),
+            Some(ThreadingMode::Serialized)
+        );
+        assert_eq!(
+            manager.threading_mode("concurrent"),
+            Some(ThreadingMode::Concurrent)
+        );
+        assert_eq!(manager.threading_mode("missing"), None);
         Ok(())
     }
 }

@@ -39,17 +39,23 @@ pub trait SubEvent: 'static {
 /// Marker for event types carried by the [`EventBus`].
 pub trait Event: 'static {}
 
-/// Plugin-to-plugin message on a named channel; the source plugin is host-stamped.
+/// Plugin-to-plugin message on a named channel; only `PluginContext` can mint one, so `source_plugin` is unforgeable.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let event = CustomPluginEvent::new("chan", "rogue", Vec::new());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CustomPluginEvent {
-    pub channel: String,
-    pub source_plugin: String,
-    pub payload: Vec<u8>,
+    channel: String,
+    source_plugin: String,
+    payload: Vec<u8>,
 }
 
 impl CustomPluginEvent {
-    pub fn new(
+    pub(crate) fn new(
         channel: impl Into<String>,
         source_plugin: impl Into<String>,
         payload: Vec<u8>,
@@ -63,6 +69,14 @@ impl CustomPluginEvent {
 
     pub fn channel(&self) -> &str {
         &self.channel
+    }
+
+    pub fn source_plugin(&self) -> &str {
+        &self.source_plugin
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
     }
 }
 

@@ -9,15 +9,15 @@ Backwards-compatible host/plugin negotiation and dev-reload release. Existing v3
 ### Added
 
 - `ApiVersion` with `CURRENT_API_VERSION = { major: 3, minor: 4 }` and `is_compatible_with` (same major, required minor not newer than the host). Unversioned plugins keep loading.
-- `PluginMeta::threading` (`ThreadingMode::Serialized` by default, `Concurrent` opt-in) plus `with_threading` and `with_api_version` builders; `PluginMeta::new` still takes just name and version.
+- `PluginMeta::threading` (declared host-scheduling metadata: `ThreadingMode::Serialized` by default, `Concurrent` opt-in, queried through `PluginManager::threading_mode`) plus `with_threading` and `with_api_version` builders; `PluginMeta::new` still takes just name and version. The in-memory `TestFoliaScheduler` remains single-threaded and never spawns OS threads; honouring the preference is up to the host.
 - Incompatible `PluginMeta::api_version` requirements are isolated as `PluginState::Failed` during `enable_all` and `enable_plugin` instead of enabling the plugin.
 - `Plugin::save_state` / `Plugin::restore_state` default hooks and `PluginManager::reload_plugin`, which snapshots, disables, re-enables, and restores under panic isolation.
-- `CustomPluginEvent` (`channel`, `source_plugin`, `payload`) and `PluginContext::emit_custom_event`, with `source_plugin` stamped from the unforgeable context name.
+- `CustomPluginEvent` (private fields with `channel()`, `source_plugin()`, and `payload()` getters) and `PluginContext::emit_custom_event`. Its constructor is `pub(crate)`, so only the context can mint one and `source_plugin` is unforgeable.
 - `deny.toml` allow-list for dependency licenses.
 
 ### Validation
 
-- New tests cover API compatibility rejection, threading defaults and builders, reload save/restore ordering, restore panic containment, and custom-event source stamping.
+- New tests cover API compatibility rejection, threading defaults/builders and `threading_mode` reporting, reload save/restore ordering, restore panic containment, and custom-event source stamping, plus a `compile_fail` doctest for forged `CustomPluginEvent` construction.
 
 ## [3.3.0] - 2026-12-10
 
