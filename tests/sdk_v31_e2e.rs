@@ -332,53 +332,51 @@ fn world_live_entity_mutation_and_removal_through_server_context() -> SdkResult<
     };
     let bounds = BoundingBox::new(BlockPos::new(0, 60, 0), BlockPos::new(10, 70, 10));
 
-    {
-        let world = host
-            .server_mut()
-            .world_mut(&world_id)
-            .ok_or_else(|| plugin_error("world"))?;
-        let living: &mut dyn LivingEntity = world
-            .living_entity_mut(cow)
-            .ok_or_else(|| plugin_error("cow"))?;
-        living.damage(6.5)?;
-        assert_eq!(living.health(), 13.5);
-        let entity = world
-            .entity_mut(zombie)
-            .ok_or_else(|| plugin_error("zombie"))?;
-        entity.teleport(Location::at(world_id.clone(), 100.0, 64.0, 100.0))?;
-    }
+    let mut damage_result: SdkResult<()> = Ok(());
+    let mut teleport_result: SdkResult<()> = Ok(());
+    assert!(host.server_mut().with_world(&world_id, &mut |world| {
+        assert!(world.with_living_entity(cow, &mut |living| {
+            damage_result = living.damage(6.5);
+            assert_eq!(living.health(), 13.5);
+        }));
+        assert!(world.with_entity(zombie, &mut |entity| {
+            teleport_result = entity.teleport(Location::at(world_id.clone(), 100.0, 64.0, 100.0));
+        }));
+    }));
+    damage_result?;
+    teleport_result?;
 
-    let in_box = host
-        .server()
-        .world(&world_id)
-        .ok_or_else(|| plugin_error("world"))?
-        .entities_in_box(&bounds);
+    let mut in_box = Vec::new();
+    assert!(host.server_mut().with_world(&world_id, &mut |world| {
+        in_box = world.entities_in_box(&bounds);
+    }));
     assert_eq!(in_box.len(), 1);
     assert_eq!(in_box[0].id, cow.as_u64());
     assert_eq!(in_box[0].kind, NamespacedKey::minecraft("cow")?);
 
-    let world = host
-        .server_mut()
-        .world_mut(&world_id)
-        .ok_or_else(|| plugin_error("world"))?;
-    assert_eq!(
-        world.living_entity_mut(cow).map(|entity| entity.health()),
-        Some(13.5)
-    );
-    assert!(world.remove_entity(cow));
-    assert!(!world.remove_entity(cow));
-    assert!(world.entity(cow).is_none());
-    assert!(world.entities_in_box(&bounds).is_empty());
-    assert_eq!(
-        world
-            .living_entity_mut(zombie)
-            .map(|entity| entity.health()),
-        Some(20.0)
-    );
-    assert_eq!(
-        world.entity(zombie).map(|entity| entity.entity_id()),
-        Some(zombie)
-    );
+    assert!(host.server_mut().with_world(&world_id, &mut |world| {
+        let mut health = None;
+        assert!(world.with_living_entity(cow, &mut |entity| {
+            health = Some(entity.health());
+        }));
+        assert_eq!(health, Some(13.5));
+        assert!(world.remove_entity(cow));
+        assert!(!world.remove_entity(cow));
+        assert!(!world.with_entity(cow, &mut |_entity| {
+            panic!("removed entity callback must not run");
+        }));
+        assert!(world.entities_in_box(&bounds).is_empty());
+        let mut zombie_health = None;
+        assert!(world.with_living_entity(zombie, &mut |entity| {
+            zombie_health = Some(entity.health());
+        }));
+        assert_eq!(zombie_health, Some(20.0));
+        let mut zombie_id = None;
+        assert!(world.with_entity(zombie, &mut |entity| {
+            zombie_id = Some(entity.entity_id());
+        }));
+        assert_eq!(zombie_id, Some(zombie));
+    }));
     Ok(())
 }
 

@@ -119,11 +119,13 @@ impl Plugin for ProtectionPlugin {
             EventPriority::High,
             false,
             move |ev, server| {
-                if let Some(world) = server.world(&ev.world)
-                    && world.get_block(ev.pos).material == protected
-                {
-                    ev.set_cancelled(true);
-                }
+                let world_id = ev.world.clone();
+                let pos = ev.pos;
+                server.with_world(&world_id, &mut |world| {
+                    if world.get_block(pos).material == protected {
+                        ev.set_cancelled(true);
+                    }
+                });
             },
         );
 

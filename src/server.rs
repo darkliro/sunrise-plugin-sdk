@@ -68,8 +68,12 @@ impl<S: Scheduler> DynScheduler for S {
 }
 
 pub trait Server {
-    fn world(&self, id: &WorldId) -> Option<&dyn World>;
-    fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
+    /// Runs `f` with the live view of `id`, returning `false` without calling `f` if this server
+    /// has no such world.
+    ///
+    /// Scoped and non-reentrant: the world view is authoritative, and the server stays mutably
+    /// borrowed for the call, so `with_world` cannot be nested.
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool;
     fn world_ids(&self) -> Vec<WorldId>;
     /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
     /// live adapters may return join order.
@@ -86,8 +90,34 @@ pub trait Server {
 
 // Strictly object-safe server context passed to event handlers, Folia tasks, and plugins.
 pub trait ServerContext {
-    fn world(&self, id: &WorldId) -> Option<&dyn World>;
-    fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World>;
+    /// Runs `f` with the live view of `id`, returning `false` without calling `f` if this server
+    /// has no such world.
+    ///
+    /// Scoped and non-reentrant: the world view is authoritative, and the server stays mutably
+    /// borrowed for the call, so `with_world` cannot be nested.
+    ///
+    /// v3.2.0 migration: replace `world(id)`/`world_mut(id)` with `with_world(id, &mut |world| ..)`.
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    ///
+    /// let mut host = LiveServerHost::new();
+    /// let world = WorldId::new("overworld").unwrap();
+    /// let _ = host.plugin_context("demo").server().world(&world);
+    /// let _ = host.plugin_context("demo").server().world_mut(&world);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    ///
+    /// let mut host = LiveServerHost::new();
+    /// let world = WorldId::new("overworld").unwrap();
+    /// let other = world.clone();
+    /// ServerContext::with_world(&mut host, &world, &mut |_world| {
+    ///     ServerContext::with_world(&mut host, &other, &mut |_inner| {});
+    /// });
+    /// ```
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool;
     fn world_ids(&self) -> Vec<WorldId>;
     /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
     /// live adapters may return join order.
@@ -324,12 +354,12 @@ impl MockServer {
 }
 
 impl Server for MockServer {
-    fn world(&self, id: &WorldId) -> Option<&dyn World> {
-        self.worlds.get(id).map(|w| w as &dyn World)
-    }
-
-    fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World> {
-        self.worlds.get_mut(id).map(|w| w as &mut dyn World)
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        let Some(world) = self.worlds.get_mut(id) else {
+            return false;
+        };
+        f(world as &mut dyn World);
+        true
     }
 
     fn world_ids(&self) -> Vec<WorldId> {
@@ -447,18 +477,21 @@ mod tests {
         server.add_world(MockWorld::new(nether.clone()));
 
         assert_eq!(server.world_ids(), vec![nether.clone(), overworld.clone()]);
-        assert!(server.world(&overworld).is_some());
+        let mut present = false;
+        assert!(server.with_world(&overworld, &mut |_world| present = true));
+        assert!(present);
 
         let stone = BlockState::new(MaterialId::minecraft("stone")?);
-        if let Some(world) = server.world_mut(&overworld) {
-            world.set_block(BlockPos::new(0, 64, 0), stone.clone())?;
-        }
-        assert_eq!(
-            server
-                .world(&overworld)
-                .map(|w| w.get_block(BlockPos::new(0, 64, 0))),
-            Some(stone)
-        );
+        let mut result: SdkResult<()> = Ok(());
+        assert!(server.with_world(&overworld, &mut |world| {
+            result = world.set_block(BlockPos::new(0, 64, 0), stone.clone());
+        }));
+        result?;
+        let mut block = None;
+        assert!(server.with_world(&overworld, &mut |world| {
+            block = Some(world.get_block(BlockPos::new(0, 64, 0)));
+        }));
+        assert_eq!(block, Some(stone));
 
         let p1 = PlayerId::new(1);
         let p2 = PlayerId::new(2);

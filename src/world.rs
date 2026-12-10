@@ -199,6 +199,20 @@ pub struct RayTraceHit {
 ///
 /// A standalone [`MockWorld`] allocates its own ids, so attaching it to a server renumbers the
 /// entities it already holds. Attach worlds before spawning if you need ids that stay stable.
+///
+/// v3.2.0 migration: replace `entity`/`entity_mut`/`living_entity_mut` with
+/// [`World::with_entity`]/[`World::with_living_entity`], and `block_entity`/`block_entity_mut`
+/// with [`World::with_block_entity`].
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let mut world = MockWorld::new(WorldId::new("overworld").unwrap());
+/// let _ = world.entity(EntityId::new(1));
+/// let _ = world.entity_mut(EntityId::new(1));
+/// let _ = world.living_entity_mut(EntityId::new(1));
+/// let _ = world.block_entity(BlockPos::new(0, 64, 0));
+/// ```
 pub trait World {
     fn id(&self) -> &WorldId;
     fn get_block(&self, pos: BlockPos) -> BlockState;
@@ -237,12 +251,32 @@ pub trait World {
         direction: Vec3,
         max_distance: f64,
     ) -> Option<RayTraceHit>;
-    fn block_entity(&self, pos: BlockPos) -> Option<&PersistentDataContainer>;
-    fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut PersistentDataContainer>;
+    /// Runs `f` with the block entity's persistent data at `pos`, returning `false` without
+    /// calling `f` when no block entity is stored there.
+    ///
+    /// Scoped because a live adapter cannot return a borrowed container from `&self`; writes go
+    /// straight to the live block entity.
+    fn with_block_entity(
+        &mut self,
+        pos: BlockPos,
+        f: &mut dyn FnMut(&mut PersistentDataContainer),
+    ) -> bool;
 
-    fn entity(&self, id: EntityId) -> Option<&dyn Entity>;
-    fn entity_mut(&mut self, id: EntityId) -> Option<&mut dyn Entity>;
-    fn living_entity_mut(&mut self, id: EntityId) -> Option<&mut dyn LivingEntity>;
+    /// Runs `f` with the live entity `id`, returning `false` without calling `f` if this world
+    /// holds no such entity.
+    ///
+    /// Non-reentrant: inside `f` no other entity is reachable. `f` receives only the entity view,
+    /// so it cannot call `with_entity` again.
+    /// Authoritative: adapters keep no cached entity state, writes go straight to the live entity.
+    fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool;
+
+    /// Same contract as [`World::with_entity`], narrowed to a living entity.
+    fn with_living_entity(
+        &mut self,
+        id: EntityId,
+        f: &mut dyn FnMut(&mut dyn LivingEntity),
+    ) -> bool;
+
     fn remove_entity(&mut self, id: EntityId) -> bool;
 }
 
@@ -563,33 +597,36 @@ impl World for MockWorld {
         }
     }
 
-    fn block_entity(&self, pos: BlockPos) -> Option<&PersistentDataContainer> {
-        self.block_entities.get(&(pos.x, pos.y, pos.z))
+    fn with_block_entity(
+        &mut self,
+        pos: BlockPos,
+        f: &mut dyn FnMut(&mut PersistentDataContainer),
+    ) -> bool {
+        let Some(container) = self.block_entities.get_mut(&(pos.x, pos.y, pos.z)) else {
+            return false;
+        };
+        f(container);
+        true
     }
 
-    fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut PersistentDataContainer> {
-        self.block_entities.get_mut(&(pos.x, pos.y, pos.z))
+    fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
+        let Some(entity) = self.entities.iter_mut().find(|entity| entity.id == id) else {
+            return false;
+        };
+        f(entity as &mut dyn Entity);
+        true
     }
 
-    fn entity(&self, id: EntityId) -> Option<&dyn Entity> {
-        self.entities
-            .iter()
-            .find(|entity| entity.id == id)
-            .map(|entity| entity as &dyn Entity)
-    }
-
-    fn entity_mut(&mut self, id: EntityId) -> Option<&mut dyn Entity> {
-        self.entities
-            .iter_mut()
-            .find(|entity| entity.id == id)
-            .map(|entity| entity as &mut dyn Entity)
-    }
-
-    fn living_entity_mut(&mut self, id: EntityId) -> Option<&mut dyn LivingEntity> {
-        self.entities
-            .iter_mut()
-            .find(|entity| entity.id == id)
-            .map(|entity| entity as &mut dyn LivingEntity)
+    fn with_living_entity(
+        &mut self,
+        id: EntityId,
+        f: &mut dyn FnMut(&mut dyn LivingEntity),
+    ) -> bool {
+        let Some(entity) = self.entities.iter_mut().find(|entity| entity.id == id) else {
+            return false;
+        };
+        f(entity as &mut dyn LivingEntity);
+        true
     }
 
     fn remove_entity(&mut self, id: EntityId) -> bool {
@@ -696,40 +733,52 @@ mod tests {
             World::spawn_entity(&mut world, NamespacedKey::minecraft("zombie")?, location)?;
         let bounds = BoundingBox::new(BlockPos::new(0, 60, 0), BlockPos::new(10, 70, 10));
 
-        let Some(living) = world.living_entity_mut(zombie_id) else {
-            return Err(SdkError::PluginError("expected living entity".to_owned()));
-        };
-        living.damage(5.0)?;
-        assert_eq!(living.health(), 15.0);
-        assert_eq!(
-            world.living_entity_mut(zombie_id).map(|e| e.health()),
-            Some(15.0)
-        );
+        let mut health = None;
+        let mut result: SdkResult<()> = Ok(());
+        assert!(world.with_living_entity(zombie_id, &mut |living| {
+            result = living.damage(5.0);
+            health = Some(living.health());
+        }));
+        result?;
+        assert_eq!(health, Some(15.0));
+        let mut observed = None;
+        assert!(world.with_living_entity(zombie_id, &mut |living| {
+            observed = Some(living.health());
+        }));
+        assert_eq!(observed, Some(15.0));
 
-        let Some(entity) = world.entity_mut(zombie_id) else {
-            return Err(SdkError::PluginError("expected entity".to_owned()));
-        };
-        entity.teleport(Location::at(world_id.clone(), 50.0, 64.0, 50.0))?;
+        let mut result: SdkResult<()> = Ok(());
+        assert!(world.with_entity(zombie_id, &mut |entity| {
+            result = entity.teleport(Location::at(world_id.clone(), 50.0, 64.0, 50.0));
+        }));
+        result?;
         assert!(world.entities_in_box(&bounds).is_empty());
 
-        let Some(entity) = world.entity_mut(zombie_id) else {
-            return Err(SdkError::PluginError("expected entity".to_owned()));
-        };
-        entity.teleport(Location::at(world_id, 5.5, 64.0, 5.5))?;
+        let mut result: SdkResult<()> = Ok(());
+        assert!(world.with_entity(zombie_id, &mut |entity| {
+            result = entity.teleport(Location::at(world_id.clone(), 5.5, 64.0, 5.5));
+        }));
+        result?;
         assert_eq!(world.entities_in_box(&bounds).len(), 1);
-        assert_eq!(
-            world.entity(zombie_id).map(|e| e.entity_id()),
-            Some(zombie_id)
-        );
+        let mut observed_id = None;
+        assert!(world.with_entity(zombie_id, &mut |entity| {
+            observed_id = Some(entity.entity_id());
+        }));
+        assert_eq!(observed_id, Some(zombie_id));
 
         let unknown = EntityId::new(999);
-        assert!(world.entity(unknown).is_none());
-        assert!(world.entity_mut(unknown).is_none());
-        assert!(world.living_entity_mut(unknown).is_none());
+        assert!(!world.with_entity(unknown, &mut |_entity| {
+            panic!("unknown entity callback must not run");
+        }));
+        assert!(!world.with_living_entity(unknown, &mut |_entity| {
+            panic!("unknown entity callback must not run");
+        }));
 
         assert!(world.remove_entity(zombie_id));
         assert!(!world.remove_entity(zombie_id));
-        assert!(world.entity(zombie_id).is_none());
+        assert!(!world.with_entity(zombie_id, &mut |_entity| {
+            panic!("removed entity callback must not run");
+        }));
         assert!(world.entities_in_box(&bounds).is_empty());
         Ok(())
     }
@@ -809,22 +858,26 @@ mod tests {
         world.set_biome(pos, desert.clone());
         assert_eq!(world.biome(pos), desert);
 
-        assert!(world.block_entity(pos).is_none());
+        assert!(!world.with_block_entity(pos, &mut |_container| {
+            panic!("missing block entity callback must not run");
+        }));
         let key = NamespacedKey::new("demo", "owner")?;
         let mut pdc = PersistentDataContainer::new();
         pdc.set(key.clone(), PdcValue::String("alice".to_owned()));
         world.set_block_entity(pos, pdc);
-        assert_eq!(
-            world.block_entity(pos).and_then(|c| c.get(&key)),
-            Some(&PdcValue::String("alice".to_owned()))
-        );
-        if let Some(container) = world.block_entity_mut(pos) {
+        let mut owner = None;
+        assert!(world.with_block_entity(pos, &mut |container| {
+            owner = container.get(&key).cloned();
+        }));
+        assert_eq!(owner, Some(PdcValue::String("alice".to_owned())));
+        assert!(world.with_block_entity(pos, &mut |container| {
             container.set(key.clone(), PdcValue::String("bob".to_owned()));
-        }
-        assert_eq!(
-            world.block_entity(pos).and_then(|c| c.get(&key)),
-            Some(&PdcValue::String("bob".to_owned()))
-        );
+        }));
+        let mut owner = None;
+        assert!(world.with_block_entity(pos, &mut |container| {
+            owner = container.get(&key).cloned();
+        }));
+        assert_eq!(owner, Some(PdcValue::String("bob".to_owned())));
         Ok(())
     }
 
@@ -894,12 +947,23 @@ mod tests {
         host.server_mut().add_world(MockWorld::new(beta.clone()));
 
         let spawn = |host: &mut LiveServerHost, world: &WorldId| -> SdkResult<EntityId> {
-            let view = Server::world_mut(host.server_mut(), world)
-                .ok_or_else(|| SdkError::PluginError("missing world".to_owned()))?;
-            view.spawn_entity(
-                NamespacedKey::minecraft("zombie")?,
-                Location::at(world.clone(), 0.5, 64.0, 0.5),
-            )
+            let kind = NamespacedKey::minecraft("zombie")?;
+            let location = Location::at(world.clone(), 0.5, 64.0, 0.5);
+            let mut spawned = None;
+            let mut error = None;
+            let found = Server::with_world(host, world, &mut |view| match view
+                .spawn_entity(kind.clone(), location.clone())
+            {
+                Ok(id) => spawned = Some(id),
+                Err(err) => error = Some(err),
+            });
+            if let Some(err) = error {
+                return Err(err);
+            }
+            if !found {
+                return Err(SdkError::PluginError("missing world".to_owned()));
+            }
+            spawned.ok_or_else(|| SdkError::PluginError("missing entity".to_owned()))
         };
         let alpha_entity = spawn(&mut host, &alpha)?;
         let beta_entity = spawn(&mut host, &beta)?;
@@ -933,8 +997,12 @@ mod tests {
         } else {
             beta_entity
         };
-        let removed = Server::world_mut(host.server_mut(), removed_world)
-            .is_some_and(|world| world.remove_entity(removed_entity));
+        let mut removed = false;
+        assert!(Server::with_world(
+            host.server_mut(),
+            removed_world,
+            &mut |world| removed = world.remove_entity(removed_entity)
+        ));
         assert!(removed);
 
         host.advance_folia(2);
@@ -1010,8 +1078,14 @@ mod tests {
         }
 
         host.tick_folia();
-        let removed = Server::world_mut(host.server_mut(), &alpha)
-            .is_some_and(|world| world.remove_entity(alpha_entity));
+        let mut removed = false;
+        assert!(Server::with_world(
+            host.server_mut(),
+            &alpha,
+            &mut |world| {
+                removed = world.remove_entity(alpha_entity);
+            }
+        ));
         assert!(removed);
 
         host.advance_folia(2);
@@ -1046,12 +1120,17 @@ mod tests {
         assert_ne!(snapshots[0].id, snapshots[1].id);
         for snapshot in &snapshots {
             let id = EntityId::new(snapshot.id);
-            let entity = host
-                .server()
-                .mock_world(&world_id)
-                .and_then(|mock| mock.entity(id))
-                .ok_or_else(|| SdkError::PluginError(format!("entity {id} not addressable")))?;
-            assert_eq!(entity.entity_uuid(), EntityUuid::new(u128::from(id.0)));
+            let mut uuid = None;
+            assert!(crate::server::Server::with_world(
+                host.server_mut(),
+                &world_id,
+                &mut |world| {
+                    assert!(world.with_entity(id, &mut |entity| {
+                        uuid = Some(entity.entity_uuid());
+                    }));
+                }
+            ));
+            assert_eq!(uuid, Some(EntityUuid::new(u128::from(id.0))));
         }
         Ok(())
     }

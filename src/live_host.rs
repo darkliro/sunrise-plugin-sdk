@@ -385,12 +385,8 @@ impl LiveServerHost {
 }
 
 impl Server for LiveServerHost {
-    fn world(&self, id: &WorldId) -> Option<&dyn World> {
-        self.server.world(id)
-    }
-
-    fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World> {
-        self.server.world_mut(id)
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        self.server.with_world(id, f)
     }
 
     fn world_ids(&self) -> Vec<WorldId> {
@@ -663,12 +659,8 @@ impl CommandHost for LiveServerHost {
 }
 
 impl ServerContext for LiveServerHost {
-    fn world(&self, id: &WorldId) -> Option<&dyn World> {
-        self.server.world(id)
-    }
-
-    fn world_mut(&mut self, id: &WorldId) -> Option<&mut dyn World> {
-        self.server.world_mut(id)
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        self.server.with_world(id, f)
     }
 
     fn world_ids(&self) -> Vec<WorldId> {
@@ -952,14 +944,22 @@ mod tests {
         host.server_mut()
             .add_world(MockWorld::new(world_id.clone()));
 
-        let entity = {
-            let world = ServerContext::world_mut(&mut host, &world_id)
-                .ok_or_else(|| SdkError::PluginError("missing world".to_owned()))?;
-            world.spawn_entity(
-                NamespacedKey::minecraft("zombie")?,
-                Location::at(world_id.clone(), 0.5, 64.0, 0.5),
-            )?
-        };
+        let kind = NamespacedKey::minecraft("zombie")?;
+        let location = Location::at(world_id.clone(), 0.5, 64.0, 0.5);
+        let mut entity = None;
+        let mut error = None;
+        assert!(ServerContext::with_world(
+            &mut host,
+            &world_id,
+            &mut |world| match world.spawn_entity(kind.clone(), location.clone()) {
+                Ok(id) => entity = Some(id),
+                Err(err) => error = Some(err),
+            }
+        ));
+        if let Some(err) = error {
+            return Err(err);
+        }
+        let entity = entity.ok_or_else(|| SdkError::PluginError("missing entity".to_owned()))?;
 
         let hits = Arc::new(AtomicU32::new(0));
         let counted = Arc::clone(&hits);
@@ -978,8 +978,12 @@ mod tests {
         host.tick_folia();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let removed = ServerContext::world_mut(&mut host, &world_id)
-            .is_some_and(|world| world.remove_entity(entity));
+        let mut removed = false;
+        assert!(ServerContext::with_world(
+            &mut host,
+            &world_id,
+            &mut |world| removed = world.remove_entity(entity)
+        ));
         assert!(removed);
 
         host.advance_folia(2);
