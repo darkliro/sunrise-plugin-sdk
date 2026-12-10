@@ -193,6 +193,17 @@ pub trait Entity {
     fn freeze_ticks(&self) -> i32;
     fn custom_name(&self) -> Option<&Component>;
     fn pdc(&self) -> &PersistentDataContainer;
+
+    /// Opaque host-native persistent data stored on this entity, when the host persists one.
+    fn persistent_data(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Replaces the entity's opaque persistent data. Returns `false` when the host does not
+    /// persist entity data, matching the capability-checked `World` seams.
+    fn set_persistent_data(&mut self, _data: Option<Vec<u8>>) -> bool {
+        false
+    }
 }
 
 pub trait LivingEntity: Entity {

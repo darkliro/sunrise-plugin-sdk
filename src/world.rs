@@ -9,6 +9,7 @@ use crate::environment::{
 };
 use crate::error::{SdkError, SdkResult};
 use crate::identity::WorldId;
+use crate::inventory::Inventory;
 use crate::item::{ItemStack, MaterialId};
 use crate::pdc::{NamespacedKey, PersistentDataContainer};
 use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
@@ -71,6 +72,7 @@ struct MockEntity {
     ai_enabled: bool,
     pdc: PersistentDataContainer,
     custom_name: Option<Component>,
+    persistent_data: Option<Vec<u8>>,
 }
 
 impl MockEntity {
@@ -87,6 +89,7 @@ impl MockEntity {
             ai_enabled: true,
             pdc: PersistentDataContainer::new(),
             custom_name: None,
+            persistent_data: None,
         }
     }
 
@@ -152,6 +155,15 @@ impl Entity for MockEntity {
 
     fn pdc(&self) -> &PersistentDataContainer {
         &self.pdc
+    }
+
+    fn persistent_data(&self) -> Option<&[u8]> {
+        self.persistent_data.as_deref()
+    }
+
+    fn set_persistent_data(&mut self, data: Option<Vec<u8>>) -> bool {
+        self.persistent_data = data;
+        true
     }
 }
 
@@ -235,6 +247,21 @@ pub trait World {
     fn set_world_border(&mut self, border: WorldBorder);
 
     fn spawn_entity(&mut self, kind: NamespacedKey, location: Location) -> SdkResult<EntityId>;
+
+    /// Spawns an entity and attaches opaque persistent data (decoded by the host's adapter).
+    ///
+    /// Defaults to [`World::spawn_entity`] and drops `data`, so hosts without entity persistence
+    /// keep working unchanged.
+    fn spawn_entity_with_data(
+        &mut self,
+        kind: &str,
+        location: Location,
+        _data: Option<Vec<u8>>,
+    ) -> SdkResult<EntityId> {
+        let kind = NamespacedKey::parse(kind)?;
+        self.spawn_entity(kind, location)
+    }
+
     fn drop_item(&mut self, location: Location, item: ItemStack) -> SdkResult<EntityId>;
     fn create_explosion(
         &mut self,
@@ -261,6 +288,15 @@ pub trait World {
         pos: BlockPos,
         f: &mut dyn FnMut(&mut PersistentDataContainer),
     ) -> bool;
+
+    /// Runs `f` with the container inventory stored at `pos`, returning `false` without calling
+    /// `f` when no container inventory exists there.
+    ///
+    /// Scoped for the same reason as [`World::with_block_entity`]: writes go straight to the live
+    /// container.
+    fn with_container(&mut self, _pos: BlockPos, _f: &mut dyn FnMut(&mut Inventory)) -> bool {
+        false
+    }
 
     /// Runs `f` with the live entity `id`, returning `false` without calling `f` if this world
     /// holds no such entity.
@@ -296,6 +332,7 @@ pub struct MockWorld {
     world_border: WorldBorder,
     biomes: BTreeMap<(i32, i32, i32), NamespacedKey>,
     block_entities: BTreeMap<(i32, i32, i32), PersistentDataContainer>,
+    containers: BTreeMap<(i32, i32, i32), Inventory>,
     dropped_items: BTreeMap<u64, ItemStack>,
     retired_entities: Option<Arc<Mutex<BTreeSet<EntityId>>>>,
 }
@@ -317,6 +354,7 @@ impl MockWorld {
             world_border: WorldBorder::default(),
             biomes: BTreeMap::new(),
             block_entities: BTreeMap::new(),
+            containers: BTreeMap::new(),
             dropped_items: BTreeMap::new(),
             retired_entities: None,
         }
@@ -379,6 +417,11 @@ impl MockWorld {
 
     pub fn set_block_entity(&mut self, pos: BlockPos, data: PersistentDataContainer) {
         self.block_entities.insert((pos.x, pos.y, pos.z), data);
+    }
+
+    /// Stores a container inventory at `pos`, making it reachable through [`World::with_container`].
+    pub fn set_container(&mut self, pos: BlockPos, inventory: Inventory) {
+        self.containers.insert((pos.x, pos.y, pos.z), inventory);
     }
 
     fn allocate_entity_id(&mut self) -> EntityId {
@@ -503,6 +546,21 @@ impl World for MockWorld {
         Ok(entity_id)
     }
 
+    fn spawn_entity_with_data(
+        &mut self,
+        kind: &str,
+        location: Location,
+        data: Option<Vec<u8>>,
+    ) -> SdkResult<EntityId> {
+        let kind = NamespacedKey::parse(kind)?;
+        let entity_id = self.allocate_entity_id();
+        let mut entity =
+            MockEntity::from_snapshot(EntitySnapshot::new(entity_id.0, kind, location));
+        entity.persistent_data = data;
+        self.entities.push(entity);
+        Ok(entity_id)
+    }
+
     fn drop_item(&mut self, location: Location, item: ItemStack) -> SdkResult<EntityId> {
         let kind = NamespacedKey::minecraft("item")?;
         let entity_id = World::spawn_entity(self, kind, location)?;
@@ -606,6 +664,14 @@ impl World for MockWorld {
             return false;
         };
         f(container);
+        true
+    }
+
+    fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool {
+        let Some(inventory) = self.containers.get_mut(&(pos.x, pos.y, pos.z)) else {
+            return false;
+        };
+        f(inventory);
         true
     }
 

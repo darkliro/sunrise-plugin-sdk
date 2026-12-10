@@ -2,6 +2,22 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.6.0] - 2026-12-10
+
+CoreProtect-facing seam release. Existing v3.5.0 plugins compile and load unchanged: every new trait method has a default implementation.
+
+### Added
+
+- `World::with_container`, a scoped accessor for the container inventory at a `BlockPos`, defaulting to `false`. `MockWorld` stores containers for real (`MockWorld::set_container`, `World::with_container`), so `LiveServerHost` inherits the behaviour through its worlds.
+- `Entity::persistent_data` / `Entity::set_persistent_data`, opaque host-native entity data, defaulting to `None` / `false`. `MockEntity` stores it for real.
+- `World::spawn_entity_with_data`, which adds opaque persistent data to a spawn request; it defaults to `World::spawn_entity` (dropping the data) and is implemented on `MockWorld`.
+- `BlockEntityData::encode_into` / `BlockEntityData::decode_from`, a self-describing codec that round-trips `Sign`, `Chest`, `Spawner`, and `Beacon` snapshots (including item stacks and their data components) through a `PersistentDataContainer`, so plugins can persist block-entity contents via `World::with_block_entity`.
+- `CURRENT_API_VERSION` is now `{ major: 3, minor: 6 }`.
+
+### Validation
+
+- New integration test `tests/sdk_v36_coreprotect_seams_e2e.rs` exercises S1 (containers), S2 (entity persistent data), and S3 (block-entity data) end-to-end on `LiveServerHost`.
+
 ## [3.5.0] - 2026-12-10
 
 World lifecycle release. Existing v3.4.0 plugins compile and load unchanged: the new `ServerContext` methods have default implementations.
