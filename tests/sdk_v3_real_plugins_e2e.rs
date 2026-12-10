@@ -30,7 +30,7 @@ impl Plugin for JoinWelcomePlugin {
                     10,
                 ));
             });
-            folia.submit(
+            let _ = folia.submit(
                 FoliaTaskTarget::Global,
                 Box::new(move |delayed_ctx| {
                     delayed_ctx.with_player(player_id, &mut |player| {

@@ -41,6 +41,11 @@ impl<'a> FoliaOwner<'a> {
         Self { plugin }
     }
 
+    /// Name of the plugin this token was minted for.
+    pub const fn plugin_name(&self) -> &'a str {
+        self.plugin
+    }
+
     pub(crate) const fn plugin(&self) -> &'a str {
         self.plugin
     }
@@ -171,16 +176,26 @@ impl FoliaSchedulerHandle {
         }
     }
 
-    pub fn submit(&self, target: FoliaTaskTarget, task: OnceTask) -> FoliaTaskId {
-        let id = FoliaTaskId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
+    pub fn submit(&self, target: FoliaTaskTarget, task: OnceTask) -> SdkResult<FoliaTaskId> {
         let mut queue = lock_queue(&self.inner.queue);
+        let pending = queue
+            .iter()
+            .filter(|queued| queued.owner == self.owner)
+            .count();
+        if pending >= MAX_PENDING_TASKS {
+            let owner = self.owner.as_deref().unwrap_or("<host>");
+            return Err(SdkError::PluginError(format!(
+                "plugin '{owner}' reached the {MAX_PENDING_TASKS} pending task limit"
+            )));
+        }
+        let id = FoliaTaskId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         queue.push_back(PendingFoliaTask {
             id,
             target,
             owner: self.owner.clone(),
             task,
         });
-        id
+        Ok(id)
     }
 
     /// Withdraws a submission that has not been drained yet. Returns `None` when the task is not
@@ -1278,7 +1293,9 @@ mod tests {
 
         let threaded = handle.clone();
         let joined = std::thread::spawn(move || {
-            let id = threaded.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}));
+            let id = threaded
+                .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))
+                .unwrap_or_else(|_| panic!("first submission must fit"));
             (id, threaded.pending_len())
         })
         .join();
@@ -1292,7 +1309,9 @@ mod tests {
         assert_eq!(handle.pending_len(), 1);
         assert!(!handle.is_empty());
 
-        let local_id = handle.submit(FoliaTaskTarget::Entity(EntityId::new(3)), Box::new(|_| {}));
+        let local_id = handle
+            .submit(FoliaTaskTarget::Entity(EntityId::new(3)), Box::new(|_| {}))
+            .unwrap_or_else(|_| panic!("second submission must fit"));
         assert_ne!(id, local_id);
 
         let mut host = LiveServerHost::new();
@@ -1334,8 +1353,8 @@ mod tests {
                     )
                 })
                 .join();
-                if joined.is_err() {
-                    panic!("submission thread panicked");
+                if !matches!(joined, Ok(Ok(_))) {
+                    panic!("submission thread panicked or was rejected");
                 }
             }),
         )?;
@@ -1378,7 +1397,7 @@ mod tests {
                         seen.push(n);
                     }
                 }),
-            );
+            )?;
         }
 
         sched.tick_with(&mut host);
@@ -1403,14 +1422,14 @@ mod tests {
             Box::new(move |_ctx| {
                 e.fetch_add(1, Ordering::SeqCst);
             }),
-        );
+        )?;
         let g = Arc::clone(&global_hits);
         handle.submit(
             FoliaTaskTarget::Global,
             Box::new(move |_ctx| {
                 g.fetch_add(1, Ordering::SeqCst);
             }),
-        );
+        )?;
 
         assert_eq!(sched.retire_entity(entity), 0);
         sched.tick_with(&mut host);
@@ -1469,18 +1488,20 @@ mod tests {
         let f = Arc::clone(&first);
         let s = Arc::clone(&second);
         let nested = handle.clone();
-        handle.submit(
-            FoliaTaskTarget::Global,
-            Box::new(move |_ctx| {
-                f.fetch_add(1, Ordering::SeqCst);
-                nested.submit(
-                    FoliaTaskTarget::Global,
-                    Box::new(move |_ctx| {
-                        s.fetch_add(1, Ordering::SeqCst);
-                    }),
-                );
-            }),
-        );
+        handle
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_ctx| {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    let _ = nested.submit(
+                        FoliaTaskTarget::Global,
+                        Box::new(move |_ctx| {
+                            s.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    );
+                }),
+            )
+            .unwrap_or_else(|_| panic!("submission must fit"));
 
         sched.tick_with(&mut host);
         assert_eq!(first.load(Ordering::SeqCst), 1);
@@ -1506,7 +1527,7 @@ mod tests {
             Box::new(move |_| {
                 hits.fetch_add(1, Ordering::SeqCst);
             }),
-        );
+        )?;
 
         let hits = Arc::clone(&scheduled_hits);
         let scheduled = GlobalRegionScheduler::run_at_fixed_rate(
@@ -1729,7 +1750,7 @@ mod tests {
         sched
             .folia_handle()
             .owned_by("demo")
-            .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}));
+            .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
 
         assert_eq!(sched.cancel_all_for_plugin("demo"), 3);
         sched.advance_async(Duration::from_millis(1));
@@ -1737,6 +1758,25 @@ mod tests {
         assert_eq!(owned.load(Ordering::SeqCst), 0);
         assert_eq!(sibling.load(Ordering::SeqCst), 1);
         assert_eq!(sched.state_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn handle_submit_cap_is_enforced_per_plugin() -> SdkResult<()> {
+        let handle = FoliaSchedulerHandle::new();
+        let hog = handle.owned_by("hog");
+        assert_eq!(FoliaOwner::new("hog").plugin_name(), "hog");
+        for _ in 0..MAX_PENDING_TASKS {
+            hog.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
+        }
+        assert!(matches!(
+            hog.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {})),
+            Err(SdkError::PluginError(_))
+        ));
+        handle
+            .owned_by("other")
+            .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
+        handle.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
         Ok(())
     }
 

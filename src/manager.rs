@@ -859,7 +859,7 @@ mod tests {
                     Box::new(move |_ctx| {
                         hits.fetch_add(1, Ordering::SeqCst);
                     }),
-                );
+                )?;
                 Ok(())
             }
         }
@@ -966,7 +966,7 @@ mod tests {
                 .global_scheduler_mut()
                 .run(owner, Box::new(|_| {}))?;
             ctx.folia_handle()
-                .submit(crate::folia::FoliaTaskTarget::Global, Box::new(|_| {}));
+                .submit(crate::folia::FoliaTaskTarget::Global, Box::new(|_| {}))?;
             ctx.register_service(Arc::new(7u8))?;
             ctx.register_command(
                 CommandSpec::new(self.meta.name.as_str()),

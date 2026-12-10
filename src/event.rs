@@ -59,6 +59,11 @@ impl<'a> EventOwner<'a> {
         Self { plugin }
     }
 
+    /// Name of the plugin this token was minted for.
+    pub const fn plugin_name(&self) -> &'a str {
+        self.plugin
+    }
+
     pub(crate) const fn plugin(&self) -> &'a str {
         self.plugin
     }
@@ -141,12 +146,13 @@ impl EventBus {
             .unwrap_or_default()
     }
 
-    pub fn unsubscribe(&mut self, id: SubscriptionId) -> bool {
+    pub fn unsubscribe(&mut self, owner: EventOwner<'_>, id: SubscriptionId) -> bool {
+        let plugin = owner.plugin();
         let mut removed = false;
         self.handlers.retain(|_, entries| {
             if !removed {
                 let before = entries.len();
-                entries.retain(|entry| entry.id != id);
+                entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
                 if entries.len() != before {
                     removed = true;
                 }
@@ -413,8 +419,15 @@ mod tests {
             },
         );
 
-        assert!(host.event_bus_mut().unsubscribe(id_a1));
-        assert!(!host.event_bus_mut().unsubscribe(id_a1));
+        assert!(
+            host.event_bus_mut()
+                .unsubscribe(EventOwner::new("alpha"), id_a1)
+        );
+        assert!(
+            !host
+                .event_bus_mut()
+                .unsubscribe(EventOwner::new("alpha"), id_a1)
+        );
 
         let mut first = PingEvent { hits: Vec::new() };
         dispatch_event(&mut host, &mut first)?;
@@ -434,6 +447,47 @@ mod tests {
         let mut second = PingEvent { hits: Vec::new() };
         dispatch_event(&mut host, &mut second)?;
         assert_eq!(second.hits, vec!["b1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rogue_owner_cannot_unsubscribe_a_guessed_subscription_id() -> SdkResult<()> {
+        struct PingEvent {
+            hits: u32,
+        }
+
+        let mut host = LiveServerHost::new();
+        let victim = host.event_bus_mut().subscribe(
+            EventOwner::new("victim"),
+            EventPriority::Normal,
+            |event: &mut PingEvent, _| {
+                event.hits += 1;
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("rogue"),
+            EventPriority::Normal,
+            |event: &mut PingEvent, _| {
+                event.hits += 10;
+            },
+        );
+        assert_eq!(EventOwner::new("rogue").plugin_name(), "rogue");
+
+        assert!(
+            !host
+                .event_bus_mut()
+                .unsubscribe(EventOwner::new("rogue"), victim)
+        );
+        let mut event = PingEvent { hits: 0 };
+        dispatch_event(&mut host, &mut event)?;
+        assert_eq!(event.hits, 11);
+        assert_eq!(host.event_bus().listener_count_for::<PingEvent>(), 2);
+
+        assert!(
+            host.event_bus_mut()
+                .unsubscribe(EventOwner::new("victim"), victim)
+        );
+        assert_eq!(host.event_bus().listener_count_for::<PingEvent>(), 1);
         Ok(())
     }
 

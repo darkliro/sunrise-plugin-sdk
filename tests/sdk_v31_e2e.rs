@@ -416,7 +416,7 @@ fn folia_async_thread_hops_back_into_region_tick() -> SdkResult<()> {
                 let g_seen = Arc::clone(&task_on_tick_thread);
                 let g = Arc::clone(&task_global);
                 let g_deferred = Arc::clone(&task_deferred);
-                scheduler.submit(
+                let _ = scheduler.submit(
                     FoliaTaskTarget::Global,
                     Box::new(move |_ctx: &mut dyn ServerContext| {
                         if std::thread::current().id() == tick_thread {
@@ -427,7 +427,7 @@ fn folia_async_thread_hops_back_into_region_tick() -> SdkResult<()> {
                         }
                         g.fetch_add(1, Ordering::SeqCst);
                         g_active.store(false, Ordering::SeqCst);
-                        nested.submit(
+                        let _ = nested.submit(
                             FoliaTaskTarget::Global,
                             Box::new(move |_ctx: &mut dyn ServerContext| {
                                 g_deferred.fetch_add(1, Ordering::SeqCst);
@@ -439,7 +439,7 @@ fn folia_async_thread_hops_back_into_region_tick() -> SdkResult<()> {
                 let r_overlap = Arc::clone(&task_overlapped);
                 let r_seen = Arc::clone(&task_on_tick_thread);
                 let r = Arc::clone(&task_region);
-                scheduler.submit(
+                let _ = scheduler.submit(
                     FoliaTaskTarget::Region {
                         world: submission_world,
                         chunk: ChunkPos::new(0, 0),
@@ -456,7 +456,7 @@ fn folia_async_thread_hops_back_into_region_tick() -> SdkResult<()> {
                     }),
                 );
                 let e = Arc::clone(&task_entity);
-                scheduler.submit(
+                let _ = scheduler.submit(
                     FoliaTaskTarget::Entity(entity),
                     Box::new(move |_ctx: &mut dyn ServerContext| {
                         e.fetch_add(1, Ordering::SeqCst);

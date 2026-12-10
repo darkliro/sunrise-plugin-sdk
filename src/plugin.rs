@@ -58,6 +58,11 @@ impl<'a> ServiceOwner<'a> {
         Self { plugin }
     }
 
+    /// Name of the plugin this token was minted for.
+    pub const fn plugin_name(&self) -> &'a str {
+        self.plugin
+    }
+
     pub(crate) const fn plugin(&self) -> &'a str {
         self.plugin
     }
@@ -286,6 +291,7 @@ mod tests {
     #[test]
     fn service_registry_rejects_cross_owner_overwrite_and_unregisters() {
         let mut registry = ServiceRegistry::new();
+        assert_eq!(ServiceOwner::new("economy").plugin_name(), "economy");
         assert!(
             registry
                 .register(

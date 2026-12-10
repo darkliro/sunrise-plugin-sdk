@@ -432,11 +432,16 @@ mod tests {
         let server = MockServer::with_folia_handle(sched.folia_handle(), sched.retired_entities());
         let hits = Arc::new(AtomicU32::new(0));
         let counted = Arc::clone(&hits);
-        server.folia_handle().submit(
-            FoliaTaskTarget::Global,
-            Box::new(move |_ctx| {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }),
+        assert!(
+            server
+                .folia_handle()
+                .submit(
+                    FoliaTaskTarget::Global,
+                    Box::new(move |_ctx| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+                .is_ok()
         );
 
         let mut host = crate::live_host::LiveServerHost::new();

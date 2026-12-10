@@ -923,7 +923,8 @@ mod tests {
             )
         });
         let id = match joined.join() {
-            Ok(id) => id,
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => panic!("folia submission failed: {err}"),
             Err(_) => panic!("folia submission thread panicked"),
         };
 
@@ -1030,11 +1031,16 @@ mod tests {
         let mut host = LiveServerHost::new();
         let hits = Arc::new(AtomicU32::new(0));
         let counted = Arc::clone(&hits);
-        host.server().folia_handle().submit(
-            FoliaTaskTarget::Global,
-            Box::new(move |_ctx| {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }),
+        assert!(
+            host.server()
+                .folia_handle()
+                .submit(
+                    FoliaTaskTarget::Global,
+                    Box::new(move |_ctx| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+                .is_ok()
         );
 
         assert_eq!(hits.load(Ordering::SeqCst), 0);
