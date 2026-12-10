@@ -286,10 +286,9 @@ mod tests {
     #[test]
     fn world_lifecycle_and_chunk_events_construct_and_dispatch() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut()
-            .subscribe("w", EventPriority::Normal, |e: &mut ChunkLoadEvent, _| {
-                e.is_new_chunk = false;
-            });
+        host.subscribe("w", EventPriority::Normal, |e: &mut ChunkLoadEvent, _| {
+            e.is_new_chunk = false;
+        });
 
         let load = WorldLoadEvent::new(world("overworld"));
         assert_eq!(load.world.as_str(), "overworld");
@@ -318,7 +317,7 @@ mod tests {
     #[test]
     fn cancellable_world_events_respect_bus_cancellation() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
@@ -326,7 +325,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
@@ -334,7 +333,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
@@ -342,7 +341,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,
@@ -350,7 +349,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "w",
             EventPriority::Normal,
             false,

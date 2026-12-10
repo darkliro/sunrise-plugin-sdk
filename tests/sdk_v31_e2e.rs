@@ -403,9 +403,10 @@ fn folia_async_thread_hops_back_into_region_tick() -> SdkResult<()> {
     let task_overlapped = Arc::clone(&overlapped);
     let task_on_tick_thread = Arc::clone(&on_tick_thread);
     let submission_world = world_id.clone();
+    let hop_owner = host.folia_owner("hop");
     AsyncScheduler::run_now(
         host.folia_mut(),
-        "hop",
+        hop_owner,
         Box::new(move |scheduler: &FoliaSchedulerHandle| {
             let scheduler = scheduler.clone();
             let joined = std::thread::spawn(move || {
@@ -536,9 +537,10 @@ impl Plugin for CleanupPlugin {
         ctx.logger().info(&self.meta.name, "cleanup plugin enabled");
 
         let name = self.meta.name.clone();
+        let owner = ctx.folia_owner();
         let folia = Arc::clone(&self.counters);
         ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            &name,
+            owner,
             1,
             1,
             Box::new(move |_ctx, _handle| {
@@ -548,7 +550,7 @@ impl Plugin for CleanupPlugin {
 
         let region = Arc::clone(&self.counters);
         ctx.server().region_scheduler_mut().run_at_fixed_rate(
-            &name,
+            owner,
             WorldId::new("overworld")?,
             ChunkPos::new(0, 0),
             1,
@@ -560,7 +562,7 @@ impl Plugin for CleanupPlugin {
 
         let entity = Arc::clone(&self.counters);
         ctx.server().entity_scheduler_mut().run_at_fixed_rate(
-            &name,
+            owner,
             EntityId::new(7),
             1,
             1,
@@ -572,7 +574,7 @@ impl Plugin for CleanupPlugin {
 
         let async_tasks = Arc::clone(&self.counters);
         ctx.server().async_scheduler_mut().run_at_fixed_rate(
-            &name,
+            owner,
             Duration::ZERO,
             Duration::from_millis(10),
             Box::new(move |_handle, _scheduler| {

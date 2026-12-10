@@ -441,23 +441,18 @@ mod tests {
     #[test]
     fn event_bus_mutates_join_and_chat_events() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe::<PlayerJoinEvent>(
-            "welcome",
+        host.subscribe::<PlayerJoinEvent>("welcome", EventPriority::Normal, |event, _| {
+            event.join_message = Some(Component::text("Welcome!"));
+        });
+        host.subscribe_cancellable::<AsyncChatEvent>(
+            "chat-filter",
             EventPriority::Normal,
+            true,
             |event, _| {
-                event.join_message = Some(Component::text("Welcome!"));
+                event.message = Component::text("[filtered]");
+                event.viewers.retain(|id| *id != PlayerId(2));
             },
         );
-        host.event_bus_mut()
-            .subscribe_cancellable::<AsyncChatEvent>(
-                "chat-filter",
-                EventPriority::Normal,
-                true,
-                |event, _| {
-                    event.message = Component::text("[filtered]");
-                    event.viewers.retain(|id| *id != PlayerId(2));
-                },
-            );
 
         let mut join = PlayerJoinEvent {
             player: PlayerId(1),
@@ -488,43 +483,39 @@ mod tests {
         let final_handler_ran = Arc::new(AtomicBool::new(false));
         let final_flag = Arc::clone(&final_handler_ran);
 
-        host.event_bus_mut()
-            .subscribe_cancellable::<PlayerMoveEvent>(
-                "guard",
-                EventPriority::Low,
-                false,
-                |event, _| {
-                    event.set_cancelled(true);
-                },
-            );
-        host.event_bus_mut()
-            .subscribe_cancellable::<PlayerMoveEvent>(
-                "skipped",
-                EventPriority::Normal,
-                true,
-                move |_event, _| {
-                    skipped_flag.store(true, Ordering::SeqCst);
-                },
-            );
-        host.event_bus_mut()
-            .subscribe_cancellable::<PlayerMoveEvent>(
-                "override",
-                EventPriority::High,
-                false,
-                |event, _| {
-                    event.set_cancelled(false);
-                    event.to.x = 42.0;
-                },
-            );
-        host.event_bus_mut()
-            .subscribe_cancellable::<PlayerMoveEvent>(
-                "after-uncancel",
-                EventPriority::Highest,
-                true,
-                move |_event, _| {
-                    final_flag.store(true, Ordering::SeqCst);
-                },
-            );
+        host.subscribe_cancellable::<PlayerMoveEvent>(
+            "guard",
+            EventPriority::Low,
+            false,
+            |event, _| {
+                event.set_cancelled(true);
+            },
+        );
+        host.subscribe_cancellable::<PlayerMoveEvent>(
+            "skipped",
+            EventPriority::Normal,
+            true,
+            move |_event, _| {
+                skipped_flag.store(true, Ordering::SeqCst);
+            },
+        );
+        host.subscribe_cancellable::<PlayerMoveEvent>(
+            "override",
+            EventPriority::High,
+            false,
+            |event, _| {
+                event.set_cancelled(false);
+                event.to.x = 42.0;
+            },
+        );
+        host.subscribe_cancellable::<PlayerMoveEvent>(
+            "after-uncancel",
+            EventPriority::Highest,
+            true,
+            move |_event, _| {
+                final_flag.store(true, Ordering::SeqCst);
+            },
+        );
 
         let world = WorldId::new("world")?;
         let mut event = PlayerMoveEvent {

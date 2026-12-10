@@ -40,9 +40,37 @@ impl CommandResult {
     }
 }
 
+/// Unforgeable service-registration owner; only [`PluginContext`](crate::manager::PluginContext)
+/// mints one.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner = ServiceOwner::new("rogue");
+/// ```
+#[derive(Clone, Copy)]
+pub struct ServiceOwner<'a> {
+    plugin: &'a str,
+}
+
+impl<'a> ServiceOwner<'a> {
+    pub(crate) const fn new(plugin: &'a str) -> Self {
+        Self { plugin }
+    }
+
+    pub(crate) const fn plugin(&self) -> &'a str {
+        self.plugin
+    }
+}
+
+struct RegisteredService {
+    owner: String,
+    service: Arc<dyn Any + Send + Sync>,
+}
+
 #[derive(Default)]
 pub struct ServiceRegistry {
-    services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    services: HashMap<TypeId, RegisteredService>,
 }
 
 impl fmt::Debug for ServiceRegistry {
@@ -60,13 +88,42 @@ impl ServiceRegistry {
         }
     }
 
-    pub fn register<T: Send + Sync + 'static>(&mut self, service: Arc<T>) {
-        self.services.insert(TypeId::of::<T>(), service);
+    pub fn register<T: Send + Sync + 'static>(
+        &mut self,
+        owner: ServiceOwner<'_>,
+        service: Arc<T>,
+    ) -> SdkResult<()> {
+        let type_id = TypeId::of::<T>();
+        let plugin = owner.plugin();
+        if let Some(existing) = self.services.get(&type_id)
+            && existing.owner != plugin
+        {
+            return Err(SdkError::PluginError(format!(
+                "service {} is already owned by plugin '{}'",
+                std::any::type_name::<T>(),
+                existing.owner
+            )));
+        }
+        self.services.insert(
+            type_id,
+            RegisteredService {
+                owner: plugin.to_owned(),
+                service,
+            },
+        );
+        Ok(())
+    }
+
+    /// Removes every service owned by `plugin`, returning how many were unregistered.
+    pub(crate) fn unregister_plugin(&mut self, plugin: &str) -> usize {
+        let before = self.services.len();
+        self.services.retain(|_, entry| entry.owner != plugin);
+        before - self.services.len()
     }
 
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let entry = self.services.get(&TypeId::of::<T>())?;
-        Arc::clone(entry).downcast::<T>().ok()
+        Arc::clone(&entry.service).downcast::<T>().ok()
     }
 
     pub fn require<T: Send + Sync + 'static>(&self) -> SdkResult<Arc<T>> {
@@ -157,7 +214,11 @@ mod tests {
         let econ = Arc::new(EconomyService {
             currency: "gold".to_string(),
         });
-        registry.register(Arc::clone(&econ));
+        assert!(
+            registry
+                .register(ServiceOwner::new("demo"), Arc::clone(&econ))
+                .is_ok()
+        );
 
         assert!(!registry.is_empty());
         assert_eq!(registry.len(), 1);
@@ -173,7 +234,11 @@ mod tests {
         let replacement = Arc::new(EconomyService {
             currency: "emeralds".to_string(),
         });
-        registry.register(Arc::clone(&replacement));
+        assert!(
+            registry
+                .register(ServiceOwner::new("demo"), Arc::clone(&replacement))
+                .is_ok()
+        );
         assert_eq!(registry.len(), 1);
         assert_eq!(
             registry.get::<EconomyService>().as_deref(),
@@ -184,12 +249,26 @@ mod tests {
     #[test]
     fn service_registry_multiple_types_and_shared_mutation() {
         let mut registry = ServiceRegistry::new();
-        registry.register(Arc::new(EconomyService {
-            currency: "coins".to_string(),
-        }));
-        registry.register(Arc::new(CounterService {
-            count: AtomicU64::new(0),
-        }));
+        assert!(
+            registry
+                .register(
+                    ServiceOwner::new("demo"),
+                    Arc::new(EconomyService {
+                        currency: "coins".to_string(),
+                    })
+                )
+                .is_ok()
+        );
+        assert!(
+            registry
+                .register(
+                    ServiceOwner::new("demo"),
+                    Arc::new(CounterService {
+                        count: AtomicU64::new(0),
+                    })
+                )
+                .is_ok()
+        );
 
         assert_eq!(registry.len(), 2);
 
@@ -202,6 +281,40 @@ mod tests {
             panic!("CounterService should still be registered");
         };
         assert_eq!(counter_again.count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn service_registry_rejects_cross_owner_overwrite_and_unregisters() {
+        let mut registry = ServiceRegistry::new();
+        assert!(
+            registry
+                .register(
+                    ServiceOwner::new("economy"),
+                    Arc::new(EconomyService {
+                        currency: "gold".to_string(),
+                    })
+                )
+                .is_ok()
+        );
+
+        let err = registry.register(
+            ServiceOwner::new("rogue"),
+            Arc::new(EconomyService {
+                currency: "stolen".to_string(),
+            }),
+        );
+        assert!(matches!(err, Err(SdkError::PluginError(_))));
+        assert_eq!(
+            registry
+                .get::<EconomyService>()
+                .map(|service| service.currency.clone()),
+            Some("gold".to_string())
+        );
+
+        assert_eq!(registry.unregister_plugin("rogue"), 0);
+        assert!(registry.contains::<EconomyService>());
+        assert_eq!(registry.unregister_plugin("economy"), 1);
+        assert!(!registry.contains::<EconomyService>());
     }
 
     #[test]

@@ -70,7 +70,7 @@ pub mod prelude {
     };
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{
-        Cancellable, EventBus, EventPriority, SubEvent, SubscriptionId, dispatch_event,
+        Cancellable, EventBus, EventOwner, EventPriority, SubEvent, SubscriptionId, dispatch_event,
         dispatch_sub_event,
     };
     pub use crate::events::{
@@ -84,9 +84,9 @@ pub mod prelude {
     };
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{
-        AsyncOnceTask, AsyncRepeatingTask, FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId,
-        FoliaTaskTarget, OnceTask, PendingFoliaTask, RepeatingTask, TaskExecutionState,
-        TestFoliaScheduler,
+        AsyncOnceTask, AsyncRepeatingTask, FoliaHost, FoliaOwner, FoliaSchedulerHandle,
+        FoliaTaskHandle, FoliaTaskId, FoliaTaskTarget, MAX_PENDING_TASKS, OnceTask,
+        PendingFoliaTask, RepeatingTask, TaskExecutionState, TestFoliaScheduler,
     };
     pub use crate::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
     pub use crate::inventory::{
@@ -107,7 +107,7 @@ pub mod prelude {
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
     };
     pub use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
-    pub use crate::plugin::{CommandResult, PluginMeta, ServiceRegistry};
+    pub use crate::plugin::{CommandResult, PluginMeta, ServiceOwner, ServiceRegistry};
     pub use crate::potion::{PotionEffect, PotionEffectType};
     pub use crate::progression::{
         AdvancementProgress, StatisticKey, StatisticQualifier, StatisticStore,
@@ -121,7 +121,9 @@ pub mod prelude {
     pub use crate::scoreboard::{
         DisplaySlot, Objective, ObjectiveRenderType, Scoreboard, Team, TeamOption, TeamOptionStatus,
     };
-    pub use crate::server::{CommandHost, MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext};
+    pub use crate::server::{
+        CommandHost, MAX_DISPATCH_DEPTH, MockServer, PluginHost, Server, ServerContext,
+    };
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
     pub use crate::world::{BlockState, EntitySnapshot, MockWorld, RayTraceHit, World};

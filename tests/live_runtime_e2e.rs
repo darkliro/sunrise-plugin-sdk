@@ -86,8 +86,9 @@ impl Plugin for CorePlugin {
             .broadcast(&Component::text(format!("Core ready: {motd}")));
 
         let ticks = Arc::clone(&self.ticks);
+        let owner = ctx.folia_owner();
         let id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            &self.meta.name,
+            owner,
             1,
             2,
             Box::new(move |_ctx, _handle| {
@@ -164,8 +165,9 @@ impl Plugin for ShopPlugin {
         });
 
         let ticks = Arc::clone(&self.ticks);
+        let owner = ctx.folia_owner();
         ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            &self.meta.name,
+            owner,
             1,
             1,
             Box::new(move |_ctx, _handle| {

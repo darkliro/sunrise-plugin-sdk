@@ -42,6 +42,28 @@ pub struct SubscriptionId(pub u64);
 
 pub type HandlerFn = Arc<dyn Fn(&mut dyn Any, &mut dyn ServerContext) + Send + Sync>;
 
+/// Unforgeable event-registration owner; only [`PluginContext`](crate::manager::PluginContext) mints one.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner = EventOwner::new("rogue");
+/// ```
+#[derive(Clone, Copy)]
+pub struct EventOwner<'a> {
+    plugin: &'a str,
+}
+
+impl<'a> EventOwner<'a> {
+    pub(crate) const fn new(plugin: &'a str) -> Self {
+        Self { plugin }
+    }
+
+    pub(crate) const fn plugin(&self) -> &'a str {
+        self.plugin
+    }
+}
+
 struct RegisteredHandler {
     id: SubscriptionId,
     plugin: String,
@@ -72,7 +94,7 @@ impl EventBus {
 
     pub fn subscribe<E: 'static>(
         &mut self,
-        plugin: impl Into<String>,
+        owner: EventOwner<'_>,
         priority: EventPriority,
         handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
     ) -> SubscriptionId {
@@ -81,12 +103,17 @@ impl EventBus {
                 handler(event, ctx);
             }
         });
-        self.register(TypeId::of::<E>(), plugin.into(), priority, wrapped)
+        self.register(
+            TypeId::of::<E>(),
+            owner.plugin().to_owned(),
+            priority,
+            wrapped,
+        )
     }
 
     pub fn subscribe_cancellable<E: Cancellable + 'static>(
         &mut self,
-        plugin: impl Into<String>,
+        owner: EventOwner<'_>,
         priority: EventPriority,
         ignore_cancelled: bool,
         handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
@@ -99,10 +126,15 @@ impl EventBus {
                 handler(event, ctx);
             }
         });
-        self.register(TypeId::of::<E>(), plugin.into(), priority, wrapped)
+        self.register(
+            TypeId::of::<E>(),
+            owner.plugin().to_owned(),
+            priority,
+            wrapped,
+        )
     }
 
-    pub fn snapshot(&self, type_id: TypeId) -> Vec<HandlerFn> {
+    pub(crate) fn snapshot(&self, type_id: TypeId) -> Vec<HandlerFn> {
         self.handlers
             .get(&type_id)
             .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
@@ -124,7 +156,8 @@ impl EventBus {
         removed
     }
 
-    pub fn unsubscribe_plugin(&mut self, plugin: &str) -> usize {
+    pub(crate) fn unsubscribe_plugin(&mut self, owner: EventOwner<'_>) -> usize {
+        let plugin = owner.plugin();
         let mut removed = 0;
         self.handlers.retain(|_, entries| {
             let before = entries.len();
@@ -243,26 +276,41 @@ mod tests {
     #[test]
     fn priority_ordering_and_fifo_within_priority() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::Monitor, |e: &mut TestEvent, _| {
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::Monitor,
+            |e: &mut TestEvent, _| {
                 e.trace.push("monitor");
-            });
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::Normal, |e: &mut TestEvent, _| {
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::Normal,
+            |e: &mut TestEvent, _| {
                 e.trace.push("normal-1");
-            });
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::Lowest, |e: &mut TestEvent, _| {
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::Lowest,
+            |e: &mut TestEvent, _| {
                 e.trace.push("lowest");
-            });
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::Normal, |e: &mut TestEvent, _| {
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::Normal,
+            |e: &mut TestEvent, _| {
                 e.trace.push("normal-2");
-            });
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::High, |e: &mut TestEvent, _| {
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::High,
+            |e: &mut TestEvent, _| {
                 e.trace.push("high");
-            });
+            },
+        );
 
         let mut event = TestEvent::new();
         dispatch_event(&mut host, &mut event)?;
@@ -278,7 +326,7 @@ mod tests {
     fn cancellation_uncancellation_and_ignore_cancelled() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
         host.event_bus_mut().subscribe_cancellable(
-            "p",
+            EventOwner::new("p"),
             EventPriority::Low,
             false,
             |e: &mut TestEvent, _| {
@@ -287,7 +335,7 @@ mod tests {
             },
         );
         host.event_bus_mut().subscribe_cancellable(
-            "p",
+            EventOwner::new("p"),
             EventPriority::Normal,
             true,
             |e: &mut TestEvent, _| {
@@ -295,7 +343,7 @@ mod tests {
             },
         );
         host.event_bus_mut().subscribe_cancellable(
-            "p",
+            EventOwner::new("p"),
             EventPriority::Normal,
             false,
             |e: &mut TestEvent, _| {
@@ -304,7 +352,7 @@ mod tests {
             },
         );
         host.event_bus_mut().subscribe_cancellable(
-            "p",
+            EventOwner::new("p"),
             EventPriority::High,
             true,
             |e: &mut TestEvent, _| {
@@ -312,7 +360,7 @@ mod tests {
             },
         );
         host.event_bus_mut().subscribe_cancellable(
-            "p",
+            EventOwner::new("p"),
             EventPriority::Monitor,
             false,
             |e: &mut TestEvent, _| {
@@ -343,19 +391,27 @@ mod tests {
         }
 
         let mut host = LiveServerHost::new();
-        let id_a1 =
-            host.event_bus_mut()
-                .subscribe("alpha", EventPriority::Low, |e: &mut PingEvent, _| {
-                    e.hits.push("a1");
-                });
-        host.event_bus_mut()
-            .subscribe("alpha", EventPriority::Normal, |e: &mut PingEvent, _| {
+        let id_a1 = host.event_bus_mut().subscribe(
+            EventOwner::new("alpha"),
+            EventPriority::Low,
+            |e: &mut PingEvent, _| {
+                e.hits.push("a1");
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("alpha"),
+            EventPriority::Normal,
+            |e: &mut PingEvent, _| {
                 e.hits.push("a2");
-            });
-        host.event_bus_mut()
-            .subscribe("beta", EventPriority::High, |e: &mut PingEvent, _| {
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("beta"),
+            EventPriority::High,
+            |e: &mut PingEvent, _| {
                 e.hits.push("b1");
-            });
+            },
+        );
 
         assert!(host.event_bus_mut().unsubscribe(id_a1));
         assert!(!host.event_bus_mut().unsubscribe(id_a1));
@@ -364,12 +420,46 @@ mod tests {
         dispatch_event(&mut host, &mut first)?;
         assert_eq!(first.hits, vec!["a2", "b1"]);
 
-        assert_eq!(host.event_bus_mut().unsubscribe_plugin("alpha"), 1);
-        assert_eq!(host.event_bus_mut().unsubscribe_plugin("alpha"), 0);
+        assert_eq!(
+            host.event_bus_mut()
+                .unsubscribe_plugin(EventOwner::new("alpha")),
+            1
+        );
+        assert_eq!(
+            host.event_bus_mut()
+                .unsubscribe_plugin(EventOwner::new("alpha")),
+            0
+        );
 
         let mut second = PingEvent { hits: Vec::new() };
         dispatch_event(&mut host, &mut second)?;
         assert_eq!(second.hits, vec!["b1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unsubscribe_plugin_only_removes_its_own_owner() -> SdkResult<()> {
+        struct PingEvent;
+
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe(
+            EventOwner::new("alpha"),
+            EventPriority::Normal,
+            |_e: &mut PingEvent, _| {},
+        );
+
+        assert_eq!(
+            host.event_bus_mut()
+                .unsubscribe_plugin(EventOwner::new("beta")),
+            0
+        );
+        assert_eq!(host.event_bus().listener_count_for::<PingEvent>(), 1);
+        assert_eq!(
+            host.event_bus_mut()
+                .unsubscribe_plugin(EventOwner::new("alpha")),
+            1
+        );
+        assert_eq!(host.event_bus().listener_count_for::<PingEvent>(), 0);
         Ok(())
     }
 
@@ -384,7 +474,7 @@ mod tests {
         {
             let trace = Arc::clone(&trace);
             host.event_bus_mut().subscribe(
-                "p",
+                EventOwner::new("p"),
                 EventPriority::Lowest,
                 move |_e: &mut EventA, ctx| {
                     if let Ok(mut log) = trace.lock() {
@@ -399,7 +489,7 @@ mod tests {
         {
             let trace = Arc::clone(&trace);
             host.event_bus_mut().subscribe(
-                "p",
+                EventOwner::new("p"),
                 EventPriority::Monitor,
                 move |_e: &mut EventA, _| {
                     if let Ok(mut log) = trace.lock() {
@@ -411,7 +501,7 @@ mod tests {
         {
             let trace = Arc::clone(&trace);
             host.event_bus_mut().subscribe(
-                "p",
+                EventOwner::new("p"),
                 EventPriority::Lowest,
                 move |_e: &mut EventB, _| {
                     if let Ok(mut log) = trace.lock() {
@@ -423,7 +513,7 @@ mod tests {
         {
             let trace = Arc::clone(&trace);
             host.event_bus_mut().subscribe(
-                "p",
+                EventOwner::new("p"),
                 EventPriority::Monitor,
                 move |_e: &mut EventB, _| {
                     if let Ok(mut log) = trace.lock() {
@@ -458,11 +548,14 @@ mod tests {
         }
 
         let mut host = LiveServerHost::new();
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::Normal, |e: &mut LoopEvent, ctx| {
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::Normal,
+            |e: &mut LoopEvent, ctx| {
                 e.count += 1;
                 let _ = dispatch_event(ctx, e);
-            });
+            },
+        );
 
         let mut event = LoopEvent { count: 0 };
         let res = dispatch_event(&mut host, &mut event);
@@ -502,18 +595,21 @@ mod tests {
 
         let mut host = LiveServerHost::new();
         host.event_bus_mut().subscribe(
-            "p",
+            EventOwner::new("p"),
             EventPriority::Normal,
             |e: &mut ChildExplosionDamage, _| {
                 e.damage += 4.0;
                 e.radius = 5.0;
             },
         );
-        host.event_bus_mut()
-            .subscribe("p", EventPriority::Normal, |e: &mut ParentDamage, _| {
+        host.event_bus_mut().subscribe(
+            EventOwner::new("p"),
+            EventPriority::Normal,
+            |e: &mut ParentDamage, _| {
                 e.damage *= 2.0;
                 e.cancelled = true;
-            });
+            },
+        );
 
         let mut event = ChildExplosionDamage {
             damage: 6.0,

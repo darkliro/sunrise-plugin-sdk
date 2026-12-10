@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::SdkResult;
-use crate::plugin::ServiceRegistry;
+use crate::plugin::{ServiceOwner, ServiceRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -159,6 +159,12 @@ impl BootstrapContext {
         &mut self.services
     }
 
+    /// Registers `service` under this bootstrap's plugin name.
+    pub fn register_service<T: Send + Sync + 'static>(&mut self, service: Arc<T>) -> SdkResult<()> {
+        self.services
+            .register(ServiceOwner::new(&self.plugin_name), service)
+    }
+
     pub fn into_services(self) -> ServiceRegistry {
         self.services
     }
@@ -248,7 +254,7 @@ mod tests {
     impl PluginBootstrap for TestBootstrap {
         fn bootstrap(&mut self, ctx: &mut BootstrapContext) -> SdkResult<()> {
             ctx.log(LogLevel::Info, "bootstrapping");
-            ctx.services_mut().register::<u32>(Arc::new(42));
+            ctx.register_service::<u32>(Arc::new(42))?;
             self.ran = true;
             Ok(())
         }

@@ -234,22 +234,21 @@ mod tests {
     #[test]
     fn event_bus_mutates_redstone_and_sign_events() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe::<BlockRedstoneEvent>(
+        host.subscribe::<BlockRedstoneEvent>(
             "redstone-boost",
             EventPriority::Normal,
             |event, _| {
                 event.new_current = 15;
             },
         );
-        host.event_bus_mut()
-            .subscribe_cancellable::<SignChangeEvent>(
-                "sign-format",
-                EventPriority::Normal,
-                true,
-                |event, _| {
-                    event.lines[0] = Component::text("[Shop]");
-                },
-            );
+        host.subscribe_cancellable::<SignChangeEvent>(
+            "sign-format",
+            EventPriority::Normal,
+            true,
+            |event, _| {
+                event.lines[0] = Component::text("[Shop]");
+            },
+        );
 
         let world = WorldId::new("world")?;
         let mut redstone = BlockRedstoneEvent {
@@ -286,44 +285,40 @@ mod tests {
         let final_handler_ran = Arc::new(AtomicBool::new(false));
         let final_flag = Arc::clone(&final_handler_ran);
 
-        host.event_bus_mut()
-            .subscribe_cancellable::<BlockBreakEvent>(
-                "region-protect",
-                EventPriority::Low,
-                false,
-                |event, _| {
-                    event.set_cancelled(true);
-                },
-            );
-        host.event_bus_mut()
-            .subscribe_cancellable::<BlockBreakEvent>(
-                "drops-modifier",
-                EventPriority::Normal,
-                true,
-                move |event, _| {
-                    skipped_flag.store(true, Ordering::SeqCst);
-                    event.drop_items = false;
-                },
-            );
-        host.event_bus_mut()
-            .subscribe_cancellable::<BlockBreakEvent>(
-                "admin-bypass",
-                EventPriority::High,
-                false,
-                |event, _| {
-                    event.set_cancelled(false);
-                    event.exp_to_drop = 10;
-                },
-            );
-        host.event_bus_mut()
-            .subscribe_cancellable::<BlockBreakEvent>(
-                "post-uncancel",
-                EventPriority::Highest,
-                true,
-                move |_event, _| {
-                    final_flag.store(true, Ordering::SeqCst);
-                },
-            );
+        host.subscribe_cancellable::<BlockBreakEvent>(
+            "region-protect",
+            EventPriority::Low,
+            false,
+            |event, _| {
+                event.set_cancelled(true);
+            },
+        );
+        host.subscribe_cancellable::<BlockBreakEvent>(
+            "drops-modifier",
+            EventPriority::Normal,
+            true,
+            move |event, _| {
+                skipped_flag.store(true, Ordering::SeqCst);
+                event.drop_items = false;
+            },
+        );
+        host.subscribe_cancellable::<BlockBreakEvent>(
+            "admin-bypass",
+            EventPriority::High,
+            false,
+            |event, _| {
+                event.set_cancelled(false);
+                event.exp_to_drop = 10;
+            },
+        );
+        host.subscribe_cancellable::<BlockBreakEvent>(
+            "post-uncancel",
+            EventPriority::Highest,
+            true,
+            move |_event, _| {
+                final_flag.store(true, Ordering::SeqCst);
+            },
+        );
 
         let mut event = BlockBreakEvent {
             pos: BlockPos::new(10, 64, -5),

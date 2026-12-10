@@ -16,7 +16,7 @@ impl Plugin for JoinWelcomePlugin {
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         let spawn = self.spawn.clone();
-        let plugin_name = self.meta.name.clone();
+        let folia = ctx.folia_handle();
         ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |ev, server| {
             let player_id = ev.player;
             let spawn = spawn.clone();
@@ -30,9 +30,8 @@ impl Plugin for JoinWelcomePlugin {
                     10,
                 ));
             });
-            let _ = server.global_scheduler_mut().run_delayed(
-                &plugin_name,
-                3,
+            folia.submit(
+                FoliaTaskTarget::Global,
                 Box::new(move |delayed_ctx| {
                     delayed_ctx.with_player(player_id, &mut |player| {
                         player.set_exp_level(5);
@@ -179,7 +178,7 @@ fn real_plugin_1_join_welcome_teleports_titles_and_schedules_folia_task() -> Sdk
     assert_eq!(player.sent_titles()[0].title.to_plain_text(), "Welcome");
     assert_eq!(player.exp_level(), 0);
 
-    host.advance_folia(3);
+    host.advance_folia(1);
 
     let player = host
         .server()

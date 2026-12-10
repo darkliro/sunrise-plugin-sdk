@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn vehicle_and_hanging_events_dispatch_and_cancel() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -383,7 +383,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -391,7 +391,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -399,7 +399,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -407,7 +407,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn enchant_and_raid_events_dispatch_and_cancel() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -465,7 +465,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,
@@ -473,7 +473,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "m",
             EventPriority::Normal,
             false,

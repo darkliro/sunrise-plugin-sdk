@@ -241,17 +241,16 @@ mod tests {
         });
 
         let mut host = LiveServerHost::new();
-        host.event_bus_mut()
-            .subscribe_cancellable::<InventoryClickEvent>(
-                "shop-lock",
-                EventPriority::High,
-                false,
-                |event, _| {
-                    if event.inventory_kind == InventoryKind::Merchant {
-                        event.set_cancelled(true);
-                    }
-                },
-            );
+        host.subscribe_cancellable::<InventoryClickEvent>(
+            "shop-lock",
+            EventPriority::High,
+            false,
+            |event, _| {
+                if event.inventory_kind == InventoryKind::Merchant {
+                    event.set_cancelled(true);
+                }
+            },
+        );
         let mut click = InventoryClickEvent {
             player,
             inventory_id: InventoryId(10),

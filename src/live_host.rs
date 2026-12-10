@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Duration;
 
@@ -7,23 +8,23 @@ use crate::component::Component;
 use crate::config::ConfigStore;
 use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
-use crate::event::EventBus;
+use crate::event::{Cancellable, EventBus, EventOwner, EventPriority, SubscriptionId};
 use crate::feedback::{BossBar, FeedbackSink, Particle, RecordingFeedbackSink, Sound, Title};
 use crate::folia::{
-    AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaSchedulerHandle,
-    FoliaTaskHandle, FoliaTaskId, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
-    TestFoliaScheduler, TickTaskCallback,
+    AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner,
+    FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId, GlobalRegionScheduler, OnceTask,
+    RegionScheduler, RepeatingTask, TestFoliaScheduler, TickTaskCallback,
 };
 use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::lifecycle::{LifecycleEventManager, PluginLogger};
 use crate::manager::PluginManager;
 use crate::permission::PermissionProvider;
 use crate::player::{OfflinePlayer, Player};
-use crate::plugin::ServiceRegistry;
+use crate::plugin::{ServiceOwner, ServiceRegistry};
 use crate::recipe::RecipeRegistry;
 use crate::scoreboard::Scoreboard;
 use crate::server::{
-    CommandHost, DynScheduler, MAX_DISPATCH_DEPTH, MockServer, Server, ServerContext,
+    CommandHost, DynScheduler, MAX_DISPATCH_DEPTH, MockServer, PluginHost, Server, ServerContext,
 };
 use crate::spatial::{ChunkPos, Location};
 use crate::world::World;
@@ -237,6 +238,41 @@ impl LiveServerHost {
         self.runtime.event_bus_mut()
     }
 
+    /// Host-side owner minting for direct bus access; plugins get tokens from their context.
+    pub fn event_owner<'a>(&self, plugin: &'a str) -> EventOwner<'a> {
+        EventOwner::new(plugin)
+    }
+
+    pub fn service_owner<'a>(&self, plugin: &'a str) -> ServiceOwner<'a> {
+        ServiceOwner::new(plugin)
+    }
+
+    pub fn folia_owner<'a>(&self, plugin: &'a str) -> FoliaOwner<'a> {
+        FoliaOwner::new(plugin)
+    }
+
+    pub fn subscribe<E: 'static>(
+        &mut self,
+        plugin: &str,
+        priority: EventPriority,
+        handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let owner = EventOwner::new(plugin);
+        self.event_bus_mut().subscribe(owner, priority, handler)
+    }
+
+    pub fn subscribe_cancellable<E: Cancellable + 'static>(
+        &mut self,
+        plugin: &str,
+        priority: EventPriority,
+        ignore_cancelled: bool,
+        handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let owner = EventOwner::new(plugin);
+        self.event_bus_mut()
+            .subscribe_cancellable(owner, priority, ignore_cancelled, handler)
+    }
+
     pub fn folia(&self) -> &TestFoliaScheduler {
         self.runtime.folia()
     }
@@ -322,15 +358,15 @@ impl LiveServerHost {
         self.runtime.folia.begin_batch(&submitted);
         let (now, retired, due_tasks) = self.runtime.folia.drain_due_tick_tasks();
 
-        for cb in retired {
-            cb(self);
+        for entry in retired {
+            let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(self)));
         }
 
         for (id, mut task) in due_tasks {
             if self.runtime.folia.is_retired_target(task.target()) {
                 self.runtime.folia.clear_task(id);
                 if let Some(cb) = TestFoliaScheduler::take_retired_callback(task) {
-                    cb(self);
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb(self)));
                 }
                 continue;
             }
@@ -340,16 +376,21 @@ impl LiveServerHost {
             }
             match task.callback {
                 TickTaskCallback::Once(cb) => {
-                    cb(self);
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb(self)));
                     self.runtime.folia.finish_once_task(id);
                 }
                 TickTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
-                    cb(self, &mut handle);
-                    task.callback = TickTaskCallback::Repeating(cb);
-                    self.runtime
-                        .folia
-                        .finish_tick_task(id, task, now, handle.is_cancelled());
+                    let panicked =
+                        catch_unwind(AssertUnwindSafe(|| cb(self, &mut handle))).is_err();
+                    if panicked {
+                        self.runtime.folia.clear_task(id);
+                    } else {
+                        task.callback = TickTaskCallback::Repeating(cb);
+                        self.runtime
+                            .folia
+                            .finish_tick_task(id, task, now, handle.is_cancelled());
+                    }
                 }
             }
         }
@@ -365,7 +406,7 @@ impl LiveServerHost {
                 continue;
             }
             self.runtime.folia.begin_submitted(id);
-            task.run(self);
+            let _ = catch_unwind(AssertUnwindSafe(|| task.run(self)));
             self.runtime.folia.finish_once_task(id);
         }
 
@@ -437,14 +478,19 @@ impl FeedbackSink for LiveServerHost {
 }
 
 impl GlobalRegionScheduler for LiveServerHost {
-    fn run(&mut self, plugin: &str, task: OnceTask) -> SdkResult<FoliaTaskId> {
-        <TestFoliaScheduler as GlobalRegionScheduler>::run(&mut self.runtime.folia, plugin, task)
+    fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId> {
+        <TestFoliaScheduler as GlobalRegionScheduler>::run(&mut self.runtime.folia, owner, task)
     }
 
-    fn run_delayed(&mut self, plugin: &str, delay: u64, task: OnceTask) -> SdkResult<FoliaTaskId> {
+    fn run_delayed(
+        &mut self,
+        owner: FoliaOwner<'_>,
+        delay: u64,
+        task: OnceTask,
+    ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as GlobalRegionScheduler>::run_delayed(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             delay,
             task,
         )
@@ -452,43 +498,36 @@ impl GlobalRegionScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         delay: u64,
         period: u64,
         task: RepeatingTask,
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as GlobalRegionScheduler>::run_at_fixed_rate(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             delay,
             period,
             task,
         )
     }
 
-    fn cancel(&mut self, id: FoliaTaskId) -> SdkResult<()> {
-        <TestFoliaScheduler as GlobalRegionScheduler>::cancel(&mut self.runtime.folia, id)
-    }
-
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        <TestFoliaScheduler as GlobalRegionScheduler>::cancel_plugin(
-            &mut self.runtime.folia,
-            plugin,
-        )
+    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+        <TestFoliaScheduler as GlobalRegionScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
 
 impl RegionScheduler for LiveServerHost {
     fn run(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         world: WorldId,
         chunk: ChunkPos,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as RegionScheduler>::run(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             world,
             chunk,
             task,
@@ -497,7 +536,7 @@ impl RegionScheduler for LiveServerHost {
 
     fn run_delayed(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -505,7 +544,7 @@ impl RegionScheduler for LiveServerHost {
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as RegionScheduler>::run_delayed(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             world,
             chunk,
             delay,
@@ -515,7 +554,7 @@ impl RegionScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -524,7 +563,7 @@ impl RegionScheduler for LiveServerHost {
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as RegionScheduler>::run_at_fixed_rate(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             world,
             chunk,
             delay,
@@ -533,26 +572,22 @@ impl RegionScheduler for LiveServerHost {
         )
     }
 
-    fn cancel(&mut self, id: FoliaTaskId) -> SdkResult<()> {
-        <TestFoliaScheduler as RegionScheduler>::cancel(&mut self.runtime.folia, id)
-    }
-
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        <TestFoliaScheduler as RegionScheduler>::cancel_plugin(&mut self.runtime.folia, plugin)
+    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+        <TestFoliaScheduler as RegionScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
 
 impl EntityScheduler for LiveServerHost {
     fn run(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         entity: EntityId,
         task: OnceTask,
         retired: Option<OnceTask>,
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as EntityScheduler>::run(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             entity,
             task,
             retired,
@@ -561,7 +596,7 @@ impl EntityScheduler for LiveServerHost {
 
     fn run_delayed(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         entity: EntityId,
         delay: u64,
         task: OnceTask,
@@ -569,7 +604,7 @@ impl EntityScheduler for LiveServerHost {
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as EntityScheduler>::run_delayed(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             entity,
             delay,
             task,
@@ -579,7 +614,7 @@ impl EntityScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         entity: EntityId,
         delay: u64,
         period: u64,
@@ -588,7 +623,7 @@ impl EntityScheduler for LiveServerHost {
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as EntityScheduler>::run_at_fixed_rate(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             entity,
             delay,
             period,
@@ -597,29 +632,25 @@ impl EntityScheduler for LiveServerHost {
         )
     }
 
-    fn cancel(&mut self, id: FoliaTaskId) -> SdkResult<()> {
-        <TestFoliaScheduler as EntityScheduler>::cancel(&mut self.runtime.folia, id)
-    }
-
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        <TestFoliaScheduler as EntityScheduler>::cancel_plugin(&mut self.runtime.folia, plugin)
+    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+        <TestFoliaScheduler as EntityScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
 
 impl AsyncScheduler for LiveServerHost {
-    fn run_now(&mut self, plugin: &str, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
-        <TestFoliaScheduler as AsyncScheduler>::run_now(&mut self.runtime.folia, plugin, task)
+    fn run_now(&mut self, owner: FoliaOwner<'_>, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
+        <TestFoliaScheduler as AsyncScheduler>::run_now(&mut self.runtime.folia, owner, task)
     }
 
     fn run_delayed(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         delay: Duration,
         task: AsyncOnceTask,
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as AsyncScheduler>::run_delayed(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             delay,
             task,
         )
@@ -627,26 +658,28 @@ impl AsyncScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         delay: Duration,
         period: Duration,
         task: AsyncRepeatingTask,
     ) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as AsyncScheduler>::run_at_fixed_rate(
             &mut self.runtime.folia,
-            plugin,
+            owner,
             delay,
             period,
             task,
         )
     }
 
-    fn cancel(&mut self, id: FoliaTaskId) -> SdkResult<()> {
-        <TestFoliaScheduler as AsyncScheduler>::cancel(&mut self.runtime.folia, id)
+    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+        <TestFoliaScheduler as AsyncScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
+}
 
+impl FoliaHost for LiveServerHost {
     fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        <TestFoliaScheduler as AsyncScheduler>::cancel_plugin(&mut self.runtime.folia, plugin)
+        self.runtime.folia.cancel_all_for_plugin(plugin)
     }
 }
 
@@ -657,6 +690,8 @@ impl CommandHost for LiveServerHost {
         self.runtime.commands_mut()
     }
 }
+
+impl PluginHost for LiveServerHost {}
 
 impl ServerContext for LiveServerHost {
     fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
@@ -853,15 +888,14 @@ mod tests {
         }
 
         let mut host = LiveServerHost::new();
-        host.event_bus_mut()
-            .subscribe("demo", EventPriority::Normal, |e: &mut Ping, ctx| {
-                e.count += 1;
-                ctx.broadcast(&Component::text("pong"));
-            });
+        host.subscribe("demo", EventPriority::Normal, |e: &mut Ping, ctx| {
+            e.count += 1;
+            ctx.broadcast(&Component::text("pong"));
+        });
 
         GlobalRegionScheduler::run(
             &mut host,
-            "demo",
+            FoliaOwner::new("demo"),
             Box::new(|ctx| {
                 let mut ping = Ping { count: 0 };
                 let _ = dispatch_event(ctx, &mut ping);
@@ -965,7 +999,7 @@ mod tests {
         let counted = Arc::clone(&hits);
         EntityScheduler::run_at_fixed_rate(
             &mut host,
-            "demo",
+            FoliaOwner::new("demo"),
             entity,
             1,
             1,

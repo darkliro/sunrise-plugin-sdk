@@ -936,7 +936,7 @@ mod tests {
     fn retire_one_world_entity_and_tick(retired_world: &str) -> SdkResult<(u32, u32)> {
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        use crate::folia::EntityScheduler;
+        use crate::folia::{EntityScheduler, FoliaOwner};
         use crate::live_host::LiveServerHost;
         use crate::server::Server;
 
@@ -975,7 +975,7 @@ mod tests {
             let counted = Arc::clone(hits);
             EntityScheduler::run_at_fixed_rate(
                 &mut host,
-                "demo",
+                FoliaOwner::new("demo"),
                 entity,
                 1,
                 1,
@@ -1044,7 +1044,7 @@ mod tests {
     fn attaching_worlds_renumbers_preadded_entities_and_keeps_their_tasks_apart() -> SdkResult<()> {
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        use crate::folia::EntityScheduler;
+        use crate::folia::{EntityScheduler, FoliaOwner};
         use crate::live_host::LiveServerHost;
         use crate::server::Server;
 
@@ -1066,7 +1066,7 @@ mod tests {
             let counted = Arc::clone(hits);
             EntityScheduler::run_at_fixed_rate(
                 &mut host,
-                "demo",
+                FoliaOwner::new("demo"),
                 entity,
                 1,
                 1,

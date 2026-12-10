@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn server_lifecycle_and_ping_events() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe(
+        host.subscribe(
             "s",
             EventPriority::Normal,
             |e: &mut ServerListPingEvent, _| {
@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn cancellable_server_events_and_tab_complete_mutation() {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "s",
             EventPriority::Normal,
             false,
@@ -206,7 +206,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "s",
             EventPriority::Normal,
             false,
@@ -215,7 +215,7 @@ mod tests {
                 e.set_cancelled(true);
             },
         );
-        host.event_bus_mut().subscribe_cancellable(
+        host.subscribe_cancellable(
             "s",
             EventPriority::Normal,
             false,

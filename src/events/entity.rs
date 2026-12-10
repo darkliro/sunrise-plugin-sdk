@@ -432,17 +432,16 @@ mod tests {
         });
 
         let mut host = LiveServerHost::new();
-        host.event_bus_mut()
-            .subscribe_cancellable::<FoodLevelChangeEvent>(
-                "hunger-guard",
-                EventPriority::Normal,
-                false,
-                |event, _| {
-                    if event.food_level < 10 {
-                        event.set_cancelled(true);
-                    }
-                },
-            );
+        host.subscribe_cancellable::<FoodLevelChangeEvent>(
+            "hunger-guard",
+            EventPriority::Normal,
+            false,
+            |event, _| {
+                if event.food_level < 10 {
+                    event.set_cancelled(true);
+                }
+            },
+        );
         let mut food_event = FoodLevelChangeEvent {
             entity_id: EntityId(1),
             food_level: 8,
@@ -457,7 +456,7 @@ mod tests {
     #[test]
     fn damage_sub_events_dispatch_and_sync_parent_both_ways() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
-        host.event_bus_mut().subscribe::<EntityDamageByEntityEvent>(
+        host.subscribe::<EntityDamageByEntityEvent>(
             "child-listener",
             EventPriority::Normal,
             |ev, _| {
@@ -465,15 +464,11 @@ mod tests {
                 ev.final_damage += 2.0;
             },
         );
-        host.event_bus_mut().subscribe::<EntityDamageEvent>(
-            "parent-listener",
-            EventPriority::Normal,
-            |ev, _| {
-                ev.damage *= 2.0;
-                ev.final_damage += 1.0;
-                ev.cancelled = true;
-            },
-        );
+        host.subscribe::<EntityDamageEvent>("parent-listener", EventPriority::Normal, |ev, _| {
+            ev.damage *= 2.0;
+            ev.final_damage += 1.0;
+            ev.cancelled = true;
+        });
 
         let source = DamageSource::new(
             NamespacedKey::new("minecraft", "player_attack")?,

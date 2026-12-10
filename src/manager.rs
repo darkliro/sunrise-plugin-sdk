@@ -1,15 +1,18 @@
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
-use crate::event::{Cancellable, EventPriority, SubscriptionId, dispatch_event};
-use crate::folia::FoliaSchedulerHandle;
+use crate::event::{Cancellable, EventOwner, EventPriority, SubscriptionId, dispatch_event};
+use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
-use crate::plugin::PluginMeta;
-use crate::server::{CommandHost, ServerContext};
+use crate::plugin::{PluginMeta, ServiceOwner};
+use crate::server::{PluginHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginState {
@@ -73,6 +76,24 @@ impl<'a> PluginContext<'a> {
         self.server.folia_handle().owned_by(self.plugin_name)
     }
 
+    pub fn event_owner(&self) -> EventOwner<'a> {
+        EventOwner::new(self.plugin_name)
+    }
+
+    pub fn service_owner(&self) -> ServiceOwner<'a> {
+        ServiceOwner::new(self.plugin_name)
+    }
+
+    pub fn folia_owner(&self) -> FoliaOwner<'a> {
+        FoliaOwner::new(self.plugin_name)
+    }
+
+    /// Registers `service` owned by this plugin.
+    pub fn register_service<T: Send + Sync + 'static>(&mut self, service: Arc<T>) -> SdkResult<()> {
+        let owner = ServiceOwner::new(self.plugin_name);
+        self.server.services_mut().register(owner, service)
+    }
+
     /// Owner-bound registration; there is deliberately no way to remove or replace another plugin's commands.
     pub fn register_command(
         &mut self,
@@ -99,9 +120,10 @@ impl<'a> PluginContext<'a> {
         priority: EventPriority,
         handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
     ) -> SubscriptionId {
+        let owner = EventOwner::new(self.plugin_name);
         self.server
             .event_bus_mut()
-            .subscribe(self.plugin_name, priority, handler)
+            .subscribe(owner, priority, handler)
     }
 
     pub fn subscribe_cancellable<E: Cancellable + 'static>(
@@ -110,8 +132,9 @@ impl<'a> PluginContext<'a> {
         ignore_cancelled: bool,
         handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
     ) -> SubscriptionId {
+        let owner = EventOwner::new(self.plugin_name);
         self.server.event_bus_mut().subscribe_cancellable(
-            self.plugin_name,
+            owner,
             priority,
             ignore_cancelled,
             handler,
@@ -146,6 +169,21 @@ pub trait Plugin: Send {
 struct PluginEntry {
     plugin: Box<dyn Plugin>,
     state: PluginState,
+}
+
+struct LoadPlan {
+    order: Vec<String>,
+    failures: BTreeMap<String, String>,
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
 }
 
 #[derive(Default)]
@@ -256,58 +294,97 @@ impl PluginManager {
         }
     }
 
-    pub fn enable_all(&mut self, server: &mut dyn ServerContext) -> SdkResult<Vec<String>> {
-        let order = self.resolve_load_order()?;
-        let mut enabled = Vec::with_capacity(order.len());
+    /// Enables every plugin whose dependencies resolved, isolating failures instead of aborting.
+    pub fn enable_all(&mut self, server: &mut dyn PluginHost) -> SdkResult<Vec<String>> {
+        let plan = self.build_load_plan();
+        for (name, reason) in &plan.failures {
+            self.set_failed(name, reason.clone());
+        }
+        let mut failed = plan.failures;
+        let mut enabled = Vec::with_capacity(plan.order.len());
 
-        for name in order {
-            let Some(entry) = self.entries.get_mut(&name) else {
+        for name in plan.order {
+            if let Some(reason) = failed.get(&name).cloned() {
+                self.set_failed(&name, reason);
                 continue;
-            };
-
-            {
-                let mut ctx = PluginContext::new(server, &name);
-                if let Err(err) = entry.plugin.on_load(&mut ctx) {
-                    entry.state = PluginState::Failed(err.to_string());
-                    return Err(err);
-                }
             }
-            entry.state = PluginState::Loaded;
-
-            {
-                let mut ctx = PluginContext::new(server, &name);
-                if let Err(err) = entry.plugin.on_enable(&mut ctx) {
-                    entry.state = PluginState::Failed(err.to_string());
-                    return Err(err);
-                }
+            if let Some(dep) = self.depends_on_failed(&name, &failed) {
+                let reason = format!("dependency '{dep}' failed");
+                failed.insert(name.clone(), reason.clone());
+                self.set_failed(&name, reason);
+                continue;
             }
-            entry.state = PluginState::Enabled;
-            self.enable_order.push(name.clone());
+            if let Err(err) = self.enable_entry(&name, server) {
+                let reason = err.to_string();
+                Self::cleanup_plugin(server, &name);
+                failed.insert(name.clone(), reason.clone());
+                self.set_failed(&name, reason);
+                continue;
+            }
             enabled.push(name);
         }
 
         Ok(enabled)
     }
 
-    pub fn disable_plugin(&mut self, name: &str, server: &mut dyn CommandHost) -> SdkResult<()> {
+    /// Enables one plugin after its dependencies are enabled; a failure rolls back its registrations.
+    pub fn enable_plugin(&mut self, name: &str, server: &mut dyn PluginHost) -> SdkResult<()> {
+        if !self.entries.contains_key(name) {
+            return Err(SdkError::PluginError(format!("plugin not found: {name}")));
+        }
+        if self.state(name) == Some(&PluginState::Enabled) {
+            return Ok(());
+        }
+        let plan = self.build_load_plan();
+        if let Some(reason) = plan.failures.get(name).cloned() {
+            self.set_failed(name, reason.clone());
+            return Err(SdkError::PluginError(reason));
+        }
+
+        let depends: Vec<String> = self
+            .entries
+            .get(name)
+            .map(|entry| entry.plugin.depends().to_vec())
+            .unwrap_or_default();
+        for dep in depends {
+            if self.state(&dep) != Some(&PluginState::Enabled) {
+                let reason = format!("dependency '{dep}' is not enabled");
+                self.set_failed(name, reason.clone());
+                return Err(SdkError::PluginError(reason));
+            }
+        }
+
+        if let Err(err) = self.enable_entry(name, server) {
+            let reason = err.to_string();
+            Self::cleanup_plugin(server, name);
+            self.set_failed(name, reason);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn disable_plugin(&mut self, name: &str, server: &mut dyn PluginHost) -> SdkResult<()> {
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(SdkError::PluginError(format!("plugin not found: {name}")));
         };
 
         let result = {
             let mut ctx = PluginContext::new(server, name);
-            entry.plugin.on_disable(&mut ctx)
+            catch_unwind(AssertUnwindSafe(|| entry.plugin.on_disable(&mut ctx)))
         };
-        server.event_bus_mut().unsubscribe_plugin(name);
-        server.scheduler_mut().cancel_plugin(name);
-        server.global_scheduler_mut().cancel_plugin(name);
-        server.region_scheduler_mut().cancel_plugin(name);
-        server.entity_scheduler_mut().cancel_plugin(name);
-        server.async_scheduler_mut().cancel_plugin(name);
-        server.commands_mut().unregister_plugin(name);
+        Self::cleanup_plugin(server, name);
         self.enable_order.retain(|n| n != name);
 
-        match result {
+        let outcome = match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(payload) => Err(SdkError::PluginError(format!(
+                "plugin '{name}' panicked in on_disable: {}",
+                panic_message(payload)
+            ))),
+        };
+
+        match outcome {
             Ok(()) => {
                 entry.state = PluginState::Disabled;
                 Ok(())
@@ -319,7 +396,7 @@ impl PluginManager {
         }
     }
 
-    pub fn disable_all(&mut self, server: &mut dyn CommandHost) -> SdkResult<()> {
+    pub fn disable_all(&mut self, server: &mut dyn PluginHost) -> SdkResult<()> {
         let to_disable: Vec<String> = self.enable_order.iter().rev().cloned().collect();
         let mut first_err: Option<SdkError> = None;
 
@@ -336,6 +413,165 @@ impl PluginManager {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    fn enable_entry(&mut self, name: &str, server: &mut dyn PluginHost) -> SdkResult<()> {
+        let Some(entry) = self.entries.get_mut(name) else {
+            return Err(SdkError::PluginError(format!("plugin not found: {name}")));
+        };
+
+        let load = {
+            let mut ctx = PluginContext::new(server, name);
+            catch_unwind(AssertUnwindSafe(|| entry.plugin.on_load(&mut ctx)))
+        };
+        match load {
+            Ok(Ok(())) => entry.state = PluginState::Loaded,
+            Ok(Err(err)) => return Err(err),
+            Err(payload) => {
+                return Err(SdkError::PluginError(format!(
+                    "plugin '{name}' panicked in on_load: {}",
+                    panic_message(payload)
+                )));
+            }
+        }
+
+        let enable = {
+            let mut ctx = PluginContext::new(server, name);
+            catch_unwind(AssertUnwindSafe(|| entry.plugin.on_enable(&mut ctx)))
+        };
+        match enable {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(payload) => {
+                return Err(SdkError::PluginError(format!(
+                    "plugin '{name}' panicked in on_enable: {}",
+                    panic_message(payload)
+                )));
+            }
+        }
+
+        entry.state = PluginState::Enabled;
+        self.enable_order.push(name.to_owned());
+        Ok(())
+    }
+
+    fn cleanup_plugin(server: &mut dyn PluginHost, name: &str) {
+        server
+            .event_bus_mut()
+            .unsubscribe_plugin(EventOwner::new(name));
+        server.services_mut().unregister_plugin(name);
+        server.scheduler_mut().cancel_plugin(name);
+        FoliaHost::cancel_plugin(server, name);
+        server.commands_mut().unregister_plugin(name);
+    }
+
+    fn set_failed(&mut self, name: &str, reason: String) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            entry.state = PluginState::Failed(reason);
+        }
+    }
+
+    fn depends_on_failed(&self, name: &str, failed: &BTreeMap<String, String>) -> Option<String> {
+        self.entries.get(name).and_then(|entry| {
+            entry
+                .plugin
+                .depends()
+                .iter()
+                .find(|dep| failed.contains_key(dep.as_str()))
+                .cloned()
+        })
+    }
+
+    fn build_load_plan(&self) -> LoadPlan {
+        let mut failures = BTreeMap::new();
+        for (name, entry) in &self.entries {
+            for dep in entry.plugin.depends() {
+                if !self.entries.contains_key(dep.as_str()) {
+                    failures.insert(name.clone(), format!("depends on missing plugin '{dep}'"));
+                }
+            }
+        }
+
+        loop {
+            let mut changed = false;
+            for (name, entry) in &self.entries {
+                if failures.contains_key(name) {
+                    continue;
+                }
+                if let Some(dep) = entry
+                    .plugin
+                    .depends()
+                    .iter()
+                    .find(|dep| failures.contains_key(dep.as_str()))
+                {
+                    failures.insert(name.clone(), format!("dependency '{dep}' failed"));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for name in self.entries.keys() {
+            if failures.contains_key(name) {
+                continue;
+            }
+            in_degree.insert(name.as_str(), 0);
+            dependents.insert(name.as_str(), Vec::new());
+        }
+        for (name, entry) in &self.entries {
+            if failures.contains_key(name) {
+                continue;
+            }
+            let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
+            for dep in entry.plugin.depends() {
+                if failures.contains_key(dep.as_str()) || !seen_deps.insert(dep.as_str()) {
+                    continue;
+                }
+                if let Some(list) = dependents.get_mut(dep.as_str()) {
+                    list.push(name.as_str());
+                }
+                if let Some(deg) = in_degree.get_mut(name.as_str()) {
+                    *deg += 1;
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<&str> = in_degree
+            .iter()
+            .filter_map(|(&name, &deg)| (deg == 0).then_some(name))
+            .collect();
+        let mut order = Vec::with_capacity(in_degree.len());
+        while !ready.is_empty() {
+            let current = self.pick_ready(&ready);
+            ready.remove(current);
+            order.push(current.to_string());
+            if let Some(children) = dependents.get(current) {
+                for &child in children {
+                    if let Some(deg) = in_degree.get_mut(child) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.insert(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        if order.len() < in_degree.len() {
+            for (name, degree) in &in_degree {
+                if *degree > 0 {
+                    failures
+                        .entry((*name).to_string())
+                        .or_insert_with(|| "dependency cycle detected".to_owned());
+                }
+            }
+        }
+
+        LoadPlan { order, failures }
     }
 
     pub fn state(&self, name: &str) -> Option<&PluginState> {
@@ -427,12 +663,13 @@ mod tests {
             }
             if self.register_hooks {
                 let name = ctx.plugin_name().to_string();
+                let owner = ctx.folia_owner();
                 ctx.subscribe(EventPriority::Normal, |e: &mut DemoEvent, _| {
                     e.hits += 1;
                 });
                 ctx.server()
                     .global_scheduler_mut()
-                    .run_delayed(&name, 5, Box::new(|_| {}))?;
+                    .run_delayed(owner, 5, Box::new(|_| {}))?;
                 ctx.register_command(
                     CommandSpec::new(name.as_str()),
                     Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
@@ -475,18 +712,20 @@ mod tests {
         assert_eq!(host.commands().command_count(), 1);
 
         let world = WorldId::new("overworld")?;
-        let global_id = host
-            .global_scheduler_mut()
-            .run_delayed("core", 5, Box::new(|_| {}))?;
+        let global_id = host.global_scheduler_mut().run_delayed(
+            FoliaOwner::new("core"),
+            5,
+            Box::new(|_| {}),
+        )?;
         let region_id = host.region_scheduler_mut().run_delayed(
-            "core",
+            FoliaOwner::new("core"),
             world,
             ChunkPos::new(0, 0),
             5,
             Box::new(|_| {}),
         )?;
         let entity_id = host.entity_scheduler_mut().run_delayed(
-            "core",
+            FoliaOwner::new("core"),
             EntityId::new(9),
             5,
             Box::new(|_| {}),
@@ -494,7 +733,7 @@ mod tests {
         )?;
         let async_id = host
             .async_scheduler_mut()
-            .run_now("core", Box::new(|_scheduler| {}))?;
+            .run_now(FoliaOwner::new("core"), Box::new(|_scheduler| {}))?;
         let scheduler_id =
             host.scheduler_mut()
                 .schedule("core", TaskSchedule::Immediate, Box::new(|_| {}))?;
@@ -680,6 +919,182 @@ mod tests {
         manager.register(Box::new(RecordingPlugin::new("b", &["a"], &[], log)))?;
 
         assert_eq!(manager.resolve_load_order()?, vec!["a", "b"]);
+        Ok(())
+    }
+
+    struct HookPlugin {
+        meta: PluginMeta,
+        depends: Vec<String>,
+        fail_enable: bool,
+        panic_disable: bool,
+    }
+
+    impl HookPlugin {
+        fn new(name: &str, depends: &[&str]) -> Self {
+            Self {
+                meta: PluginMeta::new(name, "1.0.0"),
+                depends: depends.iter().map(|dep| (*dep).to_owned()).collect(),
+                fail_enable: false,
+                panic_disable: false,
+            }
+        }
+
+        fn failing(mut self) -> Self {
+            self.fail_enable = true;
+            self
+        }
+
+        fn panicking_disable(mut self) -> Self {
+            self.panic_disable = true;
+            self
+        }
+    }
+
+    impl Plugin for HookPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn depends(&self) -> &[String] {
+            &self.depends
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            ctx.subscribe::<DemoEvent>(EventPriority::Normal, |_event: &mut DemoEvent, _| {});
+            let owner = ctx.folia_owner();
+            ctx.server()
+                .global_scheduler_mut()
+                .run(owner, Box::new(|_| {}))?;
+            ctx.folia_handle()
+                .submit(crate::folia::FoliaTaskTarget::Global, Box::new(|_| {}));
+            ctx.register_service(Arc::new(7u8))?;
+            ctx.register_command(
+                CommandSpec::new(self.meta.name.as_str()),
+                Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+            )?;
+            if self.fail_enable {
+                return Err(SdkError::PluginError("enable failed".to_owned()));
+            }
+            Ok(())
+        }
+
+        fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            if self.panic_disable {
+                panic!("disable panic");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_enable_failure_cleans_registrations_and_skips_dependents() -> SdkResult<()> {
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(HookPlugin::new("broken", &[]).failing()))?;
+        manager.register(Box::new(HookPlugin::new("child", &["broken"])))?;
+
+        let mut host = LiveServerHost::new();
+        let enabled = manager.enable_all(&mut host)?;
+
+        assert!(enabled.is_empty());
+        assert!(matches!(
+            manager.state("broken"),
+            Some(PluginState::Failed(_))
+        ));
+        assert!(matches!(
+            manager.state("child"),
+            Some(PluginState::Failed(_))
+        ));
+
+        assert_eq!(host.commands().command_count(), 0);
+        assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 0);
+        assert!(host.services().get::<u8>().is_none());
+        assert!(host.folia().folia_handle().is_empty());
+        assert_eq!(host.folia().task_state(crate::folia::FoliaTaskId(1)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn load_cycles_and_missing_dependencies_do_not_abort_boot() -> SdkResult<()> {
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(HookPlugin::new("loop-a", &["loop-b"])))?;
+        manager.register(Box::new(HookPlugin::new("loop-b", &["loop-a"])))?;
+        manager.register(Box::new(HookPlugin::new("orphan", &["missing"])))?;
+        manager.register(Box::new(HookPlugin::new("solo", &[])))?;
+
+        let mut host = LiveServerHost::new();
+        let enabled = manager.enable_all(&mut host)?;
+        assert_eq!(enabled, vec!["solo"]);
+        assert!(matches!(
+            manager.state("loop-a"),
+            Some(PluginState::Failed(_))
+        ));
+        assert!(matches!(
+            manager.state("loop-b"),
+            Some(PluginState::Failed(_))
+        ));
+        assert!(matches!(
+            manager.state("orphan"),
+            Some(PluginState::Failed(_))
+        ));
+        assert_eq!(manager.state("solo"), Some(&PluginState::Enabled));
+        Ok(())
+    }
+
+    #[test]
+    fn panicking_on_disable_still_cleans_every_registration() -> SdkResult<()> {
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(
+            HookPlugin::new("volatile", &[]).panicking_disable(),
+        ))?;
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+
+        assert_eq!(host.commands().command_count(), 1);
+        assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 1);
+        assert!(host.services().get::<u8>().is_some());
+
+        assert!(manager.disable_plugin("volatile", &mut host).is_err());
+        assert_eq!(host.commands().command_count(), 0);
+        assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 0);
+        assert!(host.services().get::<u8>().is_none());
+        assert!(host.folia().folia_handle().is_empty());
+        assert!(matches!(
+            manager.state("volatile"),
+            Some(PluginState::Failed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn enable_plugin_requires_enabled_dependencies() -> SdkResult<()> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(RecordingPlugin::new(
+            "parent",
+            &[],
+            &[],
+            Arc::clone(&log),
+        )))?;
+        manager.register(Box::new(RecordingPlugin::new(
+            "child",
+            &["parent"],
+            &[],
+            log,
+        )))?;
+
+        let mut host = LiveServerHost::new();
+        assert!(matches!(
+            manager.enable_plugin("child", &mut host),
+            Err(SdkError::PluginError(_))
+        ));
+        assert!(matches!(
+            manager.state("child"),
+            Some(PluginState::Failed(_))
+        ));
+
+        manager.enable_plugin("parent", &mut host)?;
+        manager.enable_plugin("child", &mut host)?;
+        assert_eq!(manager.state("child"), Some(&PluginState::Enabled));
         Ok(())
     }
 }

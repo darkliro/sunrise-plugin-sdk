@@ -12,7 +12,8 @@ use crate::error::SdkResult;
 use crate::event::EventBus;
 use crate::feedback::FeedbackSink;
 use crate::folia::{
-    AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, GlobalRegionScheduler, RegionScheduler,
+    AsyncScheduler, EntityScheduler, FoliaHost, FoliaSchedulerHandle, GlobalRegionScheduler,
+    RegionScheduler,
 };
 use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::lifecycle::{PluginLogger, RecordingLogger};
@@ -202,6 +203,9 @@ pub trait ServerContext {
 pub trait CommandHost: ServerContext {
     fn commands_mut(&mut self) -> &mut CommandDispatcher;
 }
+
+/// Host-side surface the plugin manager drives; deliberately not implemented for mocks.
+pub trait PluginHost: ServerContext + CommandHost + FoliaHost {}
 
 pub struct MockServer {
     worlds: BTreeMap<WorldId, MockWorld>,

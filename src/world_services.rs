@@ -128,7 +128,7 @@ impl From<RawBoundingBox> for BoundingBox {
 mod tests {
     use super::*;
     use crate::error::SdkError;
-    use crate::plugin::ServiceRegistry;
+    use crate::plugin::{ServiceOwner, ServiceRegistry};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -311,7 +311,11 @@ mod tests {
     fn service_registry_economy_provider_lookup() {
         let mut registry = ServiceRegistry::new();
         let provider: Arc<dyn EconomyProvider> = Arc::new(MemoryEconomy::new("coins"));
-        registry.register(Arc::new(provider));
+        assert!(
+            registry
+                .register(ServiceOwner::new("demo"), Arc::new(provider))
+                .is_ok()
+        );
 
         let Ok(fetched) = registry.require::<Arc<dyn EconomyProvider>>() else {
             panic!("EconomyProvider should be registered");
@@ -332,7 +336,11 @@ mod tests {
     fn service_registry_placeholder_resolver_lookup() {
         let mut registry = ServiceRegistry::new();
         let resolver: Arc<dyn PlaceholderResolver> = Arc::new(SimplePlaceholderResolver);
-        registry.register(Arc::new(resolver));
+        assert!(
+            registry
+                .register(ServiceOwner::new("demo"), Arc::new(resolver))
+                .is_ok()
+        );
 
         let Ok(fetched) = registry.require::<Arc<dyn PlaceholderResolver>>() else {
             panic!("PlaceholderResolver should be registered");

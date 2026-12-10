@@ -295,7 +295,14 @@ impl CommandDispatcher {
     }
 
     fn ensure_available(&self, spec: &CommandSpec, owner: &str) -> SdkResult<()> {
-        self.ensure_name_available(&spec.name.to_ascii_lowercase(), owner)?;
+        let primary = spec.name.to_ascii_lowercase();
+        if let Some(existing) = self.owners.get(&primary)
+            && existing != owner
+        {
+            return Err(SdkError::PluginError(format!(
+                "command '{primary}' is already owned by plugin '{existing}'"
+            )));
+        }
         for alias in &spec.aliases {
             self.ensure_name_available(&alias.to_ascii_lowercase(), owner)?;
         }
@@ -329,6 +336,7 @@ impl CommandDispatcher {
         completer: Option<TabCompleter>,
     ) {
         let primary = spec.name.to_ascii_lowercase();
+        self.reclaim_alias(&primary);
         self.remove_registered(&primary);
         if let Some(owner) = owner {
             self.owners.insert(primary.clone(), owner);
@@ -347,6 +355,18 @@ impl CommandDispatcher {
                 completer,
             },
         );
+    }
+
+    /// A primary name always wins over another plugin's secondary alias.
+    fn reclaim_alias(&mut self, key: &str) {
+        if let Some(other) = self.aliases.remove(key)
+            && let Some(command) = self.commands.get_mut(&other)
+        {
+            command
+                .spec
+                .aliases
+                .retain(|alias| alias.to_ascii_lowercase() != key);
+        }
     }
 
     fn remove_registered(&mut self, primary: &str) {

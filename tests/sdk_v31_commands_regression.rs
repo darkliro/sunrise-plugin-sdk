@@ -313,7 +313,7 @@ fn plugin_may_replace_its_own_command() -> SdkResult<()> {
 }
 
 #[test]
-fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkResult<()> {
+fn primary_command_reclaims_another_plugins_alias_and_cleanup_is_complete() -> SdkResult<()> {
     let mut host = LiveServerHost::new();
     let mut manager = PluginManager::new();
     manager.register(owned_command(
@@ -329,38 +329,32 @@ fn plugin_cannot_shadow_another_plugins_alias_and_cleanup_is_complete() -> SdkRe
     ))?;
     assert!(shadow.contains("economy"));
 
-    let primary_shadow = expect_plugin_error(host.plugin_context("rogue").register_command(
+    host.plugin_context("rogue").register_command(
         CommandSpec::new("p"),
         Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("stolen".to_owned()))),
-    ))?;
-    assert!(primary_shadow.contains("economy"));
-    assert_eq!(host.commands().command_count(), 1);
-
-    manager.disable_plugin("economy", &mut host)?;
-    assert_eq!(host.commands().command_count(), 0);
+    )?;
+    assert_eq!(host.commands().command_count(), 2);
 
     let mut server = LiveServerHost::new();
     let mut sink = VecMessageSink::new();
     let actor = CommandActor::console();
     assert_eq!(
         host.commands()
-            .dispatch(&actor, &mut server, "/pay", &mut sink),
-        Err(SdkError::CommandNotFound("pay".to_owned()))
+            .dispatch(&actor, &mut server, "/p", &mut sink),
+        Ok(CommandResult::Ok(Some("stolen".to_owned())))
     );
     assert_eq!(
         host.commands()
-            .dispatch(&actor, &mut server, "/p", &mut sink),
-        Err(SdkError::CommandNotFound("p".to_owned()))
+            .dispatch(&actor, &mut server, "/pay", &mut sink),
+        Ok(CommandResult::Ok(Some("paid".to_owned())))
     );
 
-    host.plugin_context("rogue").register_command(
-        CommandSpec::new("pay").alias("p"),
-        Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("rogue".to_owned()))),
-    )?;
+    manager.disable_plugin("economy", &mut host)?;
+    assert_eq!(host.commands().command_count(), 1);
     assert_eq!(
         host.commands()
             .dispatch(&actor, &mut server, "/p", &mut sink),
-        Ok(CommandResult::Ok(Some("rogue".to_owned())))
+        Ok(CommandResult::Ok(Some("stolen".to_owned())))
     );
     Ok(())
 }
