@@ -4,6 +4,11 @@ version = "3.3.0"
 edition = "2024"
 description = "Shared core types, traits, text formatting, and service registry for Sunrise Minecraft server plugins"
 license = "MIT"
+repository = "https://github.com/darkliro/sunrise-plugin-sdk"
+homepage = "https://github.com/darkliro/sunrise-plugin-sdk"
+readme = "README.md"
+keywords = ["minecraft", "sunrise", "plugin", "sdk", "folia"]
+categories = ["game-development", "api-bindings"]
 
 [features]
 default = []
@@ -11,6 +16,9 @@ serde = ["dep:serde"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
+
+[lints.cargo]
+redundant_homepage = "allow"
 
 [lints.clippy]
 unwrap_used = "deny"

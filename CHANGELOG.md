@@ -1,0 +1,92 @@
+# Changelog
+
+All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
+
+## [3.3.0] - 2026-12-10
+
+The owner-bound security release. Registry entries, scheduler tasks, and teardown are now tied to the plugin that created them, and hostile or buggy plugins are contained instead of trusted.
+
+### Security
+
+- Added unforgeable owner tokens: `EventOwner`, `ServiceOwner`, `FoliaOwner`, `CommandOwner`. Constructors are `pub(crate)`; only `PluginContext` mints them, so plugins cannot act under another plugin's identity. Forged-token attempts are covered by `compile_fail` doctests.
+- Owner-bound event subscription, service registration, command registration, and Folia scheduling. There is no plugin-facing way to remove, replace, or unregister another plugin's entries.
+- Host-only cleanup surfaces: `EventBus::unsubscribe_plugin`, `ServiceRegistry::unregister_plugin`, `CommandDispatcher::unregister_plugin`, `FoliaHost::cancel_plugin`.
+- Commands are owner-checked across primaries and aliases; a primary name now takes precedence over another plugin's alias (`reclaim_alias`), closing alias-squatting.
+- Exposed `plugin_name()` on every owner token so the host and logs can attribute ownership without guessing.
+- Capped handle submissions and owner-checked unsubscribe on the Folia scheduler handle.
+
+### Reliability
+
+- Panic isolation across the whole lifecycle: `on_load`, `on_enable`, and `on_disable` run under `catch_unwind`; panic payloads become `SdkError::PluginError` and the plugin is quarantined as `PluginState::Failed`.
+- Panic isolation in event dispatch and in every Folia scheduler callback — global, region, entity, async, repeating, and retired-entity tasks — so one plugin cannot abort a tick.
+- RAII-style `cleanup_plugin` on disable, enable failure, and panic: events, services, scheduler tasks, Folia tasks, and commands are all released.
+- Per-plugin backpressure: `MAX_PENDING_TASKS = 128` bounds queued submissions, scheduled tick tasks, and retired-entity tasks per plugin.
+- `LoadPlan` topological dependency resolution with transitive failure isolation, cycle detection, and partial-enable rollback. `enable_all` enables everything that can succeed and returns the enabled set.
+- `disable_all` disables in reverse enable order, reporting the first error without leaking registrations.
+
+### Validation
+
+- 32/32 adversarial pentest containment cases pass, covering forged ownership, cross-plugin teardown, panic in each callback class, queue exhaustion, alias squatting, dependency cycles, and reentrant dispatch.
+- 298 unit, integration, and doctests pass across the crate and `tests/`; no ignored tests.
+
+## [3.2.0] - 2026-12-10
+
+### Changed (breaking)
+
+- Replaced borrowed world/entity/block-entity access with scoped, non-reentrant callbacks: `with_world`, and scoped entity and block-entity mutation through the world view. Nested access is a compile error, and the authoritative view stays on the server.
+- `ServerContext::with_world` and `Server::with_world` return `false` without invoking the callback when the world is unknown.
+- Migration notes are attached to `ServerContext` as `compile_fail` doctests.
+
+### Fixed
+
+- Entity ids are allocated server-wide and renumbered on world attach, so ids stay unique across worlds.
+- Retired entities are shared with the host and pruned during scheduling.
+
+## [3.1.0] - 2026-12-09
+
+### Added
+
+- `PluginContext` seam with owner checks, config, logger, per-plugin data directory, and service/command/event registration.
+- `CommandSpec`, Brigadier-style `ArgumentType`/`ParsedArgs`, context-aware command handlers, dynamic tab completion, and permission gating.
+- `FoliaSchedulerHandle` with async-to-region hops, global/region/entity/async schedulers, and cancellable task handles.
+- Live mutable entity access and entity removal on `World`.
+- Infallible vanilla `MaterialId` and `NamespacedKey` ergonomics helpers.
+- Offline player access, permission providers, and `PluginManager` cleanup on failure.
+
+### Changed
+
+- Renamed and tightened the prelude; Folia scheduler traits and `DynScheduler` are intentionally omitted there to avoid method ambiguity.
+
+### Fixed
+
+- Folia task identity, cancellation, scheduler tick accounting, and entity retirement.
+- Global entity ids, plugin-owned Folia submissions, and bounded plugin state.
+- Typed argument dispatch and command-hijack rejection.
+- Closed a command-registration bypass and restricted command unregistration to the owning plugin.
+
+## [3.0.0] - 2026-12-09
+
+### Added
+
+- `ServerContext` as the strict, object-safe plugin-facing server surface.
+- Deep `World`, `Player`, `Entity`, `InventoryView`, and `DataComponents` models.
+- Snapshot `EventBus` with priorities and cancellable dispatch.
+- Folia scheduler and `PluginContext` seam.
+- `MAX_DISPATCH_DEPTH` guard with RAII `DispatchGuard`.
+- Paper-parity layer-2 oracle tests.
+
+### Fixed
+
+- Linear-time JSON string parsing in component JSON.
+- Checked arithmetic in Folia `advance_async`.
+- `max_stack_size` serde behavior and Folia cleanup issues from the v3.0.0 hostile review.
+
+## Earlier milestones
+
+- `2.x` — Paper-parity core: components, inventories, items, PDC, scoreboard, recipes, config, permissions, and mock server/world/player models used by the test suite.
+- Command and event scaffolding, text formatting helpers, and the initial service registry.
+
+[3.3.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.2.0...v3.3.0
+[3.2.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.1.0...v3.2.0
+[3.1.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.0.0...v3.1.0
+[3.0.0]: https://github.com/darkliro/sunrise-plugin-sdk/releases/tag/v3.0.0

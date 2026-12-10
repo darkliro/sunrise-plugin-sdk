@@ -1,0 +1,223 @@
+# sunrise-plugin-sdk
+
+Shared core types, traits, text formatting, and service registry for Sunrise Minecraft server plugins.
+
+`sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
+
+- **Version:** 3.3.0
+- **Edition:** 2024 (Rust 1.85+)
+- **License:** MIT
+- **Default features:** none
+- **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
+
+## Design philosophy
+
+**Zero-dependency core.** The only optional dependency is `serde`. Everything else — component text, Brigadier-like command arguments, inventories, PDC, scheduler queues, the mock server — lives in this crate, so a plugin can be built and tested without dragging in a server build.
+
+**Panics are not an error channel.** `#![deny(clippy::unwrap_used, clippy::expect_used)]` is applied crate-wide, and the runtime treats a plugin panic as a contained fault rather than a process abort. A plugin that panics in a lifecycle hook, event handler, or Folia task is isolated and torn down by the host (see [Security contract](#architecture--security-contract-v330)).
+
+**Paper/Folia ergonomics with Rust safety.** The API mirrors the shape Bukkit/Paper developers expect (`Plugin` lifecycle, `EventPriority`, cancellable events, `CommandSpec`, `Component`, world/player scoping, region and entity schedulers) but replaces shared mutable global state with scoped, non-reentrant access (`with_world`, `with_player`) and unforgeable ownership tokens.
+
+**Host owns the runtime.** Plugins only ever receive a `PluginContext`, which is a narrow, owner-bound view over `&mut dyn ServerContext`. Registry mutation, command removal, and cross-plugin cleanup are host-only traits. That makes the security boundary a type-level one, not a convention.
+
+**One seam, many hosts.** `PluginHost: ServerContext + CommandHost + FoliaHost` is the integration point. The in-crate `LiveServerHost` is a complete reference implementation; `sunrise-main` implements the same traits over its live world, players, and schedulers.
+
+## Quick start
+
+Add the crate:
+
+```toml
+[dependencies]
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.3.0" }
+# or, with optional serde support:
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.3.0", features = ["serde"] }
+```
+
+Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`.
+
+```rust
+use std::sync::Arc;
+
+use sunrise_plugin_sdk::prelude::*;
+
+struct WelcomePlugin {
+    meta: PluginMeta,
+}
+
+impl WelcomePlugin {
+    fn new() -> Self {
+        let mut meta = PluginMeta::new("welcome", "1.0.0");
+        meta.authors.push("you".to_owned());
+        Self { meta }
+    }
+}
+
+impl Plugin for WelcomePlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_load(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        ctx.logger().info(ctx.plugin_name(), "loaded welcome plugin");
+        Ok(())
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        // Event subscriptions, services, commands, and Folia handles are all owner-bound
+        // to "welcome" by the context that mints them.
+        ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, |event, server| {
+            server.with_player(event.player, &mut |player| {
+                player.send_component(&Component::text("Welcome to Sunrise!"));
+            });
+        });
+
+        ctx.register_service(Arc::new(Greeter))?;
+
+        ctx.register_command(
+            CommandSpec::new("welcome")
+                .description("Print a greeting")
+                .permission("welcome.use"),
+            Box::new(|_ctx, _server, sink| {
+                sink.send_message("Hello from the welcome plugin!");
+                CommandResult::Ok(None)
+            }),
+        )?;
+
+        // Queued tasks belong to this plugin and are withdrawn when it is disabled.
+        let folia = ctx.folia_handle();
+        folia.submit(
+            FoliaTaskTarget::Global,
+            Box::new(|server| {
+                server.broadcast(&Component::text("Server is waking up."));
+            }),
+        )?;
+
+        Ok(())
+    }
+
+    fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        ctx.logger().info(ctx.plugin_name(), "disabled");
+        Ok(())
+    }
+}
+
+struct Greeter;
+
+fn main() -> SdkResult<()> {
+    let mut host = LiveServerHost::new();
+    let mut manager = PluginManager::new();
+    manager.register(Box::new(WelcomePlugin::new()))?;
+    manager.enable_all(&mut host)?;
+    manager.disable_all(&mut host)?;
+    Ok(())
+}
+```
+
+`PluginContext` is the only view a plugin gets. Useful members:
+
+| Member | Purpose |
+| --- | --- |
+| `plugin_name()` | Name fixed when the manager created the context. |
+| `server()` | Narrow `&mut dyn ServerContext` (scoped world/player access, feedback, permissions, config, logger, schedulers, event bus). |
+| `config()`, `logger()`, `data_dir()` | Per-plugin config store, logger, and `plugins/<name>` data directory. |
+| `subscribe::<E>(...)` / `subscribe_cancellable::<E>(...)` | Owner-bound event subscription with priority. |
+| `register_service(Arc<T>)` | Publish a typed service other plugins can resolve. |
+| `register_command(spec, handler)` / `register_command_with_completer(...)` | Owner-bound command registration. |
+| `folia_handle()` | `FoliaSchedulerHandle` whose pending submissions are withdrawn on disable. |
+| `folia_owner()` / `event_owner()` / `service_owner()` | Unforgeable owner tokens, minted only by the context. |
+| `dispatch(&mut event)` | Dispatch through the host event bus with depth limits. |
+
+Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a context for another plugin's name; the compile-fail doctests in the source enforce it.
+
+## Architecture & Security contract (v3.3.0)
+
+v3.3.0 is the "owner-bound" release: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted.
+
+### Unforgeable owner tokens
+
+`EventOwner`, `ServiceOwner`, `FoliaOwner`, and `CommandOwner` are zero-cost name tokens with `pub(crate)` constructors. Only `PluginContext` mints them, always with the context's own plugin name. Registry methods take these tokens, so:
+
+- A plugin cannot subscribe, register, or schedule under another plugin's identity.
+- A plugin cannot remove, replace, or unregister another plugin's entries from the plugin surface; `EventBus::unsubscribe_plugin`, `ServiceRegistry::unregister_plugin`, `CommandDispatcher::unregister_plugin`, and `FoliaHost::cancel_plugin` are host-only.
+- The forged-token attempts are compile errors, documented as `compile_fail` doctests next to each token type.
+
+### Panic isolation
+
+Lifecycle hooks (`on_load`, `on_enable`, `on_disable`) run under `catch_unwind(AssertUnwindSafe(..))`. A panic is converted into `SdkError::PluginError` with the panic payload, and the plugin is marked `PluginState::Failed` instead of unwinding into the server tick. Event dispatch and every Folia scheduler callback (global, region, entity, async, repeating, and retired-entity tasks) apply the same containment, so one broken plugin cannot abort a tick or poison another plugin's task.
+
+Teardown is RAII-style through `cleanup_plugin`, which runs on disable, on enable failure, and on panic: unsubscribe the plugin's events, drop its services, cancel its scheduler and Folia tasks, and unregister its commands. A partially registered plugin is never left behind.
+
+### Per-plugin backpressure
+
+`MAX_PENDING_TASKS = 128` bounds the pending work a single plugin may hold: queued `FoliaSchedulerHandle` submissions, scheduled tick tasks, and retired-entity tasks. Exceeding the limit returns an `InvalidArgument`-class error (`"plugin '<name>' reached the 128 pending task limit"`) instead of growing an unbounded queue. This prevents one plugin from exhausting memory or starving the scheduler with submissions.
+
+### Load plan: topology, cycle isolation, rollback
+
+`PluginManager` builds a `LoadPlan` before enabling anything:
+
+- Hard dependencies (`depends`) participate in a topological sort; `soft_depends` influence ordering preference without blocking.
+- Missing dependencies fail the dependent plugin only; the failure propagates transitively to its dependents while independent plugins still enable.
+- Cycles are detected and reported as `SdkError::CycleDetected` with the offending names, isolated from acyclic plugins.
+- A plugin that fails `on_load`/`on_enable` is rolled back (`cleanup_plugin`) and marked `Failed`; `enable_all` returns the list of plugins that actually enabled. `enable_plugin` applies the same rollback to a single plugin.
+- `disable_all` disables in reverse enable order and reports the first error without leaking registrations.
+
+### Command primary-over-alias anti-squatting
+
+Command registration is owner-checked across both primary names and aliases:
+
+- `ensure_available` rejects a new command whose primary name or alias is already owned by a different plugin, so a plugin cannot shadow another plugin's command by claiming its alias.
+- If a primary name is registered while another plugin holds it only as an alias, `reclaim_alias` gives the primary precedence and removes the stale alias from the other command.
+- Re-registering your own command replaces it cleanly, including old aliases; `unregister_plugin` removes only the calling plugin's primaries and the aliases that resolve to them.
+
+### Host integration seam
+
+`PluginHost: ServerContext + CommandHost + FoliaHost` is what `PluginManager` drives:
+
+- `ServerContext` — object-safe, scoped server view handed to plugins, events, and tasks: `with_world`, `with_player`, `online_players`, feedback, permissions, config, logger, scoreboard, recipes, admin lists, and scheduler access.
+- `CommandHost` — host-only `commands_mut()` for shutdown cleanup; deliberately not reachable from `ServerContext`.
+- `FoliaHost` — host-only `cancel_plugin(name)` used by rollback and disable.
+
+`Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in `sunrise-main`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
+
+## Feature flags
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `serde` | no | Derives `serde::Serialize`/`Deserialize` on event payloads, `PluginMeta`, `CommandSpec`/`ArgSpec`, Folia ids, and other wire-adjacent types. |
+
+The core crate builds with no network-facing dependencies; enable `serde` only when a host or plugin needs to move these types across a boundary.
+
+## Testing
+
+```bash
+cargo test
+cargo test --features serde
+cargo clippy --all-targets -- -D warnings
+cargo doc --no-deps
+```
+
+The suite covers unit tests in every module plus integration tests in `tests/`:
+
+- `layer2_oracles.rs` — event priority, cancellation, dispatch depth, and Folia scheduling oracles.
+- `live_runtime_e2e.rs` — full `LiveServerHost` lifecycle with real plugin structs.
+- `sdk_v3_real_plugins_e2e.rs` — welcome, shop GUI, and protection plugins exercising items, inventories, and cancellable events.
+- `sdk_v31_*.rs`, `sdk_v32_scoped_access_e2e.rs` — regression coverage for owner-bound commands, player scoping, async-to-region hops, and the v3.2 scoped world/entity API.
+- `paper_v2_e2e.rs` — Paper-parity behavior for the v2 surface.
+
+There are no `#[ignore]`d tests.
+
+## Integrating with `sunrise-main`
+
+This repository is the standalone home of the SDK. The intended integration path is:
+
+1. Vendor or depend on this crate at the `v3.3.0` tag.
+2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, and logger.
+3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
+4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.
+5. Call `PluginManager::enable_all` at startup and `disable_all` at shutdown, and treat `PluginState::Failed` as quarantined — the manager has already rolled back its registrations.
+
+When the SDK and `sunrise-main` are developed together, changes land here first, are tagged, and then the server bumps its dependency. The `live_host` module is the reference adapter and the first place to look when the server seam changes.
+
+## License
+
+MIT — Copyright 2026 darkliro / Sunrise contributors. See [LICENSE](LICENSE).
