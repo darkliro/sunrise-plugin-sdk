@@ -702,6 +702,18 @@ impl ServerContext for LiveServerHost {
         self.server.world_ids()
     }
 
+    fn create_world(&mut self, world_id: &WorldId) -> SdkResult<()> {
+        self.server.create_world(world_id)
+    }
+
+    fn unload_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
+        self.server.unload_world(world_id)
+    }
+
+    fn delete_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
+        self.server.delete_world(world_id)
+    }
+
     fn online_players(&self) -> Vec<PlayerRef> {
         self.server.online_players()
     }
@@ -969,6 +981,41 @@ mod tests {
         ServerContext::scheduler_mut(&mut host).cancel(id)?;
         assert_eq!(host.tick_scheduler(3), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn world_lifecycle_create_unload_delete_through_server_context() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let overworld = WorldId::new("overworld")?;
+        let nether = WorldId::new("nether")?;
+        host.server_mut()
+            .add_world(MockWorld::new(overworld.clone()));
+
+        ServerContext::create_world(&mut host, &nether)?;
+        assert!(host.server().mock_world(&nether).is_some());
+        assert_eq!(
+            ServerContext::world_ids(&host),
+            vec![nether.clone(), overworld.clone()]
+        );
+        assert!(matches!(
+            ServerContext::create_world(&mut host, &nether),
+            Err(SdkError::InvalidArgument(_))
+        ));
+
+        assert!(ServerContext::unload_world(&mut host, &nether)?);
+        assert!(host.server().mock_world(&nether).is_none());
+        assert!(!ServerContext::unload_world(&mut host, &nether)?);
+        assert!(!ServerContext::unload_world(&mut host, &overworld)?);
+
+        ServerContext::create_world(&mut host, &nether)?;
+        assert!(ServerContext::delete_world(&mut host, &nether)?);
+        assert!(!ServerContext::delete_world(&mut host, &nether)?);
+        assert!(matches!(
+            ServerContext::delete_world(&mut host, &overworld),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert!(host.server().mock_world(&overworld).is_some());
         Ok(())
     }
 

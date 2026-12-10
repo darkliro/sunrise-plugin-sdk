@@ -8,7 +8,7 @@ use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpe
 use crate::component::Component;
 use crate::config::{ConfigStore, MemoryConfigStore};
 use crate::entity::EntityId;
-use crate::error::SdkResult;
+use crate::error::{SdkError, SdkResult};
 use crate::event::EventBus;
 use crate::feedback::FeedbackSink;
 use crate::folia::{
@@ -26,6 +26,8 @@ use crate::scoreboard::Scoreboard;
 use crate::world::{MockWorld, World};
 
 pub const MAX_DISPATCH_DEPTH: usize = 16;
+
+pub const DEFAULT_WORLD_ID: &str = "overworld";
 
 // Dyn-compatible mirror of `Scheduler` since `Scheduler::schedule` takes `impl Into<String>`.
 pub trait DynScheduler {
@@ -120,6 +122,24 @@ pub trait ServerContext {
     /// ```
     fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool;
     fn world_ids(&self) -> Vec<WorldId>;
+    /// Loads an empty world; hosts without a world map return `SdkError::Unsupported`.
+    fn create_world(&mut self, world_id: &WorldId) -> SdkResult<()> {
+        Err(SdkError::Unsupported(format!(
+            "create_world is not supported by this host: {world_id}"
+        )))
+    }
+    /// Detaches a loaded world without deleting it; hosts without a world map return `SdkError::Unsupported`.
+    fn unload_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
+        Err(SdkError::Unsupported(format!(
+            "unload_world is not supported by this host: {world_id}"
+        )))
+    }
+    /// Deletes a world and its contents; hosts without a world map return `SdkError::Unsupported`.
+    fn delete_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
+        Err(SdkError::Unsupported(format!(
+            "delete_world is not supported by this host: {world_id}"
+        )))
+    }
     /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
     /// live adapters may return join order.
     fn online_players(&self) -> Vec<PlayerRef>;
@@ -266,6 +286,35 @@ impl MockServer {
         world.share_entity_ids(Arc::clone(&self.entity_ids));
         world.renumber_entities();
         self.worlds.insert(id, world);
+    }
+
+    /// Inserts a fresh empty world, rejecting an id that is already loaded.
+    pub fn create_world(&mut self, id: &WorldId) -> SdkResult<()> {
+        if self.worlds.contains_key(id) {
+            return Err(SdkError::InvalidArgument(format!(
+                "world already loaded: {id}"
+            )));
+        }
+        self.add_world(MockWorld::new(id.clone()));
+        Ok(())
+    }
+
+    /// Detaches a non-default world; the mock keeps no disk state, so unloading only drops it.
+    pub fn unload_world(&mut self, id: &WorldId) -> SdkResult<bool> {
+        if id.as_str() == DEFAULT_WORLD_ID {
+            return Ok(false);
+        }
+        Ok(self.worlds.remove(id).is_some())
+    }
+
+    /// Detaches a non-default world and its contents; the default overworld cannot be deleted.
+    pub fn delete_world(&mut self, id: &WorldId) -> SdkResult<bool> {
+        if id.as_str() == DEFAULT_WORLD_ID {
+            return Err(SdkError::InvalidArgument(
+                "cannot delete the default overworld".to_owned(),
+            ));
+        }
+        Ok(self.worlds.remove(id).is_some())
     }
 
     pub fn add_player(&mut self, player: MockPlayer) {
@@ -545,6 +594,36 @@ mod tests {
             server.mock_player(p2).map(MockPlayer::sent_components),
             Some(&[][..])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mock_server_world_lifecycle_guards_duplicates_and_default_world() -> SdkResult<()> {
+        let mut server = MockServer::new();
+        let overworld = WorldId::new("overworld")?;
+        let nether = WorldId::new("nether")?;
+        server.add_world(MockWorld::new(overworld.clone()));
+
+        server.create_world(&nether)?;
+        assert!(server.mock_world(&nether).is_some());
+        assert!(matches!(
+            server.create_world(&nether),
+            Err(SdkError::InvalidArgument(_))
+        ));
+
+        assert!(server.unload_world(&nether)?);
+        assert!(!server.unload_world(&nether)?);
+        assert!(!server.unload_world(&overworld)?);
+        assert!(server.mock_world(&overworld).is_some());
+
+        server.create_world(&nether)?;
+        assert!(server.delete_world(&nether)?);
+        assert!(!server.delete_world(&nether)?);
+        assert!(matches!(
+            server.delete_world(&overworld),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert!(server.mock_world(&overworld).is_some());
         Ok(())
     }
 

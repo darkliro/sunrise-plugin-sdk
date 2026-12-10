@@ -2,6 +2,22 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.5.0] - 2026-12-10
+
+World lifecycle release. Existing v3.4.0 plugins compile and load unchanged: the new `ServerContext` methods have default implementations.
+
+### Added
+
+- `ServerContext::create_world`, `ServerContext::unload_world`, and `ServerContext::delete_world`, defaulting to `SdkError::Unsupported` so custom `ServerContext` implementations only opt in.
+- `LiveServerHost` (via `MockServer::create_world`/`unload_world`/`delete_world`) manages its world map for real: a duplicate create is rejected, unloading detaches a loaded world, and the default `overworld` cannot be unloaded or deleted.
+- `SdkError::Unsupported(String)` for capabilities a host does not provide.
+- `DEFAULT_WORLD_ID` (`"overworld"`).
+- `ApiVersion` for plugin metadata is unchanged; `CURRENT_API_VERSION` is now `{ major: 3, minor: 5 }`.
+
+### Validation
+
+- New unit and integration tests cover create/unload/delete on `LiveServerHost` and `MockServer`, including duplicate ids, missing worlds, and default-overworld guards.
+
 ## [3.4.0] - 2026-12-10
 
 Backwards-compatible host/plugin negotiation and dev-reload release. Existing v3.3.0 plugins compile and load unchanged; every new field defaults.

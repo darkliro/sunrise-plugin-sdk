@@ -125,7 +125,8 @@ pub mod prelude {
         DisplaySlot, Objective, ObjectiveRenderType, Scoreboard, Team, TeamOption, TeamOptionStatus,
     };
     pub use crate::server::{
-        CommandHost, MAX_DISPATCH_DEPTH, MockServer, PluginHost, Server, ServerContext,
+        CommandHost, DEFAULT_WORLD_ID, MAX_DISPATCH_DEPTH, MockServer, PluginHost, Server,
+        ServerContext,
     };
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};

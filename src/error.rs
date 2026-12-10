@@ -21,6 +21,7 @@ pub enum SdkError {
     EntityNotFound(u64),
     InvalidRecipe(String),
     InvalidAttribute(String),
+    Unsupported(String),
 }
 
 impl fmt::Display for SdkError {
@@ -47,6 +48,7 @@ impl fmt::Display for SdkError {
             Self::EntityNotFound(id) => write!(f, "entity not found: {id}"),
             Self::InvalidRecipe(msg) => write!(f, "invalid recipe: {msg}"),
             Self::InvalidAttribute(msg) => write!(f, "invalid attribute: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
         }
     }
 }
