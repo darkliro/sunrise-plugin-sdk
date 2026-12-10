@@ -5,6 +5,37 @@ use std::sync::Arc;
 
 use crate::error::{SdkError, SdkResult};
 
+/// How the host may schedule this plugin's work relative to other plugins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ThreadingMode {
+    #[default]
+    Serialized,
+    Concurrent,
+}
+
+/// Plugin API version negotiated against the host at enable time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ApiVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+/// API version implemented by this crate; a plugin requiring a newer minor is rejected.
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 4 };
+
+impl ApiVersion {
+    pub const fn new(major: u16, minor: u16) -> Self {
+        Self { major, minor }
+    }
+
+    /// Compatible only within the same major and with no newer minor requirement.
+    pub const fn is_compatible_with(&self, host: ApiVersion) -> bool {
+        self.major == host.major && self.minor <= host.minor
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PluginMeta {
@@ -12,6 +43,10 @@ pub struct PluginMeta {
     pub version: String,
     pub authors: Vec<String>,
     pub soft_depends: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub threading: ThreadingMode,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub api_version: Option<ApiVersion>,
 }
 
 impl PluginMeta {
@@ -21,7 +56,19 @@ impl PluginMeta {
             version: version.into(),
             authors: Vec::new(),
             soft_depends: Vec::new(),
+            threading: ThreadingMode::default(),
+            api_version: None,
         }
+    }
+
+    pub fn with_threading(mut self, threading: ThreadingMode) -> Self {
+        self.threading = threading;
+        self
+    }
+
+    pub fn with_api_version(mut self, api_version: ApiVersion) -> Self {
+        self.api_version = Some(api_version);
+        self
     }
 }
 
@@ -182,6 +229,35 @@ mod tests {
 
         let cloned = meta.clone();
         assert_eq!(meta, cloned);
+    }
+
+    #[test]
+    fn plugin_meta_defaults_threading_and_api_version() {
+        let meta = PluginMeta::new("Plain", "1.0.0");
+        assert_eq!(meta.threading, ThreadingMode::Serialized);
+        assert_eq!(meta.api_version, None);
+        assert_eq!(ThreadingMode::default(), ThreadingMode::Serialized);
+    }
+
+    #[test]
+    fn plugin_meta_builders_set_threading_and_api_version() {
+        let meta = PluginMeta::new("Fast", "1.0.0")
+            .with_threading(ThreadingMode::Concurrent)
+            .with_api_version(ApiVersion::new(3, 3));
+        assert_eq!(meta.threading, ThreadingMode::Concurrent);
+        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 3)));
+    }
+
+    #[test]
+    fn api_version_compatibility_matrix() {
+        let host = CURRENT_API_VERSION;
+        assert_eq!(host, ApiVersion::new(3, 4));
+        assert!(ApiVersion::new(3, 4).is_compatible_with(host));
+        assert!(ApiVersion::new(3, 3).is_compatible_with(host));
+        assert!(ApiVersion::new(3, 0).is_compatible_with(host));
+        assert!(!ApiVersion::new(3, 5).is_compatible_with(host));
+        assert!(!ApiVersion::new(2, 4).is_compatible_with(host));
+        assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
     }
 
     #[test]

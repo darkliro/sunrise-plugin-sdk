@@ -2,6 +2,23 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.4.0] - 2026-12-10
+
+Backwards-compatible host/plugin negotiation and dev-reload release. Existing v3.3.0 plugins compile and load unchanged; every new field defaults.
+
+### Added
+
+- `ApiVersion` with `CURRENT_API_VERSION = { major: 3, minor: 4 }` and `is_compatible_with` (same major, required minor not newer than the host). Unversioned plugins keep loading.
+- `PluginMeta::threading` (`ThreadingMode::Serialized` by default, `Concurrent` opt-in) plus `with_threading` and `with_api_version` builders; `PluginMeta::new` still takes just name and version.
+- Incompatible `PluginMeta::api_version` requirements are isolated as `PluginState::Failed` during `enable_all` and `enable_plugin` instead of enabling the plugin.
+- `Plugin::save_state` / `Plugin::restore_state` default hooks and `PluginManager::reload_plugin`, which snapshots, disables, re-enables, and restores under panic isolation.
+- `CustomPluginEvent` (`channel`, `source_plugin`, `payload`) and `PluginContext::emit_custom_event`, with `source_plugin` stamped from the unforgeable context name.
+- `deny.toml` allow-list for dependency licenses.
+
+### Validation
+
+- New tests cover API compatibility rejection, threading defaults and builders, reload save/restore ordering, restore panic containment, and custom-event source stamping.
+
 ## [3.3.0] - 2026-12-10
 
 The owner-bound security release. Registry entries, scheduler tasks, and teardown are now tied to the plugin that created them, and hostile or buggy plugins are contained instead of trusted.

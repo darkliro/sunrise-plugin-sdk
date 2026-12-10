@@ -36,6 +36,38 @@ pub trait SubEvent: 'static {
     fn apply_parent(&mut self, parent: Self::Parent);
 }
 
+/// Marker for event types carried by the [`EventBus`].
+pub trait Event: 'static {}
+
+/// Plugin-to-plugin message on a named channel; the source plugin is host-stamped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CustomPluginEvent {
+    pub channel: String,
+    pub source_plugin: String,
+    pub payload: Vec<u8>,
+}
+
+impl CustomPluginEvent {
+    pub fn new(
+        channel: impl Into<String>,
+        source_plugin: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Self {
+        Self {
+            channel: channel.into(),
+            source_plugin: source_plugin.into(),
+            payload,
+        }
+    }
+
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+}
+
+impl Event for CustomPluginEvent {}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SubscriptionId(pub u64);

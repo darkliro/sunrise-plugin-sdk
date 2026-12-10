@@ -70,8 +70,8 @@ pub mod prelude {
     };
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{
-        Cancellable, EventBus, EventOwner, EventPriority, SubEvent, SubscriptionId, dispatch_event,
-        dispatch_sub_event,
+        Cancellable, CustomPluginEvent, Event, EventBus, EventOwner, EventPriority, SubEvent,
+        SubscriptionId, dispatch_event, dispatch_sub_event,
     };
     pub use crate::events::{
         AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,
@@ -107,7 +107,10 @@ pub mod prelude {
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
     };
     pub use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
-    pub use crate::plugin::{CommandResult, PluginMeta, ServiceOwner, ServiceRegistry};
+    pub use crate::plugin::{
+        ApiVersion, CURRENT_API_VERSION, CommandResult, PluginMeta, ServiceOwner, ServiceRegistry,
+        ThreadingMode,
+    };
     pub use crate::potion::{PotionEffect, PotionEffectType};
     pub use crate::progression::{
         AdvancementProgress, StatisticKey, StatisticQualifier, StatisticStore,

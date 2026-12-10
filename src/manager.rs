@@ -7,11 +7,13 @@ use std::sync::Arc;
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
-use crate::event::{Cancellable, EventOwner, EventPriority, SubscriptionId, dispatch_event};
+use crate::event::{
+    Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
+};
 use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
-use crate::plugin::{PluginMeta, ServiceOwner};
+use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner};
 use crate::server::{PluginHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +146,20 @@ impl<'a> PluginContext<'a> {
     pub fn dispatch<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
         dispatch_event(self.server, event)
     }
+
+    /// Publishes a custom event stamped with this plugin as its source.
+    pub fn emit_custom_event(
+        &mut self,
+        channel: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> SdkResult<()> {
+        let mut event = CustomPluginEvent {
+            channel: channel.into(),
+            source_plugin: self.plugin_name.to_owned(),
+            payload,
+        };
+        dispatch_event(self.server, &mut event)
+    }
 }
 
 pub trait Plugin: Send {
@@ -162,6 +178,16 @@ pub trait Plugin: Send {
     }
 
     fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        Ok(())
+    }
+
+    /// Optional snapshot captured before a dev reload; `None` means nothing to restore.
+    fn save_state(&self) -> SdkResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Applies a snapshot previously produced by [`Plugin::save_state`].
+    fn restore_state(&mut self, _state: &[u8]) -> SdkResult<()> {
         Ok(())
     }
 }
@@ -396,6 +422,40 @@ impl PluginManager {
         }
     }
 
+    /// Dev-reload: snapshot, disable, re-enable, then restore the snapshot.
+    pub fn reload_plugin(&mut self, name: &str, server: &mut dyn PluginHost) -> SdkResult<()> {
+        let Some(entry) = self.entries.get_mut(name) else {
+            return Err(SdkError::PluginError(format!("plugin not found: {name}")));
+        };
+
+        let saved = match catch_unwind(AssertUnwindSafe(|| entry.plugin.save_state())) {
+            Ok(result) => result?,
+            Err(payload) => {
+                return Err(SdkError::PluginError(format!(
+                    "plugin '{name}' panicked in save_state: {}",
+                    panic_message(payload)
+                )));
+            }
+        };
+
+        self.disable_plugin(name, server)?;
+        self.enable_plugin(name, server)?;
+
+        let Some(state) = saved else {
+            return Ok(());
+        };
+        let Some(entry) = self.entries.get_mut(name) else {
+            return Err(SdkError::PluginError(format!("plugin not found: {name}")));
+        };
+        match catch_unwind(AssertUnwindSafe(|| entry.plugin.restore_state(&state))) {
+            Ok(result) => result,
+            Err(payload) => Err(SdkError::PluginError(format!(
+                "plugin '{name}' panicked in restore_state: {}",
+                panic_message(payload)
+            ))),
+        }
+    }
+
     pub fn disable_all(&mut self, server: &mut dyn PluginHost) -> SdkResult<()> {
         let to_disable: Vec<String> = self.enable_order.iter().rev().cloned().collect();
         let mut first_err: Option<SdkError> = None;
@@ -419,6 +479,18 @@ impl PluginManager {
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(SdkError::PluginError(format!("plugin not found: {name}")));
         };
+
+        if let Some(required) = entry.plugin.meta().api_version
+            && !required.is_compatible_with(CURRENT_API_VERSION)
+        {
+            return Err(SdkError::PluginError(format!(
+                "plugin '{name}' requires API {}.{}, host provides {}.{}",
+                required.major,
+                required.minor,
+                CURRENT_API_VERSION.major,
+                CURRENT_API_VERSION.minor
+            )));
+        }
 
         let load = {
             let mut ctx = PluginContext::new(server, name);
@@ -601,6 +673,7 @@ mod tests {
     use crate::identity::WorldId;
     use crate::live_host::LiveServerHost;
     use crate::plugin::CommandResult;
+    use crate::plugin::{ApiVersion, ThreadingMode};
     use crate::scheduler::TaskSchedule;
     use crate::spatial::ChunkPos;
 
@@ -628,6 +701,8 @@ mod tests {
                     version: "1.0.0".to_string(),
                     authors: Vec::new(),
                     soft_depends: soft_depends.iter().map(|s| (*s).to_string()).collect(),
+                    threading: ThreadingMode::Serialized,
+                    api_version: None,
                 },
                 depends: depends.iter().map(|s| (*s).to_string()).collect(),
                 log,
@@ -637,6 +712,11 @@ mod tests {
 
         fn with_hooks(mut self) -> Self {
             self.register_hooks = true;
+            self
+        }
+
+        fn requiring_api(mut self, api_version: ApiVersion) -> Self {
+            self.meta = self.meta.with_api_version(api_version);
             self
         }
     }
@@ -948,6 +1028,11 @@ mod tests {
             self.panic_disable = true;
             self
         }
+
+        fn requiring(mut self, api_version: ApiVersion) -> Self {
+            self.meta = self.meta.with_api_version(api_version);
+            self
+        }
     }
 
     impl Plugin for HookPlugin {
@@ -1095,6 +1180,178 @@ mod tests {
         manager.enable_plugin("parent", &mut host)?;
         manager.enable_plugin("child", &mut host)?;
         assert_eq!(manager.state("child"), Some(&PluginState::Enabled));
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_api_version_is_rejected_and_isolated() -> SdkResult<()> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(3, 5)),
+        ))?;
+        manager.register(Box::new(
+            RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))
+                .requiring_api(ApiVersion::new(3, 3)),
+        ))?;
+        manager.register(Box::new(RecordingPlugin::new(
+            "unversioned",
+            &[],
+            &[],
+            Arc::clone(&log),
+        )))?;
+
+        let mut host = LiveServerHost::new();
+        let enabled = manager.enable_all(&mut host)?;
+        assert_eq!(enabled, vec!["compat", "unversioned"]);
+        assert!(matches!(
+            manager.state("future"),
+            Some(PluginState::Failed(_))
+        ));
+
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 0)),
+        ))?;
+        let mut host = LiveServerHost::new();
+        assert!(matches!(
+            manager.enable_plugin("future", &mut host),
+            Err(SdkError::PluginError(_))
+        ));
+        assert!(matches!(
+            manager.state("future"),
+            Some(PluginState::Failed(_))
+        ));
+        Ok(())
+    }
+
+    struct StatefulPlugin {
+        meta: PluginMeta,
+        log: Arc<Mutex<Vec<String>>>,
+        panic_restore: bool,
+    }
+
+    impl Plugin for StatefulPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push("enable".to_owned());
+            }
+            Ok(())
+        }
+
+        fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push("disable".to_owned());
+            }
+            Ok(())
+        }
+
+        fn save_state(&self) -> SdkResult<Option<Vec<u8>>> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push("save".to_owned());
+            }
+            Ok(Some(b"snapshot".to_vec()))
+        }
+
+        fn restore_state(&mut self, state: &[u8]) -> SdkResult<()> {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.push(format!("restore:{}", String::from_utf8_lossy(state)));
+            }
+            if self.panic_restore {
+                panic!("restore panic");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reload_plugin_saves_disables_enables_and_restores() -> SdkResult<()> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(StatefulPlugin {
+            meta: PluginMeta::new("hot", "1.0.0").with_threading(ThreadingMode::Concurrent),
+            log: Arc::clone(&log),
+            panic_restore: false,
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+        manager.reload_plugin("hot", &mut host)?;
+
+        assert_eq!(manager.state("hot"), Some(&PluginState::Enabled));
+        let recorded = log.lock().map(|guard| guard.clone()).unwrap_or_default();
+        assert_eq!(
+            recorded,
+            vec!["enable", "save", "disable", "enable", "restore:snapshot"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reload_plugin_contains_a_panicking_restore() -> SdkResult<()> {
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(StatefulPlugin {
+            meta: PluginMeta::new("volatile", "1.0.0"),
+            log: Arc::new(Mutex::new(Vec::new())),
+            panic_restore: true,
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+        let err = manager.reload_plugin("volatile", &mut host);
+        assert!(matches!(err, Err(SdkError::PluginError(_))));
+        assert_eq!(manager.state("volatile"), Some(&PluginState::Enabled));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_events_are_stamped_with_source_plugin() -> SdkResult<()> {
+        struct EmitterPlugin {
+            meta: PluginMeta,
+            received: Arc<Mutex<Vec<CustomPluginEvent>>>,
+        }
+
+        impl Plugin for EmitterPlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                let received = Arc::clone(&self.received);
+                ctx.subscribe::<CustomPluginEvent>(EventPriority::Normal, move |event, _| {
+                    if let Ok(mut guard) = received.lock() {
+                        guard.push(event.clone());
+                    }
+                });
+                ctx.emit_custom_event("trade:completed", vec![7, 8, 9])
+            }
+        }
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(EmitterPlugin {
+            meta: PluginMeta::new("emitter", "1.0.0"),
+            received: Arc::clone(&received),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+
+        let events = received
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        assert_eq!(events.len(), 1);
+        let Some(event) = events.first() else {
+            return Err(SdkError::PluginError("missing custom event".to_owned()));
+        };
+        assert_eq!(event.channel, "trade:completed");
+        assert_eq!(event.source_plugin, "emitter");
+        assert_eq!(event.payload, vec![7, 8, 9]);
         Ok(())
     }
 }
