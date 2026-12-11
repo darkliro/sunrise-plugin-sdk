@@ -7,7 +7,9 @@ use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpe
 use crate::component::Component;
 use crate::config::ConfigStore;
 use crate::entity::EntityId;
-use crate::error::{SdkError, SdkResult};
+#[cfg(test)]
+use crate::error::SdkError;
+use crate::error::SdkResult;
 use crate::event::{Cancellable, EventBus, EventOwner, EventPriority, SubscriptionId};
 use crate::feedback::{BossBar, FeedbackSink, Particle, RecordingFeedbackSink, Sound, Title};
 use crate::folia::{
@@ -23,9 +25,7 @@ use crate::player::{OfflinePlayer, Player};
 use crate::plugin::{ServiceOwner, ServiceRegistry};
 use crate::recipe::RecipeRegistry;
 use crate::scoreboard::Scoreboard;
-use crate::server::{
-    CommandHost, DynScheduler, MAX_DISPATCH_DEPTH, MockServer, PluginHost, Server, ServerContext,
-};
+use crate::server::{CommandHost, DynScheduler, MockServer, PluginHost, Server, ServerContext};
 use crate::spatial::{ChunkPos, Location};
 use crate::world::World;
 
@@ -46,7 +46,6 @@ pub struct PluginRuntime {
     recipes: RecipeRegistry,
     scoreboard: Scoreboard,
     services: ServiceRegistry,
-    dispatch_depth: usize,
 }
 
 impl Default for PluginRuntime {
@@ -69,7 +68,6 @@ impl PluginRuntime {
             recipes: RecipeRegistry::new(),
             scoreboard: Scoreboard::new(),
             services: ServiceRegistry::new(),
-            dispatch_depth: 0,
         }
     }
 
@@ -161,22 +159,16 @@ impl PluginRuntime {
         &mut self.services
     }
 
-    pub const fn dispatch_depth(&self) -> usize {
-        self.dispatch_depth
+    pub fn dispatch_depth(&self) -> usize {
+        self.event_bus.dispatch_depth()
     }
 
     pub fn enter_dispatch(&mut self) -> SdkResult<()> {
-        if self.dispatch_depth >= MAX_DISPATCH_DEPTH {
-            return Err(SdkError::PluginError(format!(
-                "max event dispatch depth ({MAX_DISPATCH_DEPTH}) exceeded"
-            )));
-        }
-        self.dispatch_depth += 1;
-        Ok(())
+        self.event_bus.enter_dispatch()
     }
 
     pub fn exit_dispatch(&mut self) {
-        self.dispatch_depth = self.dispatch_depth.saturating_sub(1);
+        self.event_bus.exit_dispatch();
     }
 }
 

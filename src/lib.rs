@@ -22,6 +22,7 @@ pub mod identity;
 pub mod inventory;
 pub mod item;
 pub mod item_meta;
+pub mod level;
 pub mod lifecycle;
 pub mod live_host;
 pub mod manager;
@@ -82,6 +83,7 @@ pub mod prelude {
         BossBar, BossBarColor, BossBarFlag, BossBarStyle, FeedbackSink, Particle, Sound,
         SoundCategory, Title,
     };
+    pub use crate::level::{LevelContext, dispatch_level_event};
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{
         AsyncOnceTask, AsyncRepeatingTask, FoliaHost, FoliaOwner, FoliaSchedulerHandle,

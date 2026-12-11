@@ -1,10 +1,13 @@
 use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::error::SdkResult;
-use crate::server::ServerContext;
+use crate::error::{SdkError, SdkResult};
+use crate::level::LevelContext;
+use crate::server::{MAX_DISPATCH_DEPTH, ServerContext};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -122,18 +125,49 @@ struct RegisteredHandler {
     handler: HandlerFn,
 }
 
+pub type LevelHandlerFn = Arc<dyn Fn(&mut dyn Any, &mut dyn LevelContext) + Send + Sync>;
+
+struct LevelRegisteredHandler {
+    id: SubscriptionId,
+    plugin: String,
+    priority: EventPriority,
+    handler: LevelHandlerFn,
+}
+
 #[derive(Default)]
+struct BusInner {
+    next_id: Cell<u64>,
+    handlers: RefCell<HashMap<TypeId, Vec<RegisteredHandler>>>,
+    level_handlers: RefCell<HashMap<TypeId, Vec<LevelRegisteredHandler>>>,
+    dispatch_depth: Cell<usize>,
+}
+
+/// Cheaply cloneable handle to one shared subscription table; clones observe the same handlers and
+/// dispatch depth, so a host can keep dispatching while another holder keeps its own handle.
+#[derive(Clone)]
 pub struct EventBus {
-    next_id: u64,
-    handlers: HashMap<TypeId, Vec<RegisteredHandler>>,
+    inner: Rc<BusInner>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self {
+            inner: Rc::new(BusInner::default()),
+        }
+    }
 }
 
 impl fmt::Debug for EventBus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let listener_count: usize = self.handlers.values().map(Vec::len).sum();
+        let handlers = self.inner.handlers.borrow();
+        let level_handlers = self.inner.level_handlers.borrow();
+        let listener_count: usize = handlers.values().map(Vec::len).sum();
+        let level_listener_count: usize = level_handlers.values().map(Vec::len).sum();
         f.debug_struct("EventBus")
-            .field("event_types", &self.handlers.len())
+            .field("event_types", &handlers.len())
             .field("listener_count", &listener_count)
+            .field("level_event_types", &level_handlers.len())
+            .field("level_listener_count", &level_listener_count)
             .finish()
     }
 }
@@ -144,7 +178,7 @@ impl EventBus {
     }
 
     pub fn subscribe<E: 'static>(
-        &mut self,
+        &self,
         owner: EventOwner<'_>,
         priority: EventPriority,
         handler: impl Fn(&mut E, &mut dyn ServerContext) + Send + Sync + 'static,
@@ -163,7 +197,7 @@ impl EventBus {
     }
 
     pub fn subscribe_cancellable<E: Cancellable + 'static>(
-        &mut self,
+        &self,
         owner: EventOwner<'_>,
         priority: EventPriority,
         ignore_cancelled: bool,
@@ -185,65 +219,219 @@ impl EventBus {
         )
     }
 
+    pub fn subscribe_level<E: 'static>(
+        &self,
+        owner: EventOwner<'_>,
+        priority: EventPriority,
+        handler: impl Fn(&mut E, &mut dyn LevelContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let wrapped: LevelHandlerFn =
+            Arc::new(move |any: &mut dyn Any, level: &mut dyn LevelContext| {
+                if let Some(event) = any.downcast_mut::<E>() {
+                    handler(event, level);
+                }
+            });
+        self.register_level(
+            TypeId::of::<E>(),
+            owner.plugin().to_owned(),
+            priority,
+            wrapped,
+        )
+    }
+
+    pub fn subscribe_level_cancellable<E: Cancellable + 'static>(
+        &self,
+        owner: EventOwner<'_>,
+        priority: EventPriority,
+        ignore_cancelled: bool,
+        handler: impl Fn(&mut E, &mut dyn LevelContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let wrapped: LevelHandlerFn =
+            Arc::new(move |any: &mut dyn Any, level: &mut dyn LevelContext| {
+                if let Some(event) = any.downcast_mut::<E>() {
+                    if ignore_cancelled && event.is_cancelled() {
+                        return;
+                    }
+                    handler(event, level);
+                }
+            });
+        self.register_level(
+            TypeId::of::<E>(),
+            owner.plugin().to_owned(),
+            priority,
+            wrapped,
+        )
+    }
+
     pub(crate) fn snapshot(&self, type_id: TypeId) -> Vec<HandlerFn> {
-        self.handlers
+        self.inner
+            .handlers
+            .borrow()
             .get(&type_id)
             .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
             .unwrap_or_default()
     }
 
-    pub fn unsubscribe(&mut self, owner: EventOwner<'_>, id: SubscriptionId) -> bool {
+    pub(crate) fn snapshot_level(&self, type_id: TypeId) -> Vec<LevelHandlerFn> {
+        self.inner
+            .level_handlers
+            .borrow()
+            .get(&type_id)
+            .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn unsubscribe(&self, owner: EventOwner<'_>, id: SubscriptionId) -> bool {
         let plugin = owner.plugin();
         let mut removed = false;
-        self.handlers.retain(|_, entries| {
-            if !removed {
-                let before = entries.len();
-                entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
-                if entries.len() != before {
-                    removed = true;
+        {
+            let mut handlers = self.inner.handlers.borrow_mut();
+            handlers.retain(|_, entries| {
+                if !removed {
+                    let before = entries.len();
+                    entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
+                    if entries.len() != before {
+                        removed = true;
+                    }
                 }
-            }
-            !entries.is_empty()
-        });
+                !entries.is_empty()
+            });
+        }
+        {
+            let mut handlers = self.inner.level_handlers.borrow_mut();
+            handlers.retain(|_, entries| {
+                if !removed {
+                    let before = entries.len();
+                    entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
+                    if entries.len() != before {
+                        removed = true;
+                    }
+                }
+                !entries.is_empty()
+            });
+        }
         removed
     }
 
-    pub(crate) fn unsubscribe_plugin(&mut self, owner: EventOwner<'_>) -> usize {
+    pub(crate) fn unsubscribe_plugin(&self, owner: EventOwner<'_>) -> usize {
         let plugin = owner.plugin();
         let mut removed = 0;
-        self.handlers.retain(|_, entries| {
-            let before = entries.len();
-            entries.retain(|entry| entry.plugin != plugin);
-            removed += before - entries.len();
-            !entries.is_empty()
-        });
+        {
+            let mut handlers = self.inner.handlers.borrow_mut();
+            handlers.retain(|_, entries| {
+                let before = entries.len();
+                entries.retain(|entry| entry.plugin != plugin);
+                removed += before - entries.len();
+                !entries.is_empty()
+            });
+        }
+        {
+            let mut handlers = self.inner.level_handlers.borrow_mut();
+            handlers.retain(|_, entries| {
+                let before = entries.len();
+                entries.retain(|entry| entry.plugin != plugin);
+                removed += before - entries.len();
+                !entries.is_empty()
+            });
+        }
         removed
     }
 
     pub fn listener_count(&self) -> usize {
-        self.handlers.values().map(Vec::len).sum()
+        self.inner
+            .handlers
+            .borrow()
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            + self
+                .inner
+                .level_handlers
+                .borrow()
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
     }
 
     pub fn listener_count_for<E: 'static>(&self) -> usize {
-        self.handlers.get(&TypeId::of::<E>()).map_or(0, Vec::len)
+        self.inner
+            .handlers
+            .borrow()
+            .get(&TypeId::of::<E>())
+            .map_or(0, Vec::len)
+    }
+
+    pub fn listener_count_level_for<E: 'static>(&self) -> usize {
+        self.inner
+            .level_handlers
+            .borrow()
+            .get(&TypeId::of::<E>())
+            .map_or(0, Vec::len)
+    }
+
+    pub(crate) fn enter_dispatch(&self) -> SdkResult<()> {
+        let depth = self.inner.dispatch_depth.get();
+        if depth >= MAX_DISPATCH_DEPTH {
+            return Err(SdkError::PluginError(format!(
+                "max event dispatch depth ({MAX_DISPATCH_DEPTH}) exceeded"
+            )));
+        }
+        self.inner.dispatch_depth.set(depth + 1);
+        Ok(())
+    }
+
+    pub(crate) fn exit_dispatch(&self) {
+        self.inner
+            .dispatch_depth
+            .set(self.inner.dispatch_depth.get().saturating_sub(1));
+    }
+
+    pub fn dispatch_depth(&self) -> usize {
+        self.inner.dispatch_depth.get()
     }
 
     fn register(
-        &mut self,
+        &self,
         type_id: TypeId,
         plugin: String,
         priority: EventPriority,
         handler: HandlerFn,
     ) -> SubscriptionId {
-        self.next_id = self.next_id.saturating_add(1);
-        let id = SubscriptionId(self.next_id);
+        let id = SubscriptionId(self.inner.next_id.get().saturating_add(1));
+        self.inner.next_id.set(id.0);
         let entry = RegisteredHandler {
             id,
             plugin,
             priority,
             handler,
         };
-        let entries = self.handlers.entry(type_id).or_default();
+        let mut handlers = self.inner.handlers.borrow_mut();
+        let entries = handlers.entry(type_id).or_default();
+        let insert_idx = entries
+            .iter()
+            .position(|existing| existing.priority > priority)
+            .unwrap_or(entries.len());
+        entries.insert(insert_idx, entry);
+        id
+    }
+
+    fn register_level(
+        &self,
+        type_id: TypeId,
+        plugin: String,
+        priority: EventPriority,
+        handler: LevelHandlerFn,
+    ) -> SubscriptionId {
+        let id = SubscriptionId(self.inner.next_id.get().saturating_add(1));
+        self.inner.next_id.set(id.0);
+        let entry = LevelRegisteredHandler {
+            id,
+            plugin,
+            priority,
+            handler,
+        };
+        let mut handlers = self.inner.level_handlers.borrow_mut();
+        let entries = handlers.entry(type_id).or_default();
         let insert_idx = entries
             .iter()
             .position(|existing| existing.priority > priority)

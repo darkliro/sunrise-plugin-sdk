@@ -11,6 +11,7 @@ use crate::event::{
     Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
 };
 use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
+use crate::level::LevelContext;
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
 use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode};
@@ -136,6 +137,32 @@ impl<'a> PluginContext<'a> {
     ) -> SubscriptionId {
         let owner = EventOwner::new(self.plugin_name);
         self.server.event_bus_mut().subscribe_cancellable(
+            owner,
+            priority,
+            ignore_cancelled,
+            handler,
+        )
+    }
+
+    pub fn subscribe_level<E: 'static>(
+        &mut self,
+        priority: EventPriority,
+        handler: impl Fn(&mut E, &mut dyn LevelContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let owner = EventOwner::new(self.plugin_name);
+        self.server
+            .event_bus_mut()
+            .subscribe_level(owner, priority, handler)
+    }
+
+    pub fn subscribe_level_cancellable<E: Cancellable + 'static>(
+        &mut self,
+        priority: EventPriority,
+        ignore_cancelled: bool,
+        handler: impl Fn(&mut E, &mut dyn LevelContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let owner = EventOwner::new(self.plugin_name);
+        self.server.event_bus_mut().subscribe_level_cancellable(
             owner,
             priority,
             ignore_cancelled,
@@ -1196,7 +1223,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(3, 8)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(3, 9)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))

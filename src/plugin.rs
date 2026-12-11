@@ -23,7 +23,7 @@ pub struct ApiVersion {
 }
 
 /// API version implemented by this crate; a plugin requiring a newer minor is rejected.
-pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 7 };
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 8 };
 
 impl ApiVersion {
     pub const fn new(major: u16, minor: u16) -> Self {
@@ -251,14 +251,15 @@ mod tests {
     #[test]
     fn api_version_compatibility_matrix() {
         let host = CURRENT_API_VERSION;
-        assert_eq!(host, ApiVersion::new(3, 7));
+        assert_eq!(host, ApiVersion::new(3, 8));
         assert!(ApiVersion::new(3, 6).is_compatible_with(host));
+        assert!(ApiVersion::new(3, 8).is_compatible_with(host));
         assert!(ApiVersion::new(3, 7).is_compatible_with(host));
         assert!(ApiVersion::new(3, 5).is_compatible_with(host));
         assert!(ApiVersion::new(3, 4).is_compatible_with(host));
         assert!(ApiVersion::new(3, 3).is_compatible_with(host));
         assert!(ApiVersion::new(3, 0).is_compatible_with(host));
-        assert!(!ApiVersion::new(3, 8).is_compatible_with(host));
+        assert!(!ApiVersion::new(3, 9).is_compatible_with(host));
         assert!(!ApiVersion::new(2, 4).is_compatible_with(host));
         assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
     }

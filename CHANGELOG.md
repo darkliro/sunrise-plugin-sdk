@@ -2,6 +2,27 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.8.0] - 2026-12-11
+
+Level-scoped event release. Existing plugins still compile: `EventBus` becomes a cheap clone
+handle and every previous method keeps its name and behaviour.
+
+### Added
+
+- `LevelContext`, a narrow read-only view of the level an event fired in (world id, block,
+  chunk load state, surface height, day/game time, weather, difficulty, game rules, world border,
+  biome). It deliberately cannot write blocks, reach players, run commands, or schedule tasks.
+- `EventBus::subscribe_level` / `subscribe_level_cancellable`, `PluginContext::subscribe_level` /
+  `subscribe_level_cancellable`, `EventBus::listener_count_level_for`, and
+  `dispatch_level_event`.
+- `EventBus` is now a cloneable handle over one shared subscription table and dispatch depth, so a
+  host can hold a handle while a plugin context registers through another.
+
+### Validation
+
+- Unit tests cover shared clones, level listener counts, and level dispatch sharing the recursion
+  budget with server dispatch.
+
 ## [3.7.0] - 2026-12-11
 
 CoreProtect listener-parity release. Existing plugins still load: every new event is additive, the
