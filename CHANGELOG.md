@@ -2,6 +2,30 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.7.0] - 2026-12-11
+
+CoreProtect listener-parity release. Existing plugins still load: every new event is additive, the
+one changed payload only gains fields, and the new `ServerContext` method has a default.
+
+### Added
+
+- Block events: `BlockFertilizeEvent` (clicked block, actor, bone-meal item, and every grown
+  `(pos, state)`), `BlockFormEvent` (old and new state for snow/ice/cobblestone formation), and
+  `CampfireStartEvent` (campfire position, source item, optional player).
+- Player events: `PlayerItemBreakEvent`, `PlayerPickupArrowEvent` (arrow entity plus the produced
+  item), and `PlayerTakeLecternBookEvent`.
+- Client messaging: `PluginMessageEvent`, `PlayerRegisterChannelEvent`,
+  `PlayerUnregisterChannelEvent`, and `ServerContext::send_plugin_message`, a defaulted method that
+  hosts without client messaging reject with `SdkError::Unsupported`. `MockServer` records the
+  payloads (`MockServer::plugin_messages`) so hosts and plugins can be tested end to end.
+- `InventoryMoveItemEvent` now carries `source_holder`, `destination_holder`, `source_slot`, and
+  `destination_slot`, so hopper moves can be located instead of only classified by inventory kind.
+- `CURRENT_API_VERSION` is now `{ major: 3, minor: 7 }`.
+
+### Validation
+
+- New unit tests cover the added event payloads and the plugin-message sink on `LiveServerHost`.
+
 ## [3.6.0] - 2026-12-10
 
 CoreProtect-facing seam release. Existing v3.5.0 plugins compile and load unchanged: every new trait method has a default implementation.

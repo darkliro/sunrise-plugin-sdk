@@ -153,6 +153,19 @@ pub trait ServerContext {
     fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer>;
     fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer>;
     fn broadcast(&mut self, msg: &Component);
+    /// Sends a raw plugin-channel payload to one online player; hosts without client messaging
+    /// return `SdkError::Unsupported`.
+    fn send_plugin_message(
+        &mut self,
+        player: PlayerId,
+        channel: &str,
+        data: &[u8],
+    ) -> SdkResult<()> {
+        let _ = (player, channel, data);
+        Err(SdkError::Unsupported(
+            "send_plugin_message is not supported by this host".to_owned(),
+        ))
+    }
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink;
     fn permissions(&self) -> &dyn PermissionProvider;
     fn permissions_mut(&mut self) -> &mut dyn PermissionProvider;
@@ -240,6 +253,7 @@ pub struct MockServer {
     retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
     scheduler: TestScheduler,
     broadcasts: Vec<Component>,
+    plugin_messages: Vec<(PlayerId, String, Vec<u8>)>,
 }
 
 impl Default for MockServer {
@@ -263,6 +277,7 @@ impl MockServer {
             retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
             scheduler: TestScheduler::new(),
             broadcasts: Vec::new(),
+            plugin_messages: Vec::new(),
         }
     }
 
@@ -395,6 +410,28 @@ impl MockServer {
 
     pub fn broadcasts(&self) -> &[Component] {
         &self.broadcasts
+    }
+
+    /// Every plugin-channel payload sent through [`ServerContext::send_plugin_message`], in order.
+    pub fn plugin_messages(&self) -> &[(PlayerId, String, Vec<u8>)] {
+        &self.plugin_messages
+    }
+
+    /// Records a client-bound plugin-channel payload, rejecting offline recipients.
+    pub fn send_plugin_message(
+        &mut self,
+        player: PlayerId,
+        channel: &str,
+        data: &[u8],
+    ) -> SdkResult<()> {
+        if !self.players.get(&player).is_some_and(|p| p.is_online()) {
+            return Err(SdkError::InvalidArgument(format!(
+                "no online player {player} for plugin channel {channel}"
+            )));
+        }
+        self.plugin_messages
+            .push((player, channel.to_owned(), data.to_vec()));
+        Ok(())
     }
 
     pub fn mock_world(&self, id: &WorldId) -> Option<&MockWorld> {

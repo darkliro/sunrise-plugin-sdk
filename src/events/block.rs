@@ -192,6 +192,45 @@ pub struct BlockPistonRetractEvent {
     pub cancelled: bool,
 }
 
+/// A block changed into `new_state` without a player action, e.g. lava cooling into cobblestone
+/// or snow forming in a cold biome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlockFormEvent {
+    pub pos: BlockPos,
+    pub world: WorldId,
+    pub old_state: BlockState,
+    pub new_state: BlockState,
+    pub cancelled: bool,
+}
+
+/// Bone meal (or a dispenser) applied to `pos`. `blocks` lists the block states the fertilize
+/// wrote, so a listener can log every grown position rather than only the clicked one.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlockFertilizeEvent {
+    pub pos: BlockPos,
+    pub world: WorldId,
+    pub block: BlockState,
+    /// The player who used the bone meal; `None` when a dispenser did.
+    pub player: Option<PlayerId>,
+    pub item: Option<ItemStack>,
+    pub blocks: Vec<(BlockPos, BlockState)>,
+    pub cancelled: bool,
+}
+
+/// An item was consumed to light a campfire. `player` is `None` when the host cannot attribute
+/// the ignition.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CampfireStartEvent {
+    pub pos: BlockPos,
+    pub world: WorldId,
+    pub source: ItemStack,
+    pub player: Option<PlayerId>,
+    pub cancelled: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BlockDispenseEvent {
@@ -219,6 +258,9 @@ impl_cancellable!(
     BlockPistonExtendEvent,
     BlockPistonRetractEvent,
     BlockDispenseEvent,
+    BlockFormEvent,
+    BlockFertilizeEvent,
+    CampfireStartEvent,
 );
 
 #[cfg(test)]
@@ -336,6 +378,53 @@ mod tests {
         assert!(final_handler_ran.load(Ordering::SeqCst));
         assert!(event.drop_items);
         assert_eq!(event.exp_to_drop, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn fertilize_form_and_campfire_events_carry_their_actor() -> SdkResult<()> {
+        let world = WorldId::new("world")?;
+        let cobblestone = BlockState::new(MaterialId::minecraft("cobblestone")?);
+        let lava = BlockState::new(MaterialId::minecraft("lava")?);
+
+        let mut form = BlockFormEvent {
+            pos: BlockPos::new(4, 62, 8),
+            world: world.clone(),
+            old_state: lava,
+            new_state: cobblestone.clone(),
+            cancelled: false,
+        };
+        form.set_cancelled(true);
+        assert!(form.is_cancelled());
+
+        let wheat = BlockState::new(MaterialId::minecraft("wheat")?);
+        let bone_meal = ItemStack::new(MaterialId::minecraft("bone_meal")?, 1)?;
+        let mut fertilize = BlockFertilizeEvent {
+            pos: BlockPos::new(0, 64, 0),
+            world: world.clone(),
+            block: wheat.clone(),
+            player: Some(PlayerId(5)),
+            item: Some(bone_meal.clone()),
+            blocks: vec![(BlockPos::new(0, 64, 0), wheat)],
+            cancelled: false,
+        };
+        assert_eq!(fertilize.player, Some(PlayerId(5)));
+        assert_eq!(fertilize.blocks.len(), 1);
+        fertilize.set_cancelled(true);
+        assert!(fertilize.is_cancelled());
+
+        let campfire = ItemStack::new(MaterialId::minecraft("oak_log")?, 1)?;
+        let mut start = CampfireStartEvent {
+            pos: BlockPos::new(2, 64, 2),
+            world,
+            source: campfire,
+            player: None,
+            cancelled: false,
+        };
+        assert!(start.player.is_none());
+        start.set_cancelled(true);
+        assert!(start.is_cancelled());
+        assert_eq!(bone_meal.amount, 1);
         Ok(())
     }
 

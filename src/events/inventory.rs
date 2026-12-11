@@ -83,6 +83,15 @@ pub struct InventoryMoveItemEvent {
     pub source_kind: InventoryKind,
     pub destination_kind: InventoryKind,
     pub item: ItemStack,
+    /// The holder `item` left, when the host knows it. Hoppers, droppers and containers report
+    /// their block position through [`InventoryHolder::Block`].
+    pub source_holder: Option<InventoryHolder>,
+    /// The holder `item` moved into, when the host knows it.
+    pub destination_holder: Option<InventoryHolder>,
+    /// The slot `item` occupied before the move, when the moving inventory has slots.
+    pub source_slot: Option<i32>,
+    /// The slot `item` lands in, when the destination inventory has slots.
+    pub destination_slot: Option<i32>,
     pub cancelled: bool,
 }
 
@@ -135,6 +144,7 @@ mod tests {
     use super::*;
     use crate::error::SdkResult;
     use crate::event::{EventPriority, dispatch_event};
+    use crate::identity::WorldId;
     use crate::item::MaterialId;
     use crate::live_host::LiveServerHost;
 
@@ -203,12 +213,30 @@ mod tests {
             cancelled: false,
         });
 
-        assert_cancellable_roundtrip(InventoryMoveItemEvent {
+        let hopper_holder = Some(InventoryHolder::Block {
+            world: WorldId::new("minecraft:overworld")?,
+            pos: BlockPos::new(0, 64, 0),
+        });
+        let chest_holder = Some(InventoryHolder::Block {
+            world: WorldId::new("minecraft:overworld")?,
+            pos: BlockPos::new(0, 64, 1),
+        });
+        let moved = InventoryMoveItemEvent {
             source_kind: InventoryKind::Hopper,
             destination_kind: InventoryKind::Chest(3),
             item: iron.clone(),
+            source_holder: hopper_holder.clone(),
+            destination_holder: chest_holder.clone(),
+            source_slot: Some(0),
+            destination_slot: Some(4),
             cancelled: false,
-        });
+        };
+        assert_eq!(moved.source_holder, hopper_holder);
+        assert_eq!(moved.destination_holder, chest_holder);
+        assert_eq!(moved.source_slot, Some(0));
+        let mut moved = moved;
+        moved.set_cancelled(true);
+        assert!(moved.is_cancelled());
 
         assert_cancellable_roundtrip(CraftItemEvent {
             player,

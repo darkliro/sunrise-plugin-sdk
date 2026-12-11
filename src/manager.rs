@@ -1196,7 +1196,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(3, 7)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(3, 8)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))

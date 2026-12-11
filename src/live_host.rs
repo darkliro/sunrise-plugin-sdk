@@ -742,6 +742,15 @@ impl ServerContext for LiveServerHost {
         self.server.broadcast(msg);
     }
 
+    fn send_plugin_message(
+        &mut self,
+        player: PlayerId,
+        channel: &str,
+        data: &[u8],
+    ) -> SdkResult<()> {
+        self.server.send_plugin_message(player, channel, data)
+    }
+
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
         &mut self.feedback
     }

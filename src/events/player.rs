@@ -387,7 +387,65 @@ impl AsyncChatEvent {
     }
 }
 
+/// A tool or armour piece reached zero durability in `player`'s inventory.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerItemBreakEvent {
+    pub player: PlayerId,
+    pub item: ItemStack,
+}
+
+/// A player picked up an arrow entity. Arrows are entities rather than item stacks, so this is
+/// separate from [`EntityPickupItemEvent`](crate::events::entity::EntityPickupItemEvent).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerPickupArrowEvent {
+    pub player: PlayerId,
+    pub arrow: EntityId,
+    /// The arrow item the pickup produced, including its type and metadata.
+    pub item: ItemStack,
+    pub cancelled: bool,
+}
+
+/// A player removed the book from a lectern at `pos`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerTakeLecternBookEvent {
+    pub player: PlayerId,
+    pub world: WorldId,
+    pub pos: BlockPos,
+    pub book: ItemStack,
+    pub cancelled: bool,
+}
+
+/// A raw plugin-channel message a client sent to the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PluginMessageEvent {
+    pub player: PlayerId,
+    pub channel: String,
+    pub data: Vec<u8>,
+}
+
+/// A client registered a plugin channel it can receive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerRegisterChannelEvent {
+    pub player: PlayerId,
+    pub channel: String,
+}
+
+/// A client unregistered a plugin channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerUnregisterChannelEvent {
+    pub player: PlayerId,
+    pub channel: String,
+}
+
 impl_cancellable!(
+    PlayerPickupArrowEvent,
+    PlayerTakeLecternBookEvent,
     PlayerKickEvent,
     PlayerMoveEvent,
     PlayerTeleportEvent,
@@ -413,6 +471,7 @@ mod tests {
     use super::*;
     use crate::error::SdkResult;
     use crate::event::{EventPriority, dispatch_event};
+    use crate::item::MaterialId;
     use crate::live_host::LiveServerHost;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -631,6 +690,58 @@ mod tests {
         };
         stand.set_cancelled(true);
         assert!(stand.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn item_break_lectern_arrow_and_channel_payloads_round_trip() -> SdkResult<()> {
+        let book = ItemStack::new(MaterialId::minecraft("writable_book")?, 1)?;
+        let broken = ItemStack::new(MaterialId::minecraft("diamond_pickaxe")?, 1)?;
+
+        let item_break = PlayerItemBreakEvent {
+            player: PlayerId(4),
+            item: broken,
+        };
+        assert_eq!(
+            item_break.item.material.to_string(),
+            "minecraft:diamond_pickaxe"
+        );
+
+        let mut lectern = PlayerTakeLecternBookEvent {
+            player: PlayerId(4),
+            world: WorldId::new("world")?,
+            pos: BlockPos::new(1, 65, 1),
+            book: book.clone(),
+            cancelled: false,
+        };
+        lectern.set_cancelled(true);
+        assert!(lectern.is_cancelled());
+
+        let mut arrow = PlayerPickupArrowEvent {
+            player: PlayerId(4),
+            arrow: EntityId(88),
+            item: book,
+            cancelled: false,
+        };
+        arrow.set_cancelled(true);
+        assert!(arrow.is_cancelled());
+
+        let message = PluginMessageEvent {
+            player: PlayerId(4),
+            channel: "coreprotect:handshake".to_owned(),
+            data: vec![0, 1, 2, 3],
+        };
+        assert_eq!(message.data.len(), 4);
+        let register = PlayerRegisterChannelEvent {
+            player: PlayerId(4),
+            channel: "coreprotect:data".to_owned(),
+        };
+        assert_eq!(register.channel, "coreprotect:data");
+        let unregister = PlayerUnregisterChannelEvent {
+            player: PlayerId(4),
+            channel: register.channel.clone(),
+        };
+        assert_eq!(unregister.channel, register.channel);
         Ok(())
     }
 }
