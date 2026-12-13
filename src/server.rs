@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
@@ -240,6 +240,49 @@ pub trait CommandHost: ServerContext {
 /// Host-side surface the plugin manager drives; deliberately not implemented for mocks.
 pub trait PluginHost: ServerContext + CommandHost + FoliaHost {}
 
+/// `TestScheduler` stores `FnMut` callbacks that are `Send` but not `Sync`, so it keeps
+/// `MockServer` single-threaded. The scheduler queue here is reached through `&mut` only; the
+/// mutex makes the server shareable across threads without widening the public
+/// [`Scheduler::schedule`] callback bound (that `+ Sync` sweep is deferred to v4).
+struct SharedTestScheduler(Mutex<TestScheduler>);
+
+impl SharedTestScheduler {
+    fn new() -> Self {
+        Self(Mutex::new(TestScheduler::new()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TestScheduler> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl DynScheduler for SharedTestScheduler {
+    fn schedule(
+        &mut self,
+        plugin: &str,
+        schedule: TaskSchedule,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+    ) -> SdkResult<TaskId> {
+        Scheduler::schedule(&mut *self.lock(), plugin, schedule, callback)
+    }
+
+    fn cancel(&mut self, id: TaskId) -> SdkResult<()> {
+        Scheduler::cancel(&mut *self.lock(), id)
+    }
+
+    fn cancel_plugin(&mut self, plugin: &str) -> usize {
+        Scheduler::cancel_plugin(&mut *self.lock(), plugin)
+    }
+
+    fn is_scheduled(&self, id: TaskId) -> bool {
+        Scheduler::is_scheduled(&*self.lock(), id)
+    }
+
+    fn current_tick(&self) -> u64 {
+        Scheduler::current_tick(&*self.lock())
+    }
+}
+
 pub struct MockServer {
     worlds: BTreeMap<WorldId, MockWorld>,
     entity_ids: Arc<AtomicU64>,
@@ -251,7 +294,7 @@ pub struct MockServer {
     data_dir: PathBuf,
     folia_handle: FoliaSchedulerHandle,
     retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
-    scheduler: TestScheduler,
+    scheduler: SharedTestScheduler,
     broadcasts: Vec<Component>,
     plugin_messages: Vec<(PlayerId, String, Vec<u8>)>,
 }
@@ -275,7 +318,7 @@ impl MockServer {
             data_dir: PathBuf::from("plugins"),
             folia_handle: FoliaSchedulerHandle::new(),
             retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
-            scheduler: TestScheduler::new(),
+            scheduler: SharedTestScheduler::new(),
             broadcasts: Vec::new(),
             plugin_messages: Vec::new(),
         }
@@ -405,7 +448,7 @@ impl MockServer {
     }
 
     pub fn tick_scheduler(&mut self, now: u64) -> usize {
-        self.scheduler.tick_at(now)
+        self.scheduler.lock().tick_at(now)
     }
 
     pub fn broadcasts(&self) -> &[Component] {
@@ -507,6 +550,12 @@ mod tests {
     use crate::item::MaterialId;
     use crate::spatial::{BlockPos, Location};
     use crate::world::BlockState;
+
+    #[test]
+    fn mock_server_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MockServer>();
+    }
 
     #[test]
     fn mock_server_shares_injected_folia_queue() {

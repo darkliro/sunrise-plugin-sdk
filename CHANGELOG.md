@@ -6,6 +6,14 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 
 ### Changed
 
+- `EventBus` is now `Send + Sync`: the subscription table lives behind `Arc<Mutex<..>>` with plain
+  maps and an atomic id source. Dispatch snapshots clone handler `Arc`s and drop the registry lock
+  before any handler runs, so a handler may subscribe, unsubscribe, or dispatch re-entrantly.
+- Dispatch depth is tracked per call-chain (thread-local) instead of on the shared bus, so two
+  threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget. The limit stays 16.
+- `MockServer` is now `Send + Sync`; its test scheduler queue is mutex-guarded internally.
+  `LiveServerHost` stays `Send` but not `Sync` until the v4 callback-sync sweep, because plugin and
+  task callbacks are only bounded by `Send`.
 - MSRV is now Rust 1.88, measured rather than aspirational: the crate relies on let-chains
   (stable 1.88) and trait-upcasting coercion (stable 1.86). `Cargo.toml` declares
   `rust-version = "1.88"` and CI checks the crate on a 1.88.0 toolchain, so an older compiler

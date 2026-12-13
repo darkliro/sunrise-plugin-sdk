@@ -1,9 +1,12 @@
 use std::any::{Any, TypeId};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
-use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{SdkError, SdkResult};
 use crate::level::LevelContext;
@@ -136,37 +139,46 @@ struct LevelRegisteredHandler {
 
 #[derive(Default)]
 struct BusInner {
-    next_id: Cell<u64>,
-    handlers: RefCell<HashMap<TypeId, Vec<RegisteredHandler>>>,
-    level_handlers: RefCell<HashMap<TypeId, Vec<LevelRegisteredHandler>>>,
-    dispatch_depth: Cell<usize>,
+    next_id: AtomicU64,
+    handlers: HashMap<TypeId, Vec<RegisteredHandler>>,
+    level_handlers: HashMap<TypeId, Vec<LevelRegisteredHandler>>,
 }
 
-/// Cheaply cloneable handle to one shared subscription table; clones observe the same handlers and
-/// dispatch depth, so a host can keep dispatching while another holder keeps its own handle.
+// Per-thread nesting counter for the dispatch guards. One bus can be shared by several hosts
+// running on different threads; a shared counter would let unrelated chains exhaust
+// `MAX_DISPATCH_DEPTH` together and trip a false depth error.
+thread_local! {
+    /// Per-thread depth of nested dispatches entering this bus.
+    static DISPATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Cheaply cloneable handle to one shared subscription table; clones observe the same handlers.
+///
+/// `EventBus` is `Send + Sync`, so hosts can hand a clone to another thread and keep
+/// subscribing while dispatch runs there. Dispatch depth is *not* shared: it is tracked per
+/// call-chain (per thread) via `DISPATCH_DEPTH`.
 #[derive(Clone)]
 pub struct EventBus {
-    inner: Rc<BusInner>,
+    inner: Arc<Mutex<BusInner>>,
 }
 
 impl Default for EventBus {
     fn default() -> Self {
         Self {
-            inner: Rc::new(BusInner::default()),
+            inner: Arc::new(Mutex::new(BusInner::default())),
         }
     }
 }
 
 impl fmt::Debug for EventBus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let handlers = self.inner.handlers.borrow();
-        let level_handlers = self.inner.level_handlers.borrow();
-        let listener_count: usize = handlers.values().map(Vec::len).sum();
-        let level_listener_count: usize = level_handlers.values().map(Vec::len).sum();
+        let inner = self.lock();
+        let listener_count: usize = inner.handlers.values().map(Vec::len).sum();
+        let level_listener_count: usize = inner.level_handlers.values().map(Vec::len).sum();
         f.debug_struct("EventBus")
-            .field("event_types", &handlers.len())
+            .field("event_types", &inner.handlers.len())
             .field("listener_count", &listener_count)
-            .field("level_event_types", &level_handlers.len())
+            .field("level_event_types", &inner.level_handlers.len())
             .field("level_listener_count", &level_listener_count)
             .finish()
     }
@@ -175,6 +187,12 @@ impl fmt::Debug for EventBus {
 impl EventBus {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Poisoning only means a handler panicked while a snapshot was being taken; the tables stay
+    /// structurally sound, so recover the data instead of failing every later dispatch.
+    fn lock(&self) -> MutexGuard<'_, BusInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn subscribe<E: 'static>(
@@ -263,19 +281,19 @@ impl EventBus {
         )
     }
 
+    /// Clones the handler list and releases the registry lock before any handler runs, so a
+    /// handler may subscribe, unsubscribe, or dispatch again without deadlocking.
     pub(crate) fn snapshot(&self, type_id: TypeId) -> Vec<HandlerFn> {
-        self.inner
+        self.lock()
             .handlers
-            .borrow()
             .get(&type_id)
             .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
             .unwrap_or_default()
     }
 
     pub(crate) fn snapshot_level(&self, type_id: TypeId) -> Vec<LevelHandlerFn> {
-        self.inner
+        self.lock()
             .level_handlers
-            .borrow()
             .get(&type_id)
             .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
             .unwrap_or_default()
@@ -284,9 +302,9 @@ impl EventBus {
     pub fn unsubscribe(&self, owner: EventOwner<'_>, id: SubscriptionId) -> bool {
         let plugin = owner.plugin();
         let mut removed = false;
+        let mut inner = self.lock();
         {
-            let mut handlers = self.inner.handlers.borrow_mut();
-            handlers.retain(|_, entries| {
+            inner.handlers.retain(|_, entries| {
                 if !removed {
                     let before = entries.len();
                     entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
@@ -298,8 +316,7 @@ impl EventBus {
             });
         }
         {
-            let mut handlers = self.inner.level_handlers.borrow_mut();
-            handlers.retain(|_, entries| {
+            inner.level_handlers.retain(|_, entries| {
                 if !removed {
                     let before = entries.len();
                     entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
@@ -316,9 +333,9 @@ impl EventBus {
     pub(crate) fn unsubscribe_plugin(&self, owner: EventOwner<'_>) -> usize {
         let plugin = owner.plugin();
         let mut removed = 0;
+        let mut inner = self.lock();
         {
-            let mut handlers = self.inner.handlers.borrow_mut();
-            handlers.retain(|_, entries| {
+            inner.handlers.retain(|_, entries| {
                 let before = entries.len();
                 entries.retain(|entry| entry.plugin != plugin);
                 removed += before - entries.len();
@@ -326,8 +343,7 @@ impl EventBus {
             });
         }
         {
-            let mut handlers = self.inner.level_handlers.borrow_mut();
-            handlers.retain(|_, entries| {
+            inner.level_handlers.retain(|_, entries| {
                 let before = entries.len();
                 entries.retain(|entry| entry.plugin != plugin);
                 removed += before - entries.len();
@@ -338,56 +354,43 @@ impl EventBus {
     }
 
     pub fn listener_count(&self) -> usize {
-        self.inner
-            .handlers
-            .borrow()
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            + self
-                .inner
-                .level_handlers
-                .borrow()
-                .values()
-                .map(Vec::len)
-                .sum::<usize>()
+        let inner = self.lock();
+        inner.handlers.values().map(Vec::len).sum::<usize>()
+            + inner.level_handlers.values().map(Vec::len).sum::<usize>()
     }
 
     pub fn listener_count_for<E: 'static>(&self) -> usize {
-        self.inner
+        self.lock()
             .handlers
-            .borrow()
             .get(&TypeId::of::<E>())
             .map_or(0, Vec::len)
     }
 
     pub fn listener_count_level_for<E: 'static>(&self) -> usize {
-        self.inner
+        self.lock()
             .level_handlers
-            .borrow()
             .get(&TypeId::of::<E>())
             .map_or(0, Vec::len)
     }
 
     pub(crate) fn enter_dispatch(&self) -> SdkResult<()> {
-        let depth = self.inner.dispatch_depth.get();
-        if depth >= MAX_DISPATCH_DEPTH {
-            return Err(SdkError::PluginError(format!(
-                "max event dispatch depth ({MAX_DISPATCH_DEPTH}) exceeded"
-            )));
-        }
-        self.inner.dispatch_depth.set(depth + 1);
-        Ok(())
+        DISPATCH_DEPTH.with(|depth| {
+            if depth.get() >= MAX_DISPATCH_DEPTH {
+                return Err(SdkError::PluginError(format!(
+                    "max event dispatch depth ({MAX_DISPATCH_DEPTH}) exceeded"
+                )));
+            }
+            depth.set(depth.get() + 1);
+            Ok(())
+        })
     }
 
     pub(crate) fn exit_dispatch(&self) {
-        self.inner
-            .dispatch_depth
-            .set(self.inner.dispatch_depth.get().saturating_sub(1));
+        DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 
     pub fn dispatch_depth(&self) -> usize {
-        self.inner.dispatch_depth.get()
+        DISPATCH_DEPTH.with(Cell::get)
     }
 
     fn register(
@@ -397,16 +400,20 @@ impl EventBus {
         priority: EventPriority,
         handler: HandlerFn,
     ) -> SubscriptionId {
-        let id = SubscriptionId(self.inner.next_id.get().saturating_add(1));
-        self.inner.next_id.set(id.0);
+        let mut inner = self.lock();
+        let id = SubscriptionId(
+            inner
+                .next_id
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1),
+        );
         let entry = RegisteredHandler {
             id,
             plugin,
             priority,
             handler,
         };
-        let mut handlers = self.inner.handlers.borrow_mut();
-        let entries = handlers.entry(type_id).or_default();
+        let entries = inner.handlers.entry(type_id).or_default();
         let insert_idx = entries
             .iter()
             .position(|existing| existing.priority > priority)
@@ -422,16 +429,20 @@ impl EventBus {
         priority: EventPriority,
         handler: LevelHandlerFn,
     ) -> SubscriptionId {
-        let id = SubscriptionId(self.inner.next_id.get().saturating_add(1));
-        self.inner.next_id.set(id.0);
+        let mut inner = self.lock();
+        let id = SubscriptionId(
+            inner
+                .next_id
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1),
+        );
         let entry = LevelRegisteredHandler {
             id,
             plugin,
             priority,
             handler,
         };
-        let mut handlers = self.inner.level_handlers.borrow_mut();
-        let entries = handlers.entry(type_id).or_default();
+        let entries = inner.level_handlers.entry(type_id).or_default();
         let insert_idx = entries
             .iter()
             .position(|existing| existing.priority > priority)
@@ -482,6 +493,8 @@ pub fn dispatch_sub_event<E: SubEvent>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -909,6 +922,145 @@ mod tests {
         assert_eq!(event.damage, 20.0);
         assert!(event.cancelled);
         assert_eq!(event.radius, 5.0);
+        Ok(())
+    }
+
+    #[test]
+    fn event_bus_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<EventBus>();
+    }
+
+    #[test]
+    fn shared_bus_depth_is_per_thread() -> SdkResult<()> {
+        fn climb(bus: &EventBus, barrier: &Barrier) -> SdkResult<()> {
+            for _ in 0..MAX_DISPATCH_DEPTH / 2 {
+                bus.enter_dispatch()?;
+            }
+            barrier.wait();
+            for _ in 0..MAX_DISPATCH_DEPTH / 2 {
+                bus.enter_dispatch()?;
+            }
+            assert_eq!(bus.dispatch_depth(), MAX_DISPATCH_DEPTH);
+            assert!(bus.enter_dispatch().is_err());
+            for _ in 0..MAX_DISPATCH_DEPTH {
+                bus.exit_dispatch();
+            }
+            assert_eq!(bus.dispatch_depth(), 0);
+            Ok(())
+        }
+
+        let bus = EventBus::new();
+        let barrier = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let bus = bus.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || climb(&bus, &barrier))
+            })
+            .collect();
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| SdkError::PluginError("dispatch worker panicked".to_owned()))??;
+        }
+        assert_eq!(bus.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn two_threads_dispatch_to_max_depth_without_false_trip() -> SdkResult<()> {
+        struct LoopEvent {
+            count: usize,
+        }
+
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut host = LiveServerHost::new();
+                    host.event_bus_mut().subscribe(
+                        EventOwner::new("p"),
+                        EventPriority::Normal,
+                        |e: &mut LoopEvent, ctx| {
+                            e.count += 1;
+                            let _ = dispatch_event(ctx, e);
+                        },
+                    );
+                    let mut event = LoopEvent { count: 0 };
+                    let res = dispatch_event(&mut host, &mut event);
+                    (res, event.count, host.dispatch_depth())
+                })
+            })
+            .collect();
+        for worker in workers {
+            let (res, count, depth) = worker
+                .join()
+                .map_err(|_| SdkError::PluginError("dispatch worker panicked".to_owned()))?;
+            res?;
+            assert_eq!(count, MAX_DISPATCH_DEPTH);
+            assert_eq!(depth, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reentrant_dispatch_reports_nested_depth_and_allows_registry_writes() -> SdkResult<()> {
+        struct Outer;
+        struct Inner;
+
+        let depths = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let late_hits = Arc::new(AtomicUsize::new(0));
+        let mut host = LiveServerHost::new();
+
+        {
+            let depths = Arc::clone(&depths);
+            let late_hits = Arc::clone(&late_hits);
+            host.event_bus_mut().subscribe(
+                EventOwner::new("p"),
+                EventPriority::Normal,
+                move |_e: &mut Outer, ctx| {
+                    if let Ok(mut log) = depths.lock() {
+                        log.push(ctx.dispatch_depth());
+                    }
+                    let late_hits = Arc::clone(&late_hits);
+                    ctx.event_bus().subscribe(
+                        EventOwner::new("late"),
+                        EventPriority::Normal,
+                        move |_e: &mut Outer, _| {
+                            late_hits.fetch_add(1, Ordering::Relaxed);
+                        },
+                    );
+                    let mut inner = Inner;
+                    let _ = dispatch_event(ctx, &mut inner);
+                    if let Ok(mut log) = depths.lock() {
+                        log.push(ctx.dispatch_depth());
+                    }
+                },
+            );
+        }
+        {
+            let depths = Arc::clone(&depths);
+            host.event_bus_mut().subscribe(
+                EventOwner::new("p"),
+                EventPriority::Normal,
+                move |_e: &mut Inner, ctx| {
+                    if let Ok(mut log) = depths.lock() {
+                        log.push(ctx.dispatch_depth());
+                    }
+                },
+            );
+        }
+
+        dispatch_event(&mut host, &mut Outer)?;
+
+        let recorded = depths.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(recorded, vec![1, 2, 1]);
+        assert_eq!(late_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(host.dispatch_depth(), 0);
+
+        dispatch_event(&mut host, &mut Outer)?;
+        assert_eq!(late_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(host.dispatch_depth(), 0);
         Ok(())
     }
 }

@@ -882,6 +882,15 @@ mod tests {
     use crate::scheduler::TaskSchedule;
     use crate::world::MockWorld;
 
+    /// `LiveServerHost` stays `!Sync` until the v4 callback-sync sweep: it owns plugin and task
+    /// callbacks that are only `Send`, and `ServerContext` is `&mut` on the tick thread anyway.
+    /// Being `Send` is enough to build a host on one thread and drive it from another.
+    #[test]
+    fn live_server_host_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<LiveServerHost>();
+    }
+
     #[test]
     fn live_server_host_is_object_safe_server_context() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
