@@ -19,7 +19,7 @@ use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::lifecycle::{PluginLogger, RecordingLogger};
 use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
-use crate::plugin::ServiceRegistry;
+use crate::plugin::{ServiceOwner, ServiceRegistry};
 use crate::recipe::RecipeRegistry;
 use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
 use crate::scoreboard::Scoreboard;
@@ -28,6 +28,10 @@ use crate::world::{MockWorld, World};
 pub const MAX_DISPATCH_DEPTH: usize = 16;
 
 pub const DEFAULT_WORLD_ID: &str = "overworld";
+
+/// Owner tag for host-registered commands and services. Deliberately crate-private: hosts mint it
+/// through [`CommandHost`], so no caller outside this crate can forge a host owner.
+pub(crate) const HOST_OWNER: &str = "sunrise.host";
 
 // Dyn-compatible mirror of `Scheduler` since `Scheduler::schedule` takes `impl Into<String>`.
 pub trait DynScheduler {
@@ -233,8 +237,56 @@ pub trait ServerContext {
 }
 
 /// Host-only registry mutation for plugin shutdown; plugins only ever receive [`ServerContext`].
+///
+/// Host owners are minted inside this crate, so nothing outside can name them:
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner = CommandOwner::host();
+/// ```
+///
+/// The generic service method is `Self: Sized` so this trait stays usable as `dyn PluginHost`.
 pub trait CommandHost: ServerContext {
     fn commands_mut(&mut self) -> &mut CommandDispatcher;
+
+    /// Registers a command owned by the host rather than by a plugin.
+    fn register_host_command(
+        &mut self,
+        spec: CommandSpec,
+        handler: CommandHandler,
+    ) -> SdkResult<()> {
+        self.register_command(CommandOwner::host(), spec, handler)
+    }
+
+    /// Host-owned command registration with a tab completer; see [`Self::register_host_command`].
+    fn register_host_command_with_completer(
+        &mut self,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) -> SdkResult<()> {
+        self.register_command_with_completer(CommandOwner::host(), spec, handler, completer)
+    }
+
+    /// Registers a service owned by the host; a plugin cannot replace it by registering the same
+    /// type, because the registry rejects a different owner.
+    fn register_host_service<T: Send + Sync + 'static>(&mut self, service: Arc<T>) -> SdkResult<()>
+    where
+        Self: Sized,
+    {
+        self.services_mut().register(ServiceOwner::host(), service)
+    }
+
+    /// Removes every host-registered command, mirroring plugin teardown.
+    fn unregister_host_commands(&mut self) -> usize {
+        self.commands_mut().unregister_plugin(HOST_OWNER)
+    }
+
+    /// Removes every host-registered service, mirroring plugin teardown.
+    fn unregister_host_services(&mut self) -> usize {
+        self.services_mut().unregister_plugin(HOST_OWNER)
+    }
 }
 
 /// Host-side surface the plugin manager drives; deliberately not implemented for mocks.
@@ -546,10 +598,66 @@ impl Server for MockServer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::actor::{CommandActor, VecMessageSink};
     use crate::item::MaterialId;
+    use crate::live_host::LiveServerHost;
+    use crate::plugin::CommandResult;
     use crate::spatial::{BlockPos, Location};
     use crate::world::BlockState;
+
+    #[test]
+    fn host_registers_and_tears_down_its_own_command() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        host.register_host_command(
+            CommandSpec::new("sunrise").alias("sr"),
+            Box::new(move |_ctx, _server, _sink| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                CommandResult::Ok(Some("host".to_owned()))
+            }),
+        )?;
+
+        let takeover = host.plugin_context("rogue").register_command(
+            CommandSpec::new("sunrise"),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
+        assert!(matches!(takeover, Err(SdkError::PluginError(_))));
+
+        let dispatcher = std::mem::take(host.commands_mut());
+        let mut sink = VecMessageSink::new();
+        assert_eq!(
+            dispatcher.dispatch(&CommandActor::console(), &mut host, "/sr", &mut sink),
+            Ok(CommandResult::Ok(Some("host".to_owned())))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        *host.commands_mut() = dispatcher;
+        assert_eq!(host.commands().command_count(), 1);
+        assert_eq!(host.unregister_host_commands(), 1);
+        assert_eq!(host.commands().command_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn host_registers_and_tears_down_its_own_service() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        host.register_host_service(Arc::new(7u32))?;
+        assert_eq!(host.services().get::<u32>(), Some(Arc::new(7u32)));
+
+        let replaced = host
+            .plugin_context("rogue")
+            .register_service(Arc::new(9u32));
+        assert!(matches!(replaced, Err(SdkError::PluginError(_))));
+        assert_eq!(host.services().get::<u32>(), Some(Arc::new(7u32)));
+
+        assert_eq!(host.unregister_host_services(), 1);
+        assert!(!host.services().contains::<u32>());
+        Ok(())
+    }
 
     #[test]
     fn mock_server_is_send_and_sync() {

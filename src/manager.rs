@@ -15,7 +15,7 @@ use crate::level::LevelContext;
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
 use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode};
-use crate::server::{PluginHost, ServerContext};
+use crate::server::{HOST_OWNER, PluginHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginState {
@@ -248,6 +248,11 @@ impl PluginManager {
 
     pub fn register(&mut self, plugin: Box<dyn Plugin>) -> SdkResult<()> {
         let name = plugin.meta().name.clone();
+        if name == HOST_OWNER {
+            return Err(SdkError::PluginError(format!(
+                "plugin name '{HOST_OWNER}' is reserved for the host"
+            )));
+        }
         if self.entries.contains_key(&name) {
             return Err(SdkError::PluginError(format!(
                 "duplicate plugin name: {name}"
@@ -799,6 +804,23 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn host_owner_name_is_reserved_for_the_host() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        let result = manager.register(Box::new(RecordingPlugin::new(
+            HOST_OWNER,
+            &[],
+            &[],
+            Arc::clone(&log),
+        )));
+        assert!(matches!(
+            result,
+            Err(SdkError::PluginError(message)) if message.contains("reserved")
+        ));
+        assert!(manager.enabled_plugins().is_empty());
     }
 
     #[test]

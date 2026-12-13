@@ -88,12 +88,21 @@ impl CommandResult {
 }
 
 /// Unforgeable service-registration owner; only [`PluginContext`](crate::manager::PluginContext)
-/// mints one.
+/// and the crate-internal host surface mint one.
 ///
 /// ```compile_fail
 /// use sunrise_plugin_sdk::prelude::*;
 ///
 /// let owner = ServiceOwner::new("rogue");
+/// ```
+///
+/// The host owner has no public constructor either; hosts register through
+/// [`CommandHost`](crate::server::CommandHost).
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner = ServiceOwner::host();
 /// ```
 #[derive(Clone, Copy)]
 pub struct ServiceOwner<'a> {
@@ -103,6 +112,10 @@ pub struct ServiceOwner<'a> {
 impl<'a> ServiceOwner<'a> {
     pub(crate) const fn new(plugin: &'a str) -> Self {
         Self { plugin }
+    }
+
+    pub(crate) const fn host() -> Self {
+        Self::new(crate::server::HOST_OWNER)
     }
 
     /// Name of the plugin this token was minted for.

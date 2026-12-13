@@ -162,12 +162,22 @@ struct RegisteredCommand {
     completer: Option<TabCompleter>,
 }
 
-/// Unforgeable registration owner; only [`PluginContext`](crate::manager::PluginContext) mints one.
+/// Unforgeable registration owner; only [`PluginContext`](crate::manager::PluginContext) and the
+/// crate-internal host surface mint one.
 ///
 /// ```compile_fail
 /// use sunrise_plugin_sdk::prelude::*;
 ///
 /// let owner = CommandOwner::new("rogue");
+/// ```
+///
+/// The host owner has no public constructor either; hosts register through
+/// [`CommandHost`](crate::server::CommandHost).
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner = CommandOwner::host();
 /// ```
 pub struct CommandOwner<'a> {
     plugin: &'a str,
@@ -178,12 +188,18 @@ impl<'a> CommandOwner<'a> {
         Self { plugin }
     }
 
+    pub(crate) const fn host() -> Self {
+        Self::new(crate::server::HOST_OWNER)
+    }
+
     pub(crate) const fn plugin(&self) -> &'a str {
         self.plugin
     }
 }
 
-/// Registry of plugin commands; plugins register through [`PluginContext`](crate::manager::PluginContext) only.
+/// Registry of plugin commands; plugins register through [`PluginContext`](crate::manager::PluginContext)
+/// only, and hosts through [`CommandHost`](crate::server::CommandHost). Every entry point below
+/// needs a [`CommandOwner`] token, which plugins and downstream crates cannot mint.
 ///
 /// ```compile_fail
 /// use sunrise_plugin_sdk::prelude::*;
@@ -198,7 +214,7 @@ impl<'a> CommandOwner<'a> {
 ///
 /// let mut dispatcher = CommandDispatcher::new();
 /// let handler: CommandHandler = Box::new(|_ctx, _server, _sink| CommandResult::Ok(None));
-/// dispatcher.register_for("rogue", CommandSpec::new("pay"), handler);
+/// dispatcher.register(CommandOwner::host(), CommandSpec::new("pay"), handler);
 /// ```
 ///
 /// ```compile_fail
@@ -229,13 +245,37 @@ impl CommandDispatcher {
         Self::default()
     }
 
+    /// Registers `spec` for `owner`. Public but token-bound: [`CommandOwner`] is minted only
+    /// inside this crate, so plugins reach registration through
+    /// [`PluginContext`](crate::manager::PluginContext) and hosts through
+    /// [`CommandHost::register_host_command`](crate::server::CommandHost::register_host_command).
+    pub fn register(
+        &mut self,
+        owner: CommandOwner<'_>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+    ) -> SdkResult<()> {
+        self.insert_for(owner.plugin().to_owned(), spec, handler, None)
+    }
+
+    /// Token-bound registration with a tab completer; see [`Self::register`].
+    pub fn register_with_completer(
+        &mut self,
+        owner: CommandOwner<'_>,
+        spec: CommandSpec,
+        handler: CommandHandler,
+        completer: TabCompleter,
+    ) -> SdkResult<()> {
+        self.insert_for(owner.plugin().to_owned(), spec, handler, Some(completer))
+    }
+
     #[cfg(test)]
-    pub(crate) fn register(&mut self, spec: CommandSpec, handler: CommandHandler) {
+    fn register_unowned(&mut self, spec: CommandSpec, handler: CommandHandler) {
         self.insert(None, spec, handler, None);
     }
 
     #[cfg(test)]
-    pub(crate) fn register_with_completer(
+    fn register_unowned_with_completer(
         &mut self,
         spec: CommandSpec,
         handler: CommandHandler,
@@ -769,7 +809,7 @@ mod tests {
             .arg(ArgSpec::required("message"))
             .arg(ArgSpec::required("source"));
 
-        dispatcher.register(
+        dispatcher.register_unowned(
             spec,
             Box::new(|ctx, _server, sink| {
                 sink.send_message(&format!("{}:{}", ctx.label, ctx.args.join("|")));
@@ -815,7 +855,7 @@ mod tests {
             .arg(ArgSpec::required("player"))
             .arg(ArgSpec::optional("reason"));
 
-        dispatcher.register(
+        dispatcher.register_unowned(
             spec,
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
         );
@@ -861,7 +901,7 @@ mod tests {
                     .arg(ArgSpec::required("name")),
             );
 
-        dispatcher.register(
+        dispatcher.register_unowned(
             spec,
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
         );
@@ -897,7 +937,7 @@ mod tests {
     #[test]
     fn tab_complete_filters_commands_subcommands_and_arg_suggestions() {
         let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register(
+        dispatcher.register_unowned(
             CommandSpec::new("gamemode")
                 .alias("gm")
                 .permission("sunrise.gamemode")
@@ -909,7 +949,7 @@ mod tests {
                 .arg(ArgSpec::optional("player").with_suggestions(["Steve", "Alex"])),
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
         );
-        dispatcher.register(
+        dispatcher.register_unowned(
             CommandSpec::new("warp")
                 .subcommand(
                     CommandSpec::new("set")
@@ -959,11 +999,11 @@ mod tests {
     #[test]
     fn reregister_replaces_old_aliases() {
         let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register(
+        dispatcher.register_unowned(
             CommandSpec::new("home").alias("h"),
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("v1".to_owned()))),
         );
-        dispatcher.register(
+        dispatcher.register_unowned(
             CommandSpec::new("home").alias("hm"),
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(Some("v2".to_owned()))),
         );
@@ -983,7 +1023,7 @@ mod tests {
     #[test]
     fn dispatch_hands_server_context_to_handlers() -> SdkResult<()> {
         let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register(
+        dispatcher.register_unowned(
             CommandSpec::new("who").permission("sunrise.who"),
             Box::new(|_ctx, server, sink| {
                 let online = server.online_player_ids().len();
@@ -1013,7 +1053,7 @@ mod tests {
     #[test]
     fn tab_complete_uses_context_aware_completer() -> SdkResult<()> {
         let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register_with_completer(
+        dispatcher.register_unowned_with_completer(
             CommandSpec::new("msg").arg(ArgSpec::required("player")),
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
             Box::new(|ctx, server, arg_index, prefix| {
@@ -1060,7 +1100,7 @@ mod tests {
     #[test]
     fn tab_complete_uses_argument_types() {
         let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register(
+        dispatcher.register_unowned(
             CommandSpec::new("gamemode")
                 .arg(ArgSpec::required("mode").with_type(ArgumentType::GameMode)),
             Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),

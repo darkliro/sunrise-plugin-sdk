@@ -6,10 +6,7 @@
 //! for messages and deferred work. A narrow host returns `false` from the default and never
 //! calls the closure. Hosts implement it for the duration of one dispatch.
 
-#[path = "level_server.rs"]
-pub mod level_server;
-
-pub use level_server::{LevelServerContext, LevelTask, TestLevelServer, WorldServerState};
+pub use crate::level_server::{LevelServerContext, LevelTask, TestLevelServer, WorldServerState};
 
 use std::any::TypeId;
 
