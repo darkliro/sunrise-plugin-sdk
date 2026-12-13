@@ -11,8 +11,8 @@ still see their raw `&[String]` arguments.
 ### Added
 
 - `CommandContext::parsed`: typed command arguments (integer, bool, block position, entity
-  selector, quoted string, greedy string) parsed once per invocation into `ParsedArgs`, while the
-  raw `&[String]` arguments stay available unchanged.
+  selector, quoted string, greedy string) parsed on each call (validation already ran) into
+  `ParsedArgs`, while the raw `&[String]` arguments stay available unchanged.
 - `ContainerWorld`, an additive world capability for container block access. `World::with_container`
   remains as a deprecated default that returns `false` unless overridden, with removal scheduled
   for v4; hosts implement the capability trait instead.

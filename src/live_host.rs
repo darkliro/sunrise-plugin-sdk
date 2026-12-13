@@ -885,6 +885,21 @@ mod tests {
     /// `LiveServerHost` stays `!Sync` until the v4 callback-sync sweep: it owns plugin and task
     /// callbacks that are only `Send`, and `ServerContext` is `&mut` on the tick thread anyway.
     /// Being `Send` is enough to build a host on one thread and drive it from another.
+    ///
+    /// The `!Sync` half is pinned by the compile-time assertion below, so adding a `+ Sync`
+    /// callback fails the build instead of silently widening the documented contract.
+    const _: fn() = || {
+        // `assert_not_impl_any!` in miniature: both impls apply when `LiveServerHost` is `Sync`,
+        // leaving the `_` in `AmbiguousIfSync<_>` ambiguous and turning the drift into an error.
+        trait AmbiguousIfSync<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<Invalid> for T {}
+        struct Invalid;
+        let _ = <LiveServerHost as AmbiguousIfSync<_>>::some_item;
+    };
+
     #[test]
     fn live_server_host_is_send() {
         fn assert_send<T: Send>() {}

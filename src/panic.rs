@@ -8,8 +8,8 @@
 //! Reporting is deliberately panic-free: a payload is reduced to a redacted message (string
 //! payloads only, control characters removed, length capped), the logger call and the optional
 //! fault hook each run inside their own `catch_unwind`, and stderr is the last-resort fallback.
-//! Faults are counted in a process-wide atomic; [`set_fault_hook`] is the seam a future fault
-//! ring can attach to.
+//! Faults are counted in a process-wide atomic, and [`set_fault_hook`] lets the per-bus fault
+//! ring (see [`crate::event::EventBus::faults`]) observe each one without widening this path.
 
 use std::any::Any;
 use std::io::Write;
@@ -29,9 +29,11 @@ const MAX_PANIC_MESSAGE_BYTES: usize = 256;
 
 static HANDLER_FAULTS: AtomicU64 = AtomicU64::new(0);
 
-/// One captured handler fault. `message` is already redacted; never log the raw payload.
+/// One captured handler fault as the containment path sees it, before the bus enriches it into
+/// the public [`crate::event::FaultRecord`]. `message` is already redacted; never log the raw
+/// payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FaultRecord {
+pub(crate) struct PanicReport {
     pub(crate) plugin: String,
     pub(crate) subscription: u64,
     pub(crate) event: &'static str,
@@ -39,7 +41,7 @@ pub(crate) struct FaultRecord {
     pub(crate) total: u64,
 }
 
-type FaultHook = Arc<dyn Fn(&FaultRecord) + Send + Sync>;
+type FaultHook = Arc<dyn Fn(&PanicReport) + Send + Sync>;
 
 static FAULT_HOOK: RwLock<Option<FaultHook>> = RwLock::new(None);
 
@@ -49,7 +51,7 @@ pub(crate) fn fault_count() -> u64 {
     HANDLER_FAULTS.load(Ordering::Relaxed)
 }
 
-/// Installs the process-wide fault hook a future fault ring will read from. Replaces any hook.
+/// Installs the process-wide fault hook the per-bus fault ring reads faults from. Replaces any hook.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_fault_hook(hook: FaultHook) {
     let mut slot = FAULT_HOOK.write().unwrap_or_else(PoisonError::into_inner);
@@ -66,9 +68,9 @@ pub(crate) fn record_fault(
     subscription: u64,
     event: &'static str,
     payload: &(dyn Any + Send),
-) -> FaultRecord {
+) -> PanicReport {
     let total = HANDLER_FAULTS.fetch_add(1, Ordering::Relaxed) + 1;
-    let record = FaultRecord {
+    let record = PanicReport {
         plugin: redact(plugin),
         subscription,
         event,
@@ -104,7 +106,7 @@ fn redact(raw: &str) -> String {
     out
 }
 
-fn log_record(logger: Option<&dyn PluginLogger>, record: &FaultRecord) {
+fn log_record(logger: Option<&dyn PluginLogger>, record: &PanicReport) {
     let line = format!(
         "contained handler panic in plugin '{}' (subscription {}) while dispatching {}: {} [fault #{}]",
         record.plugin, record.subscription, record.event, record.message, record.total
@@ -121,7 +123,7 @@ fn log_record(logger: Option<&dyn PluginLogger>, record: &FaultRecord) {
     }
 }
 
-fn notify_hook(record: &FaultRecord) {
+fn notify_hook(record: &PanicReport) {
     let hook = FAULT_HOOK
         .read()
         .unwrap_or_else(PoisonError::into_inner)

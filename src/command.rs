@@ -170,6 +170,9 @@ impl<'a> CommandContext<'a> {
     /// The dispatcher validates these same values before a handler runs, so a failure here can
     /// only mean the context was built outside dispatch; that path returns an empty set instead of
     /// panicking.
+    ///
+    /// Each call re-parses the raw arguments; that is cheap for the handful of arguments a command
+    /// has, but read the values once and reuse them rather than calling this in a loop.
     #[must_use]
     pub fn parsed(&self) -> ParsedArgs {
         let (spec, args) = resolve_leaf_spec(self.spec, self.args);

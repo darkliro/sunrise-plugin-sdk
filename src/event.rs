@@ -1499,7 +1499,7 @@ mod tests {
 
         let hook_hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&hook_hits);
-        fault::set_fault_hook(Arc::new(move |_record: &fault::FaultRecord| {
+        fault::set_fault_hook(Arc::new(move |_record: &fault::PanicReport| {
             seen.fetch_add(1, Ordering::SeqCst);
             panic!("hook boom");
         }));
@@ -1876,7 +1876,7 @@ mod tests {
             EventPriority::High,
             |_e: &mut ReportEvent, _| panic!("report\nboom\u{1b}[31m"),
         );
-        fault::set_fault_hook(Arc::new(|_record: &fault::FaultRecord| panic!("hook boom")));
+        fault::set_fault_hook(Arc::new(|_record: &fault::PanicReport| panic!("hook boom")));
 
         dispatch_event(&mut host, &mut ReportEvent)?;
 

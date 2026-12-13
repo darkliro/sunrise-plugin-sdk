@@ -50,6 +50,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
 
+  loom:
+    name: loom / stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/loom
+      - run: cargo test --manifest-path tests/loom/Cargo.toml
+
   doc:
     name: doc
     runs-on: ubuntu-latest
