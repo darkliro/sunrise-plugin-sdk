@@ -1,0 +1,20 @@
+[package]
+name = "sunrise-plugin-sdk-loom-tests"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Opt-in loom model and concurrency stress suites for the sunrise-plugin-sdk event bus"
+license = "MIT"
+
+[features]
+default = []
+# Enables `tests/bus_model_loom.rs`. Off by default so a plain `cargo test` here stays free of
+# third-party dependencies. See README.md.
+loom-test = ["dep:loom"]
+
+[dependencies]
+loom = { version = "0.7", optional = true }
+
+[dev-dependencies]
+sunrise-plugin-sdk = { path = "../.." }
