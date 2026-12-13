@@ -9,8 +9,17 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 - `EventBus` is now `Send + Sync`: the subscription table lives behind `Arc<Mutex<..>>` with plain
   maps and an atomic id source. Dispatch snapshots clone handler `Arc`s and drop the registry lock
   before any handler runs, so a handler may subscribe, unsubscribe, or dispatch re-entrantly.
-- Dispatch depth is tracked per call-chain (thread-local) instead of on the shared bus, so two
+- Dispatch-depth bookkeeping is per call-chain (thread-local) instead of on the shared bus, so two
   threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget. The limit stays 16.
+- Event-dispatch panic handling is split by fault semantics. Notification dispatch
+  (`dispatch_event`, `dispatch_sub_event`, `dispatch_level_event`) catches each panicking handler,
+  reports it through a panic-free fault reporter, and keeps dispatching siblings; a fault in the
+  parent phase of a sub-event skips `apply_parent` instead of copying a half-mutated parent.
+  Mutation paths use `dispatch_event_deny_on_panic`, which cancels the event, stops the remaining
+  siblings, and returns `SdkError::PluginError` naming the plugin and subscription.
+- Panic containment now refuses to build under `panic = "abort"` (a `compile_error!` in
+  `src/panic.rs`), because no guard can run there. `panic = "unwind"` is a build requirement, not
+  an assumption.
 - `MockServer` is now `Send + Sync`; its test scheduler queue is mutex-guarded internally.
   `LiveServerHost` stays `Send` but not `Sync` until the v4 callback-sync sweep, because plugin and
   task callbacks are only bounded by `Send`.
@@ -21,6 +30,16 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 
 ### Added
 
+- Host-emission parity ledger (`parity/PARITY_LEDGER.toml`): one `[[family]]` row per
+  CoreProtect listener family, recording the SDK events it requires and whether the engine host
+  emits them today, with `family_count`, `emitted_count`, and `event_total` drift-gated.
+  `python3 tools/parity_check.py . --strict` rejects a ledger whose counts, families, or declared
+  event types no longer match the reference set or the crate.
+- A real plugin template. `templates/new-sunrise-plugin` is now a complete, standalone plugin
+  (config store, data-directory marker, one command with a required argument, one event
+  subscription, and teardown), rendered by `tools/scaffold.sh` with the plugin name and command
+  label substituted. It declares `ApiVersion::new(3, 8)` and carries an empty `[workspace]` so a
+  scaffolded copy is never absorbed into another Cargo project.
 - CI gates: `fmt`, `clippy -D warnings`, `test --all-features`, `doc` with warnings denied,
   a required `cargo deny` policy check, and the MSRV job. `deny.toml` permits only permissive
   licenses, one version per crate, and crates.io as the only source.

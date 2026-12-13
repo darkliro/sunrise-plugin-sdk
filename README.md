@@ -4,8 +4,8 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 3.3.0
-- **Edition:** 2024 (Rust 1.85+)
+- **Version:** 3.8.0
+- **Edition:** 2024 (Rust 1.88+ MSRV)
 - **License:** MIT
 - **Default features:** none
 - **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
@@ -14,7 +14,7 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 **Zero-dependency core.** The only optional dependency is `serde`. Everything else — component text, Brigadier-like command arguments, inventories, PDC, scheduler queues, the mock server — lives in this crate, so a plugin can be built and tested without dragging in a server build.
 
-**Panics are not an error channel.** `#![deny(clippy::unwrap_used, clippy::expect_used)]` is applied crate-wide, and the runtime treats a plugin panic as a contained fault rather than a process abort. A plugin that panics in a lifecycle hook, event handler, or Folia task is isolated and torn down by the host (see [Security contract](#architecture--security-contract-v330)).
+**Panics are not an error channel.** `#![deny(clippy::unwrap_used, clippy::expect_used)]` is applied crate-wide, and the runtime treats a plugin panic as a contained fault rather than a process abort. Notification dispatch and Folia callbacks contain a panicking handler and keep going; mutation paths use `dispatch_event_deny_on_panic`, which cancels the event and returns `SdkError::PluginError`. Lifecycle-hook faults also become `PluginError` and quarantine the plugin as `PluginState::Failed`; reload `save_state`/`restore_state` faults become `PluginError` (see [Panic isolation](#panic-isolation)). Containment needs a `panic = "unwind"` build; the crate refuses to compile under `panic = "abort"`.
 
 **Paper/Folia ergonomics with Rust safety.** The API mirrors the shape Bukkit/Paper developers expect (`Plugin` lifecycle, `EventPriority`, cancellable events, `CommandSpec`, `Component`, world/player scoping, region and entity schedulers) but replaces shared mutable global state with scoped, non-reentrant access (`with_world`, `with_player`) and unforgeable ownership tokens.
 
@@ -28,9 +28,9 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.3.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.8.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.3.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.8.0", features = ["serde"] }
 ```
 
 Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`.
@@ -147,9 +147,9 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 
 Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a context for another plugin's name; the compile-fail doctests in the source enforce it.
 
-## Architecture & Security contract (v3.3.0)
+## Architecture & Security contract
 
-v3.3.0 is the "owner-bound" release: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted.
+The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v3.8) without weakening those guarantees.
 
 ### Unforgeable owner tokens
 
@@ -161,7 +161,14 @@ v3.3.0 is the "owner-bound" release: every registry entry, scheduler task, and c
 
 ### Panic isolation
 
-Lifecycle hooks (`on_load`, `on_enable`, `on_disable`) run under `catch_unwind(AssertUnwindSafe(..))`. A panic is converted into `SdkError::PluginError` with the panic payload, and the plugin is marked `PluginState::Failed` instead of unwinding into the server tick. Event dispatch and every Folia scheduler callback (global, region, entity, async, repeating, and retired-entity tasks) apply the same containment, so one broken plugin cannot abort a tick or poison another plugin's task.
+Every lifecycle hook (`on_load`, `on_enable`, `on_disable`) runs under `catch_unwind(AssertUnwindSafe(..))`. A panic becomes `SdkError::PluginError` carrying the panic payload, and the plugin is marked `PluginState::Failed` instead of unwinding into the server tick; its registrations are rolled back. `save_state` and `restore_state` during `reload_plugin` use the same guard and surface a fault as `PluginError`, though a reload fault leaves the already re-enabled plugin in place.
+
+Event dispatch has two explicit fault modes:
+
+- **Notification** — `dispatch_event`, `dispatch_sub_event`, and `dispatch_level_event` catch each panicking handler, report it through the panic-free fault reporter (redacted payload, fault counter, optional hook, stderr fallback), and continue with the remaining siblings. They return `Ok(())`; a panicking parent-phase handler in a sub-event skips `apply_parent` rather than copying a half-mutated parent.
+- **Deny on panic** — `dispatch_event_deny_on_panic` is for mutation paths. The first fault cancels the event, stops the remaining siblings, and returns `SdkError::PluginError` naming the plugin and subscription, so the host can reject the mutation.
+
+Every Folia scheduler callback (global, region, entity, async, repeating, and retired-entity tasks) contains its own panic, so one broken plugin cannot abort a tick or poison another plugin's task. Containment requires a `panic = "unwind"` build: under `panic = "abort"` no guard can run, so the crate fails to compile instead of silently dropping the guarantee.
 
 Teardown is RAII-style through `cleanup_plugin`, which runs on disable, on enable failure, and on panic: unsubscribe the plugin's events, drop its services, cancel its scheduler and Folia tasks, and unregister its commands. A partially registered plugin is never left behind.
 
@@ -197,6 +204,12 @@ Command registration is owner-checked across both primary names and aliases:
 
 `Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in `sunrise-main`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
 
+### Thread safety
+
+`EventBus` is `Send + Sync` and clones as a cheap handle over one shared subscription table (`Arc<Mutex<..>>`, atomic subscription ids). Dispatch snapshots the handler `Arc`s and releases the registry lock before invoking anything, so a handler may subscribe, unsubscribe, or dispatch re-entrantly. Dispatch depth is tracked per call chain in a thread-local, so two threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget of 16; depth resets correctly after a contained panic on either dispatch path. `MockServer` is also `Send + Sync`, with its test scheduler queue mutex-guarded internally.
+
+`LiveServerHost` is `Send` but remains `!Sync`: plugin and task callbacks are only bounded by `Send`, and the host is deliberately driven through `&mut` on the tick thread. The blocking work for `Sync` (requiring `Send + Sync` on callbacks) is deferred to the v4 callback-sync sweep; plugins that need to hand a host across threads can already move it, not share it.
+
 ## Feature flags
 
 | Feature | Default | Effect |
@@ -212,6 +225,7 @@ cargo test
 cargo test --features serde
 cargo clippy --all-targets -- -D warnings
 cargo doc --no-deps
+python3 tools/parity_check.py . --strict   # host-emission ledger drift gate
 ```
 
 The suite covers unit tests in every module plus integration tests in `tests/`:
@@ -220,7 +234,12 @@ The suite covers unit tests in every module plus integration tests in `tests/`:
 - `live_runtime_e2e.rs` — full `LiveServerHost` lifecycle with real plugin structs.
 - `sdk_v3_real_plugins_e2e.rs` — welcome, shop GUI, and protection plugins exercising items, inventories, and cancellable events.
 - `sdk_v31_*.rs`, `sdk_v32_scoped_access_e2e.rs` — regression coverage for owner-bound commands, player scoping, async-to-region hops, and the v3.2 scoped world/entity API.
+- `sdk_v35_world_lifecycle_e2e.rs` — create/unload/delete world guards on `LiveServerHost` and `MockServer`.
+- `sdk_v36_coreprotect_seams_e2e.rs` — container access, entity persistent data, and block-entity data round-trips through `LiveServerHost`.
+- `sdk_v37_listener_parity_e2e.rs` — CoreProtect listener-parity payloads and the plugin-message sink.
 - `paper_v2_e2e.rs` — Paper-parity behavior for the v2 surface.
+
+The 3.8 thread-safety and level-dispatch work is covered by unit tests in `src/event.rs`, `src/level.rs`, `src/panic.rs`, `src/server.rs`, and `src/live_host.rs`: shared bus clones across threads, thread-local depth budgets, per-thread reset after contained panics, level listener counts, notification-versus-deny fault semantics, panic-free fault reporting, and the `Send`/`!Sync` contract of `LiveServerHost`.
 
 There are no `#[ignore]`d tests.
 
@@ -228,7 +247,7 @@ There are no `#[ignore]`d tests.
 
 This repository is the standalone home of the SDK. The intended integration path is:
 
-1. Vendor or depend on this crate at the `v3.3.0` tag.
+1. Vendor or depend on this crate at the `v3.8.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, and logger.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.
