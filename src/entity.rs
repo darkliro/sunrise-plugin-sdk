@@ -195,12 +195,18 @@ pub trait Entity {
     fn pdc(&self) -> &PersistentDataContainer;
 
     /// Opaque host-native persistent data stored on this entity, when the host persists one.
+    ///
+    /// `None` means the entity carries no such data, or the host does not persist entity data.
     fn persistent_data(&self) -> Option<&[u8]> {
         None
     }
 
-    /// Replaces the entity's opaque persistent data. Returns `false` when the host does not
-    /// persist entity data, matching the capability-checked `World` seams.
+    /// Replaces the entity's opaque persistent data, with `None` clearing it.
+    ///
+    /// The `bool` is an applied flag, not a capability flag: a host returns `true` only after the
+    /// write reaches its durable entity store and [`Entity::persistent_data`] reads `data` back.
+    /// Returning `true` for a write the host dropped, or that a later read cannot observe, is a
+    /// contract violation. Hosts without entity persistence keep the default `false`.
     fn set_persistent_data(&mut self, _data: Option<Vec<u8>>) -> bool {
         false
     }
@@ -370,9 +376,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn living_entity_trait_works() -> SdkResult<()> {
-        let mut mob = DummyMob {
+    fn dummy_mob() -> SdkResult<DummyMob> {
+        Ok(DummyMob {
             id: EntityId::new(7),
             uuid: EntityUuid::new(SAMPLE_RAW),
             kind: NamespacedKey::minecraft("zombie")?,
@@ -383,7 +388,22 @@ mod tests {
             max_health: 20.0,
             ai: true,
             pdc: PersistentDataContainer::new(),
-        };
+        })
+    }
+
+    #[test]
+    fn persistent_data_default_never_claims_success() -> SdkResult<()> {
+        let mut mob = dummy_mob()?;
+
+        assert_eq!(mob.persistent_data(), None);
+        assert!(!mob.set_persistent_data(Some(vec![1, 2, 3])));
+        assert_eq!(mob.persistent_data(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn living_entity_trait_works() -> SdkResult<()> {
+        let mut mob = dummy_mob()?;
 
         assert_eq!(mob.entity_id(), EntityId::new(7));
         assert_eq!(mob.kind().to_string(), "minecraft:zombie");
