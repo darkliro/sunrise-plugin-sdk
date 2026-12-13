@@ -12,9 +12,8 @@ use std::any::TypeId;
 
 use crate::environment::{Difficulty, GameRuleValue, WeatherState, WorldBorder};
 use crate::error::SdkResult;
-use crate::event::EventBus;
+use crate::event::{EventBus, FaultPath};
 use crate::identity::WorldId;
-use crate::panic::record_fault;
 use crate::spatial::BlockPos;
 use crate::world::BlockState;
 
@@ -81,13 +80,12 @@ pub fn dispatch_level_event<E: 'static>(
     let Some(handlers) = bus.snapshot_level(TypeId::of::<E>()) else {
         return Ok(());
     };
-    let event_name = std::any::type_name::<E>();
     for handler in handlers {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (handler.handler)(event, &mut *level);
         }));
         if let Err(payload) = outcome {
-            record_fault(None, &handler.plugin, handler.id.0, event_name, &*payload);
+            bus.report_fault::<E>(None, &handler, FaultPath::Notification, &*payload);
         }
     }
     Ok(())
