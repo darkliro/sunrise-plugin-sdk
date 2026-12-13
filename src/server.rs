@@ -90,6 +90,9 @@ pub trait Server {
     /// Non-reentrant: inside `f` no other player is reachable. `f` receives only the player view, so it cannot call `with_player` again.
     /// Authoritative: adapters keep no cached player state, writes go straight to the live player.
     fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool;
+    /// Resolves a name to the id of a player this host knows, ASCII case-insensitive. `None` when
+    /// no known player has that name; the offline/online `OfflinePlayer` view lives on
+    /// [`ServerContext::offline_player_by_name`].
     fn player_by_name(&self, name: &str) -> Option<PlayerId>;
     fn online_player_ids(&self) -> Vec<PlayerId>;
     fn broadcast(&mut self, msg: &Component);
@@ -154,7 +157,15 @@ pub trait ServerContext {
     fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool;
     fn player_by_name(&self, name: &str) -> Option<PlayerId>;
     fn online_player_ids(&self) -> Vec<PlayerId>;
+    /// Returns the offline view of `id`: the registered offline player if the host has one, else
+    /// the online player with that id. `None` when the host knows no such player.
     fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer>;
+    /// Resolves `name` among the offline players the host has registered, then among online
+    /// players; ASCII case-insensitive. `None` when no known player has that name.
+    ///
+    /// v3.8 keeps no persistent name-to-id index, so a player the host neither has online nor has
+    /// registered stays invisible. Persisting that index is a v4 item; until then a plugin can
+    /// record the [`PlayerRef`] from join events and resolve names from its own state.
     fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer>;
     fn broadcast(&mut self, msg: &Component);
     /// Sends a raw plugin-channel payload to one online player; hosts without client messaging
@@ -467,6 +478,7 @@ impl MockServer {
         self.permissions.as_mut()
     }
 
+    /// `ServerContext::offline_player` for the mock: registered offline players first, then online ones.
     pub fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer> {
         if let Some(player) = self.offline_players.get(&id) {
             return Some(player as &dyn OfflinePlayer);
@@ -476,6 +488,8 @@ impl MockServer {
             .map(|player| player as &dyn OfflinePlayer)
     }
 
+    /// `ServerContext::offline_player_by_name` for the mock: ASCII case-insensitive, offline
+    /// registrations win over online players with the same name.
     pub fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer> {
         if let Some(player) = self
             .offline_players
@@ -693,16 +707,28 @@ mod tests {
     }
 
     #[test]
-    fn offline_lookup_falls_back_to_online_players() -> SdkResult<()> {
+    fn offline_player_lookup_resolves_offline_online_and_unknown() -> SdkResult<()> {
         let mut server = MockServer::new();
         let world = WorldId::new("overworld")?;
+        let dana = PlayerId::new(7);
         let carol = PlayerId::new(9);
+        server.add_offline_player(MockOfflinePlayer::new(dana, Some("Dana".to_owned())));
         server.add_player(MockPlayer::new(
             carol,
             "Carol",
             Location::at(world, 0.0, 64.0, 0.0),
         ));
 
+        // Offline registrations resolve by name, case-insensitively, and stay offline.
+        assert_eq!(
+            server.offline_player_by_name("dana").map(|p| p.id()),
+            Some(dana)
+        );
+        assert_eq!(
+            server.offline_player_by_name("DaNa").map(|p| p.is_online()),
+            Some(false)
+        );
+        // Online players come back through the same handle, already online.
         assert_eq!(
             server.offline_player_by_name("carol").map(|p| p.id()),
             Some(carol)
@@ -717,6 +743,9 @@ mod tests {
                 .map(|p| p.is_online()),
             Some(true)
         );
+        // Unknown names and ids are `None`, not an error.
+        assert!(server.offline_player_by_name("nobody").is_none());
+        assert!(server.offline_player(PlayerId::new(404)).is_none());
         Ok(())
     }
 

@@ -204,6 +204,15 @@ Command registration is owner-checked across both primary names and aliases:
 
 `Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in `sunrise-main`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
 
+### Player lookup: online and offline
+
+`player_by_name` resolves a name to a `PlayerId`; `offline_player(id)` and `offline_player_by_name(name)` return a read-only `OfflinePlayer` view for the same players even when they are not online:
+
+- **Resolution order.** `offline_player_by_name` checks players the host registered as offline first, then online players. Both answers are an `OfflinePlayer` view and `is_online()` distinguishes them, so callers do not need two lookup paths.
+- **Matching.** Names compare ASCII case-insensitively (`"aLiCe"`, `"alice"`, and `"ALICE"` all match). An unknown name or id returns `None`, never an error or panic.
+- **Known players only.** Lookup covers what the host currently knows: its online players plus offline entries registered with it (for example `MockServer::add_offline_player`). A name that has not joined this process returns `None`.
+- **Persistent index is a v4 item.** v3.8 keeps no disk-backed name-to-id index that survives a restart; that is scheduled for v4. The workaround today is to subscribe to `PlayerJoinEvent` and store the `PlayerRef` in plugin-owned state (`config()` or `data_dir()`), then resolve names from that cache once the host no longer knows them.
+
 ### Thread safety
 
 `EventBus` is `Send + Sync` and clones as a cheap handle over one shared subscription table (`Arc<Mutex<..>>`, atomic subscription ids). Dispatch snapshots the handler `Arc`s and releases the registry lock before invoking anything, so a handler may subscribe, unsubscribe, or dispatch re-entrantly. Dispatch depth is tracked per call chain in a thread-local, so two threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget of 16; depth resets correctly after a contained panic on either dispatch path. `MockServer` is also `Send + Sync`, with its test scheduler queue mutex-guarded internally.
@@ -240,6 +249,8 @@ The suite covers unit tests in every module plus integration tests in `tests/`:
 - `paper_v2_e2e.rs` — Paper-parity behavior for the v2 surface.
 
 The 3.8 thread-safety and level-dispatch work is covered by unit tests in `src/event.rs`, `src/level.rs`, `src/panic.rs`, `src/server.rs`, and `src/live_host.rs`: shared bus clones across threads, thread-local depth budgets, per-thread reset after contained panics, level listener counts, notification-versus-deny fault semantics, panic-free fault reporting, and the `Send`/`!Sync` contract of `LiveServerHost`.
+
+The offline player lookup contract is covered by unit tests in `src/server.rs`: an offline registration resolved by name case-insensitively, the online fallback through the same handle, and `None` for unknown names and ids.
 
 There are no `#[ignore]`d tests.
 
