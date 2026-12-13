@@ -78,7 +78,9 @@ pub fn dispatch_level_event<E: 'static>(
 ) -> SdkResult<()> {
     bus.enter_dispatch()?;
     let _guard = LevelDispatchGuard(bus);
-    let handlers = bus.snapshot_level(TypeId::of::<E>());
+    let Some(handlers) = bus.snapshot_level(TypeId::of::<E>()) else {
+        return Ok(());
+    };
     let event_name = std::any::type_name::<E>();
     for handler in handlers {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -244,6 +246,23 @@ mod tests {
         dispatch_level_event(&bus, &mut level, &mut event)?;
 
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(bus.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_listener_level_dispatch_builds_no_snapshot() -> SdkResult<()> {
+        struct Quiet;
+
+        let bus = EventBus::new();
+        let mut level = TestLevel::new();
+        let mut event = Quiet;
+        let baseline = crate::event::snapshot_builds();
+
+        assert!(!bus.is_level_armed(TypeId::of::<Quiet>()));
+        dispatch_level_event(&bus, &mut level, &mut event)?;
+
+        assert_eq!(crate::event::snapshot_builds(), baseline);
         assert_eq!(bus.dispatch_depth(), 0);
         Ok(())
     }

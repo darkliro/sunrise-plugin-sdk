@@ -178,12 +178,40 @@ struct BusInner {
     level_handlers: HashMap<TypeId, Vec<LevelRegisteredHandler>>,
 }
 
+impl BusInner {
+    /// Armed means at least one handler is registered for this event type. Unsubscribe prunes
+    /// empty vectors, but the emptiness check keeps the fast path honest if one ever survives.
+    fn is_armed(&self, type_id: TypeId) -> bool {
+        self.handlers
+            .get(&type_id)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
+    fn is_level_armed(&self, type_id: TypeId) -> bool {
+        self.level_handlers
+            .get(&type_id)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+}
+
 // Per-thread nesting counter for the dispatch guards. One bus can be shared by several hosts
 // running on different threads; a shared counter would let unrelated chains exhaust
 // `MAX_DISPATCH_DEPTH` together and trip a false depth error.
 thread_local! {
     /// Per-thread depth of nested dispatches entering this bus.
     static DISPATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of snapshots that actually cloned handlers on this thread. A zero-listener
+    /// dispatch must leave it unchanged; thread-local keeps parallel tests from seeing each other.
+    static SNAPSHOT_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_builds() -> usize {
+    SNAPSHOT_BUILDS.with(Cell::get)
 }
 
 /// Cheaply cloneable handle to one shared subscription table; clones observe the same handlers.
@@ -317,38 +345,62 @@ impl EventBus {
 
     /// Clones the handler list and releases the registry lock before any handler runs, so a
     /// handler may subscribe, unsubscribe, or dispatch again without deadlocking.
-    pub(crate) fn snapshot(&self, type_id: TypeId) -> Vec<HandlerEntry> {
-        self.lock()
-            .handlers
-            .get(&type_id)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| HandlerEntry {
-                        id: entry.id,
-                        plugin: Arc::clone(&entry.plugin),
-                        handler: Arc::clone(&entry.handler),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    ///
+    /// Returns `None` when no handler is armed for `type_id`. The armed check and the clone
+    /// happen under the same lock, so the zero-listener hot path builds no vector and clones no
+    /// handler `Arc`, while a subscribe or unsubscribe that lands after the snapshot still
+    /// cannot affect the in-flight dispatch.
+    pub(crate) fn snapshot(&self, type_id: TypeId) -> Option<Vec<HandlerEntry>> {
+        let inner = self.lock();
+        if !inner.is_armed(type_id) {
+            return None;
+        }
+        let entries = inner.handlers.get(&type_id)?;
+        #[cfg(test)]
+        SNAPSHOT_BUILDS.with(|count| count.set(count.get() + 1));
+        Some(
+            entries
+                .iter()
+                .map(|entry| HandlerEntry {
+                    id: entry.id,
+                    plugin: Arc::clone(&entry.plugin),
+                    handler: Arc::clone(&entry.handler),
+                })
+                .collect(),
+        )
     }
 
-    pub(crate) fn snapshot_level(&self, type_id: TypeId) -> Vec<LevelHandlerEntry> {
-        self.lock()
-            .level_handlers
-            .get(&type_id)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| LevelHandlerEntry {
-                        id: entry.id,
-                        plugin: Arc::clone(&entry.plugin),
-                        handler: Arc::clone(&entry.handler),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub(crate) fn snapshot_level(&self, type_id: TypeId) -> Option<Vec<LevelHandlerEntry>> {
+        let inner = self.lock();
+        if !inner.is_level_armed(type_id) {
+            return None;
+        }
+        let entries = inner.level_handlers.get(&type_id)?;
+        #[cfg(test)]
+        SNAPSHOT_BUILDS.with(|count| count.set(count.get() + 1));
+        Some(
+            entries
+                .iter()
+                .map(|entry| LevelHandlerEntry {
+                    id: entry.id,
+                    plugin: Arc::clone(&entry.plugin),
+                    handler: Arc::clone(&entry.handler),
+                })
+                .collect(),
+        )
+    }
+
+    /// Cheap per-event armed check, read under the registry lock. Never allocates. Test-only:
+    /// dispatch itself reads the same predicate through [`EventBus::snapshot`].
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self, type_id: TypeId) -> bool {
+        self.lock().is_armed(type_id)
+    }
+
+    /// Level-dispatch counterpart of [`EventBus::is_armed`].
+    #[cfg(test)]
+    pub(crate) fn is_level_armed(&self, type_id: TypeId) -> bool {
+        self.lock().is_level_armed(type_id)
     }
 
     pub fn unsubscribe(&self, owner: EventOwner<'_>, id: SubscriptionId) -> bool {
@@ -520,7 +572,9 @@ impl Drop for DispatchGuard<'_> {
 pub fn dispatch_event<E: 'static>(ctx: &mut dyn ServerContext, event: &mut E) -> SdkResult<()> {
     ctx.enter_dispatch()?;
     let guard = DispatchGuard(ctx);
-    let handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
+    let Some(handlers) = guard.0.event_bus().snapshot(TypeId::of::<E>()) else {
+        return Ok(());
+    };
     let event_name = std::any::type_name::<E>();
     for handler in handlers {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -551,7 +605,11 @@ pub fn dispatch_sub_event<E: SubEvent>(
     ctx.enter_dispatch()?;
     let guard = DispatchGuard(ctx);
     let event_name = std::any::type_name::<E>();
-    let sub_handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
+    let sub_handlers = guard
+        .0
+        .event_bus()
+        .snapshot(TypeId::of::<E>())
+        .unwrap_or_default();
     for handler in sub_handlers {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             (handler.handler)(event, &mut *guard.0);
@@ -566,10 +624,9 @@ pub fn dispatch_sub_event<E: SubEvent>(
             );
         }
     }
-    let parent_handlers = guard.0.event_bus().snapshot(TypeId::of::<E::Parent>());
-    if parent_handlers.is_empty() {
+    let Some(parent_handlers) = guard.0.event_bus().snapshot(TypeId::of::<E::Parent>()) else {
         return Ok(());
-    }
+    };
     let parent_name = std::any::type_name::<E::Parent>();
     let mut parent = event.to_parent();
     let mut parent_faulted = false;
@@ -606,7 +663,9 @@ pub fn dispatch_event_deny_on_panic<E: Cancellable + 'static>(
 ) -> SdkResult<()> {
     ctx.enter_dispatch()?;
     let guard = DispatchGuard(ctx);
-    let handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
+    let Some(handlers) = guard.0.event_bus().snapshot(TypeId::of::<E>()) else {
+        return Ok(());
+    };
     let event_name = std::any::type_name::<E>();
     for handler in handlers {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -632,7 +691,7 @@ pub fn dispatch_event_deny_on_panic<E: Cancellable + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
+    use std::any::{Any, TypeId};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1199,6 +1258,7 @@ mod tests {
         assert_eq!(recorded, vec![1, 2, 1]);
         assert_eq!(late_hits.load(Ordering::Relaxed), 0);
         assert_eq!(host.dispatch_depth(), 0);
+        assert!(host.event_bus().is_armed(TypeId::of::<Outer>()));
 
         dispatch_event(&mut host, &mut Outer)?;
         assert_eq!(late_hits.load(Ordering::Relaxed), 1);
@@ -1418,6 +1478,125 @@ mod tests {
         assert!(mutation.is_cancelled());
         assert_eq!(mutation.hits, 0);
         assert_eq!(host.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn armed_churn_never_drops_or_stales_a_listener() -> SdkResult<()> {
+        struct ChurnEvent {
+            hits: usize,
+        }
+
+        let mut host = LiveServerHost::new();
+        let bus = host.event_bus().clone();
+        let type_id = TypeId::of::<ChurnEvent>();
+        let baseline = snapshot_builds();
+
+        assert!(!bus.is_armed(type_id));
+        let id = bus.subscribe(
+            EventOwner::new("p"),
+            EventPriority::Normal,
+            |event: &mut ChurnEvent, _| event.hits += 1,
+        );
+        assert!(bus.is_armed(type_id));
+
+        let mut armed = ChurnEvent { hits: 0 };
+        dispatch_event(&mut host, &mut armed)?;
+        assert_eq!(armed.hits, 1);
+
+        assert!(bus.unsubscribe(EventOwner::new("p"), id));
+        assert!(!bus.is_armed(type_id));
+
+        let mut removed = ChurnEvent { hits: 0 };
+        dispatch_event(&mut host, &mut removed)?;
+        assert_eq!(removed.hits, 0);
+
+        bus.subscribe(
+            EventOwner::new("p"),
+            EventPriority::Normal,
+            |event: &mut ChurnEvent, _| event.hits += 1,
+        );
+        assert!(bus.is_armed(type_id));
+
+        let mut rearmed = ChurnEvent { hits: 0 };
+        dispatch_event(&mut host, &mut rearmed)?;
+        assert_eq!(rearmed.hits, 1);
+
+        assert_eq!(
+            snapshot_builds() - baseline,
+            2,
+            "only the two armed dispatches may build a snapshot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_listener_dispatch_builds_no_snapshot() -> SdkResult<()> {
+        struct Quiet {
+            cancelled: bool,
+        }
+
+        impl Cancellable for Quiet {
+            fn is_cancelled(&self) -> bool {
+                self.cancelled
+            }
+
+            fn set_cancelled(&mut self, cancelled: bool) {
+                self.cancelled = cancelled;
+            }
+        }
+
+        let mut host = LiveServerHost::new();
+        let baseline = snapshot_builds();
+        assert!(!host.event_bus().is_armed(TypeId::of::<Quiet>()));
+
+        let mut notified = Quiet { cancelled: false };
+        dispatch_event(&mut host, &mut notified)?;
+        assert!(!notified.is_cancelled());
+
+        let mut denied = Quiet { cancelled: false };
+        dispatch_event_deny_on_panic(&mut host, &mut denied)?;
+        assert!(!denied.is_cancelled());
+
+        assert_eq!(
+            snapshot_builds(),
+            baseline,
+            "an unarmed dispatch must not build a snapshot"
+        );
+        assert_eq!(host.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_listener_sub_event_skips_parent_payload() -> SdkResult<()> {
+        struct Parent;
+        struct Child;
+
+        static PARENT_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+        impl SubEvent for Child {
+            type Parent = Parent;
+
+            fn to_parent(&self) -> Self::Parent {
+                PARENT_BUILDS.fetch_add(1, Ordering::SeqCst);
+                Parent
+            }
+
+            fn apply_parent(&mut self, _parent: Self::Parent) {}
+        }
+
+        let mut host = LiveServerHost::new();
+        let baseline = snapshot_builds();
+
+        let mut child = Child;
+        dispatch_sub_event(&mut host, &mut child)?;
+
+        assert_eq!(PARENT_BUILDS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            snapshot_builds(),
+            baseline,
+            "an unarmed sub-event must not build a snapshot"
+        );
         Ok(())
     }
 }
