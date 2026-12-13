@@ -1,7 +1,26 @@
+//! Event registration and dispatch.
+//!
+//! Dispatch has two fault semantics:
+//!
+//! * **Notification** — [`dispatch_event`], [`dispatch_sub_event`], and
+//!   [`dispatch_level_event`](crate::level::dispatch_level_event) catch a panicking handler,
+//!   report it through the panic-free fault reporter, and keep dispatching the remaining
+//!   siblings. They return `Ok(())`. The event keeps whatever the failed handler mutated before
+//!   it panicked, because a panicked handler cannot be rolled back. For a [`SubEvent`], if any
+//!   parent-phase handler faults, `apply_parent` is skipped so a half-mutated parent is never
+//!   copied into the child.
+//! * **Deny** — [`dispatch_event_deny_on_panic`] is for mutation paths. The first fault cancels
+//!   the event, stops the remaining siblings, and returns [`SdkError::PluginError`] naming the
+//!   plugin and subscription.
+//!
+//! Containment requires `panic = "unwind"`. Under `panic = "abort"` the process terminates
+//! before any guard can run, so the crate refuses to build in that mode.
+
 use std::any::{Any, TypeId};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -10,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{SdkError, SdkResult};
 use crate::level::LevelContext;
+use crate::panic::record_fault;
 use crate::server::{MAX_DISPATCH_DEPTH, ServerContext};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,18 +143,32 @@ impl<'a> EventOwner<'a> {
 
 struct RegisteredHandler {
     id: SubscriptionId,
-    plugin: String,
+    plugin: Arc<str>,
     priority: EventPriority,
     handler: HandlerFn,
+}
+
+/// A dispatch snapshot entry: the cloned handler plus the identity needed to blame a fault.
+pub(crate) struct HandlerEntry {
+    pub(crate) id: SubscriptionId,
+    pub(crate) plugin: Arc<str>,
+    pub(crate) handler: HandlerFn,
 }
 
 pub type LevelHandlerFn = Arc<dyn Fn(&mut dyn Any, &mut dyn LevelContext) + Send + Sync>;
 
 struct LevelRegisteredHandler {
     id: SubscriptionId,
-    plugin: String,
+    plugin: Arc<str>,
     priority: EventPriority,
     handler: LevelHandlerFn,
+}
+
+/// Level-dispatch counterpart of [`HandlerEntry`].
+pub(crate) struct LevelHandlerEntry {
+    pub(crate) id: SubscriptionId,
+    pub(crate) plugin: Arc<str>,
+    pub(crate) handler: LevelHandlerFn,
 }
 
 #[derive(Default)]
@@ -208,7 +242,7 @@ impl EventBus {
         });
         self.register(
             TypeId::of::<E>(),
-            owner.plugin().to_owned(),
+            Arc::from(owner.plugin()),
             priority,
             wrapped,
         )
@@ -231,7 +265,7 @@ impl EventBus {
         });
         self.register(
             TypeId::of::<E>(),
-            owner.plugin().to_owned(),
+            Arc::from(owner.plugin()),
             priority,
             wrapped,
         )
@@ -251,7 +285,7 @@ impl EventBus {
             });
         self.register_level(
             TypeId::of::<E>(),
-            owner.plugin().to_owned(),
+            Arc::from(owner.plugin()),
             priority,
             wrapped,
         )
@@ -275,7 +309,7 @@ impl EventBus {
             });
         self.register_level(
             TypeId::of::<E>(),
-            owner.plugin().to_owned(),
+            Arc::from(owner.plugin()),
             priority,
             wrapped,
         )
@@ -283,19 +317,37 @@ impl EventBus {
 
     /// Clones the handler list and releases the registry lock before any handler runs, so a
     /// handler may subscribe, unsubscribe, or dispatch again without deadlocking.
-    pub(crate) fn snapshot(&self, type_id: TypeId) -> Vec<HandlerFn> {
+    pub(crate) fn snapshot(&self, type_id: TypeId) -> Vec<HandlerEntry> {
         self.lock()
             .handlers
             .get(&type_id)
-            .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| HandlerEntry {
+                        id: entry.id,
+                        plugin: Arc::clone(&entry.plugin),
+                        handler: Arc::clone(&entry.handler),
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    pub(crate) fn snapshot_level(&self, type_id: TypeId) -> Vec<LevelHandlerFn> {
+    pub(crate) fn snapshot_level(&self, type_id: TypeId) -> Vec<LevelHandlerEntry> {
         self.lock()
             .level_handlers
             .get(&type_id)
-            .map(|entries| entries.iter().map(|e| Arc::clone(&e.handler)).collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| LevelHandlerEntry {
+                        id: entry.id,
+                        plugin: Arc::clone(&entry.plugin),
+                        handler: Arc::clone(&entry.handler),
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -307,7 +359,7 @@ impl EventBus {
             inner.handlers.retain(|_, entries| {
                 if !removed {
                     let before = entries.len();
-                    entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
+                    entries.retain(|entry| !(entry.id == id && entry.plugin.as_ref() == plugin));
                     if entries.len() != before {
                         removed = true;
                     }
@@ -319,7 +371,7 @@ impl EventBus {
             inner.level_handlers.retain(|_, entries| {
                 if !removed {
                     let before = entries.len();
-                    entries.retain(|entry| !(entry.id == id && entry.plugin == plugin));
+                    entries.retain(|entry| !(entry.id == id && entry.plugin.as_ref() == plugin));
                     if entries.len() != before {
                         removed = true;
                     }
@@ -337,7 +389,7 @@ impl EventBus {
         {
             inner.handlers.retain(|_, entries| {
                 let before = entries.len();
-                entries.retain(|entry| entry.plugin != plugin);
+                entries.retain(|entry| entry.plugin.as_ref() != plugin);
                 removed += before - entries.len();
                 !entries.is_empty()
             });
@@ -345,7 +397,7 @@ impl EventBus {
         {
             inner.level_handlers.retain(|_, entries| {
                 let before = entries.len();
-                entries.retain(|entry| entry.plugin != plugin);
+                entries.retain(|entry| entry.plugin.as_ref() != plugin);
                 removed += before - entries.len();
                 !entries.is_empty()
             });
@@ -396,7 +448,7 @@ impl EventBus {
     fn register(
         &self,
         type_id: TypeId,
-        plugin: String,
+        plugin: Arc<str>,
         priority: EventPriority,
         handler: HandlerFn,
     ) -> SubscriptionId {
@@ -425,7 +477,7 @@ impl EventBus {
     fn register_level(
         &self,
         type_id: TypeId,
-        plugin: String,
+        plugin: Arc<str>,
         priority: EventPriority,
         handler: LevelHandlerFn,
     ) -> SubscriptionId {
@@ -460,46 +512,136 @@ impl Drop for DispatchGuard<'_> {
     }
 }
 
+/// Dispatches a notification event, containing handler panics.
+///
+/// Each handler runs inside its own `catch_unwind`; a fault is counted and reported through the
+/// panic-free path, then dispatch continues with the remaining siblings. The depth guard still
+/// drops normally, so a contained panic never leaks depth.
 pub fn dispatch_event<E: 'static>(ctx: &mut dyn ServerContext, event: &mut E) -> SdkResult<()> {
     ctx.enter_dispatch()?;
     let guard = DispatchGuard(ctx);
     let handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
+    let event_name = std::any::type_name::<E>();
     for handler in handlers {
-        handler(event, guard.0);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(event, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            record_fault(
+                Some(guard.0.logger()),
+                &handler.plugin,
+                handler.id.0,
+                event_name,
+                &*payload,
+            );
+        }
     }
     Ok(())
 }
 
+/// Dispatches a sub-event and its parent handlers, containing handler panics.
+///
+/// The sub-event handlers follow [`dispatch_event`]. In the parent phase a fault still lets the
+/// remaining parent siblings run, but `apply_parent` is skipped entirely: the parent may be
+/// half-mutated, and copying it into the child would launder that corruption.
 pub fn dispatch_sub_event<E: SubEvent>(
     ctx: &mut dyn ServerContext,
     event: &mut E,
 ) -> SdkResult<()> {
     ctx.enter_dispatch()?;
     let guard = DispatchGuard(ctx);
+    let event_name = std::any::type_name::<E>();
     let sub_handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
     for handler in sub_handlers {
-        handler(event, guard.0);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(event, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            record_fault(
+                Some(guard.0.logger()),
+                &handler.plugin,
+                handler.id.0,
+                event_name,
+                &*payload,
+            );
+        }
     }
     let parent_handlers = guard.0.event_bus().snapshot(TypeId::of::<E::Parent>());
-    if !parent_handlers.is_empty() {
-        let mut parent = event.to_parent();
-        for handler in parent_handlers {
-            handler(&mut parent, guard.0);
+    if parent_handlers.is_empty() {
+        return Ok(());
+    }
+    let parent_name = std::any::type_name::<E::Parent>();
+    let mut parent = event.to_parent();
+    let mut parent_faulted = false;
+    for handler in parent_handlers {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(&mut parent, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            parent_faulted = true;
+            record_fault(
+                Some(guard.0.logger()),
+                &handler.plugin,
+                handler.id.0,
+                parent_name,
+                &*payload,
+            );
         }
+    }
+    if !parent_faulted {
         event.apply_parent(parent);
+    }
+    Ok(())
+}
+
+/// Dispatches a cancellable event for mutation paths, denying on the first handler panic.
+///
+/// Semantics differ from [`dispatch_event`] on purpose: a panic on a mutation path could leave a
+/// half-applied change, so the first fault cancels the event, stops the remaining siblings, and
+/// returns [`SdkError::PluginError`] naming the plugin and subscription. The depth guard drops on
+/// the early return, and the event stays cancelled so the host can reject the mutation.
+pub fn dispatch_event_deny_on_panic<E: Cancellable + 'static>(
+    ctx: &mut dyn ServerContext,
+    event: &mut E,
+) -> SdkResult<()> {
+    ctx.enter_dispatch()?;
+    let guard = DispatchGuard(ctx);
+    let handlers = guard.0.event_bus().snapshot(TypeId::of::<E>());
+    let event_name = std::any::type_name::<E>();
+    for handler in handlers {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(event, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            event.set_cancelled(true);
+            let fault = record_fault(
+                Some(guard.0.logger()),
+                &handler.plugin,
+                handler.id.0,
+                event_name,
+                &*payload,
+            );
+            return Err(SdkError::PluginError(format!(
+                "handler for plugin '{}' (subscription {}) panicked while dispatching {}; event cancelled: {}",
+                fault.plugin, fault.subscription, fault.event, fault.message
+            )));
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::component::Component;
+    use crate::lifecycle::{LogLevel, PluginLogger};
     use crate::live_host::LiveServerHost;
+    use crate::panic as fault;
     use crate::server::MAX_DISPATCH_DEPTH;
 
     struct TestEvent {
@@ -1060,6 +1202,221 @@ mod tests {
 
         dispatch_event(&mut host, &mut Outer)?;
         assert_eq!(late_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(host.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    struct PanickingLogger;
+
+    impl PluginLogger for PanickingLogger {
+        fn log(&self, _level: LogLevel, _plugin: &str, _message: &str) {
+            panic!("logger boom");
+        }
+    }
+
+    fn payload_for(message: &'static str) -> Box<dyn Any + Send> {
+        match std::panic::catch_unwind(move || std::panic::panic_any(message)) {
+            Ok(()) => panic!("expected a panic payload"),
+            Err(payload) => payload,
+        }
+    }
+
+    #[test]
+    fn notification_dispatch_contains_panic_and_runs_siblings() -> SdkResult<()> {
+        struct PingEvent {
+            hits: Vec<&'static str>,
+        }
+
+        let mut host = LiveServerHost::new();
+        let before = fault::fault_count();
+        host.event_bus_mut().subscribe(
+            EventOwner::new("faulty"),
+            EventPriority::Low,
+            |_e: &mut PingEvent, _| panic!("notify boom"),
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("healthy"),
+            EventPriority::Normal,
+            |e: &mut PingEvent, _| e.hits.push("sibling"),
+        );
+
+        let mut event = PingEvent { hits: Vec::new() };
+        dispatch_event(&mut host, &mut event)?;
+
+        assert_eq!(event.hits, vec!["sibling"]);
+        assert_eq!(host.dispatch_depth(), 0);
+        assert!(fault::fault_count() > before);
+        Ok(())
+    }
+
+    #[test]
+    fn deny_dispatch_cancels_and_stops_after_panic() -> SdkResult<()> {
+        struct MutationEvent {
+            cancelled: bool,
+            hits: Vec<&'static str>,
+        }
+
+        impl Cancellable for MutationEvent {
+            fn is_cancelled(&self) -> bool {
+                self.cancelled
+            }
+
+            fn set_cancelled(&mut self, cancelled: bool) {
+                self.cancelled = cancelled;
+            }
+        }
+
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe(
+            EventOwner::new("faulty"),
+            EventPriority::Low,
+            |_e: &mut MutationEvent, _| panic!("mutation boom"),
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("later"),
+            EventPriority::Normal,
+            |e: &mut MutationEvent, _| e.hits.push("should-not-run"),
+        );
+
+        let mut event = MutationEvent {
+            cancelled: false,
+            hits: Vec::new(),
+        };
+        let result = dispatch_event_deny_on_panic(&mut host, &mut event);
+
+        match result {
+            Err(SdkError::PluginError(message)) => {
+                assert!(message.contains("faulty"));
+                assert!(message.contains("MutationEvent"));
+            }
+            other => panic!("expected PluginError, got {other:?}"),
+        }
+        assert!(event.is_cancelled());
+        assert!(event.hits.is_empty());
+        assert_eq!(host.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn panicking_logger_and_fault_hook_are_contained() {
+        let payload = payload_for("line\nbreak\u{1b}[31m");
+        let record =
+            fault::record_fault(Some(&PanickingLogger), "noisy", 7, "TestEvent", &*payload);
+        assert_eq!(record.plugin, "noisy");
+        assert_eq!(record.subscription, 7);
+        assert!(!record.message.contains('\n'));
+        assert!(!record.message.contains('\u{1b}'));
+
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hook_hits);
+        fault::set_fault_hook(Arc::new(move |_record: &fault::FaultRecord| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            panic!("hook boom");
+        }));
+        let before = fault::fault_count();
+        let payload = payload_for("hook payload");
+        let _ = fault::record_fault(None, "noisy", 8, "TestEvent", &*payload);
+        assert!(fault::fault_count() > before);
+        assert!(hook_hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn sub_event_parent_fault_skips_apply_parent() -> SdkResult<()> {
+        struct ParentDamage {
+            damage: f64,
+        }
+
+        struct ChildDamage {
+            damage: f64,
+            applied: usize,
+        }
+
+        impl SubEvent for ChildDamage {
+            type Parent = ParentDamage;
+
+            fn to_parent(&self) -> Self::Parent {
+                ParentDamage {
+                    damage: self.damage,
+                }
+            }
+
+            fn apply_parent(&mut self, parent: Self::Parent) {
+                self.damage = parent.damage;
+                self.applied += 1;
+            }
+        }
+
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe(
+            EventOwner::new("faulty"),
+            EventPriority::Low,
+            |e: &mut ParentDamage, _| {
+                e.damage = 99.0;
+                panic!("parent boom");
+            },
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("sibling"),
+            EventPriority::Normal,
+            |e: &mut ParentDamage, _| e.damage = 1_000.0,
+        );
+
+        let mut event = ChildDamage {
+            damage: 6.0,
+            applied: 0,
+        };
+        dispatch_sub_event(&mut host, &mut event)?;
+
+        assert_eq!(event.damage, 6.0);
+        assert_eq!(event.applied, 0);
+        assert_eq!(host.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn depth_resets_after_contained_panics_on_both_paths() -> SdkResult<()> {
+        struct DepthEvent {
+            cancelled: bool,
+            hits: usize,
+        }
+
+        impl Cancellable for DepthEvent {
+            fn is_cancelled(&self) -> bool {
+                self.cancelled
+            }
+
+            fn set_cancelled(&mut self, cancelled: bool) {
+                self.cancelled = cancelled;
+            }
+        }
+
+        let mut host = LiveServerHost::new();
+        host.event_bus_mut().subscribe(
+            EventOwner::new("faulty"),
+            EventPriority::Low,
+            |_e: &mut DepthEvent, _| panic!("depth boom"),
+        );
+        host.event_bus_mut().subscribe(
+            EventOwner::new("healthy"),
+            EventPriority::Normal,
+            |e: &mut DepthEvent, _| e.hits += 1,
+        );
+
+        let mut notification = DepthEvent {
+            cancelled: false,
+            hits: 0,
+        };
+        dispatch_event(&mut host, &mut notification)?;
+        assert_eq!(notification.hits, 1);
+        assert_eq!(host.dispatch_depth(), 0);
+
+        let mut mutation = DepthEvent {
+            cancelled: false,
+            hits: 0,
+        };
+        assert!(dispatch_event_deny_on_panic(&mut host, &mut mutation).is_err());
+        assert!(mutation.is_cancelled());
+        assert_eq!(mutation.hits, 0);
         assert_eq!(host.dispatch_depth(), 0);
         Ok(())
     }

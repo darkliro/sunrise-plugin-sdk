@@ -26,6 +26,7 @@ pub mod level;
 pub mod lifecycle;
 pub mod live_host;
 pub mod manager;
+mod panic;
 pub mod pdc;
 pub mod permission;
 pub mod player;
@@ -72,7 +73,7 @@ pub mod prelude {
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{
         Cancellable, CustomPluginEvent, Event, EventBus, EventOwner, EventPriority, SubEvent,
-        SubscriptionId, dispatch_event, dispatch_sub_event,
+        SubscriptionId, dispatch_event, dispatch_event_deny_on_panic, dispatch_sub_event,
     };
     pub use crate::events::{
         AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,

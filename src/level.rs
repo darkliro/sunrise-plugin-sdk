@@ -10,6 +10,7 @@ use crate::environment::{Difficulty, GameRuleValue, WeatherState, WorldBorder};
 use crate::error::SdkResult;
 use crate::event::EventBus;
 use crate::identity::WorldId;
+use crate::panic::record_fault;
 use crate::spatial::BlockPos;
 use crate::world::BlockState;
 
@@ -42,6 +43,10 @@ impl Drop for LevelDispatchGuard<'_> {
 
 /// Dispatches a level-scoped event to its subscribers, sharing the recursion budget with
 /// server-context dispatch.
+///
+/// Level listeners are a notification path: each handler is wrapped in `catch_unwind`, a fault is
+/// counted and reported (level dispatch has no plugin logger, so it goes straight to stderr), and
+/// the remaining siblings still run. The guard still resets depth on the way out.
 pub fn dispatch_level_event<E: 'static>(
     bus: &EventBus,
     level: &mut dyn LevelContext,
@@ -50,8 +55,14 @@ pub fn dispatch_level_event<E: 'static>(
     bus.enter_dispatch()?;
     let _guard = LevelDispatchGuard(bus);
     let handlers = bus.snapshot_level(TypeId::of::<E>());
+    let event_name = std::any::type_name::<E>();
     for handler in handlers {
-        handler(event, level);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (handler.handler)(event, &mut *level);
+        }));
+        if let Err(payload) = outcome {
+            record_fault(None, &handler.plugin, handler.id.0, event_name, &*payload);
+        }
     }
     Ok(())
 }
@@ -179,6 +190,35 @@ mod tests {
         dispatch_level_event(&bus, &mut level, &mut event)?;
         assert_eq!(event.hits, 0);
         assert_eq!(bus.listener_count_level_for::<LevelPing>(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn level_dispatch_contains_handler_panic_and_runs_siblings() -> SdkResult<()> {
+        struct LevelPing;
+
+        let bus = EventBus::new();
+        let mut level = TestLevel::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        bus.subscribe_level(
+            EventOwner::new("faulty"),
+            EventPriority::Low,
+            |_event: &mut LevelPing, _level| panic!("level boom"),
+        );
+        let seen = Arc::clone(&hits);
+        bus.subscribe_level(
+            EventOwner::new("healthy"),
+            EventPriority::Normal,
+            move |_event: &mut LevelPing, _level| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        let mut event = LevelPing;
+        dispatch_level_event(&bus, &mut level, &mut event)?;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(bus.dispatch_depth(), 0);
         Ok(())
     }
 
