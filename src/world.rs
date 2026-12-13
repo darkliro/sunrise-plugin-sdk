@@ -294,6 +294,12 @@ pub trait World {
     ///
     /// Scoped for the same reason as [`World::with_block_entity`]: writes go straight to the live
     /// container.
+    #[deprecated(
+        since = "3.9.0",
+        note = "World::with_container is a legacy default that always returns false unless a host \
+                overrides it; implement and call `ContainerWorld::with_container` for hosts that \
+                support containers. This method will be removed in v4.0."
+    )]
     fn with_container(&mut self, _pos: BlockPos, _f: &mut dyn FnMut(&mut Inventory)) -> bool {
         false
     }
@@ -314,6 +320,22 @@ pub trait World {
     ) -> bool;
 
     fn remove_entity(&mut self, id: EntityId) -> bool;
+}
+
+/// Host capability for worlds that expose live container inventories.
+///
+/// Separate from [`World`] because container access is optional: a host that cannot expose a
+/// live container inventory simply does not implement this trait, so callers can encode the
+/// requirement in a bound instead of probing a `false` return from
+/// [`World::with_container`]. Hosts that do implement it keep their existing [`World`] impl
+/// unchanged.
+pub trait ContainerWorld {
+    /// Runs `f` with the container inventory stored at `pos`, returning `false` without calling
+    /// `f` when no container inventory exists there.
+    ///
+    /// Scoped for the same reason as [`World::with_block_entity`]: writes go straight to the live
+    /// container.
+    fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -419,7 +441,8 @@ impl MockWorld {
         self.block_entities.insert((pos.x, pos.y, pos.z), data);
     }
 
-    /// Stores a container inventory at `pos`, making it reachable through [`World::with_container`].
+    /// Stores a container inventory at `pos`, making it reachable through
+    /// [`ContainerWorld::with_container`].
     pub fn set_container(&mut self, pos: BlockPos, inventory: Inventory) {
         self.containers.insert((pos.x, pos.y, pos.z), inventory);
     }
@@ -433,6 +456,16 @@ fn default_biome() -> NamespacedKey {
     match NamespacedKey::minecraft("plains") {
         Ok(key) => key,
         Err(_) => unreachable!("minecraft:plains is always a valid namespaced key"),
+    }
+}
+
+impl ContainerWorld for MockWorld {
+    fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool {
+        let Some(inventory) = self.containers.get_mut(&(pos.x, pos.y, pos.z)) else {
+            return false;
+        };
+        f(inventory);
+        true
     }
 }
 
@@ -668,11 +701,7 @@ impl World for MockWorld {
     }
 
     fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool {
-        let Some(inventory) = self.containers.get_mut(&(pos.x, pos.y, pos.z)) else {
-            return false;
-        };
-        f(inventory);
-        true
+        ContainerWorld::with_container(self, pos, f)
     }
 
     fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
@@ -1198,6 +1227,200 @@ mod tests {
             ));
             assert_eq!(uuid, Some(EntityUuid::new(u128::from(id.0))));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn container_world_hands_the_live_inventory_to_the_closure() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let pos = BlockPos::new(4, 64, 4);
+        let mut world = MockWorld::new(world_id);
+        let diamond = ItemStack::new(MaterialId::minecraft("diamond")?, 5)?;
+        let mut chest = Inventory::new(crate::inventory::InventoryKind::Chest(3));
+        chest.set(0, Some(diamond.clone()))?;
+        world.set_container(pos, chest);
+
+        let emerald = ItemStack::new(MaterialId::minecraft("emerald")?, 1)?;
+        let mut observed = None;
+        assert!(ContainerWorld::with_container(
+            &mut world,
+            pos,
+            &mut |inventory| {
+                assert_eq!(inventory.kind(), crate::inventory::InventoryKind::Chest(3));
+                observed = inventory.get(0).ok().flatten().cloned();
+                assert!(inventory.set(2, Some(emerald.clone())).is_ok());
+            }
+        ));
+        assert_eq!(observed, Some(diamond));
+
+        let mut absent_called = false;
+        assert!(!ContainerWorld::with_container(
+            &mut world,
+            BlockPos::new(0, 0, 0),
+            &mut |_inventory| absent_called = true
+        ));
+        assert!(!absent_called);
+        Ok(())
+    }
+
+    /// A host that implements only [`World`], so it inherits the legacy `with_container` default.
+    struct ContainerlessWorld(MockWorld);
+
+    impl World for ContainerlessWorld {
+        fn id(&self) -> &WorldId {
+            self.0.id()
+        }
+
+        fn get_block(&self, pos: BlockPos) -> BlockState {
+            self.0.get_block(pos)
+        }
+
+        fn set_block(&mut self, pos: BlockPos, state: BlockState) -> SdkResult<()> {
+            self.0.set_block(pos, state)
+        }
+
+        fn highest_block_y(&self, x: i32, z: i32) -> i32 {
+            self.0.highest_block_y(x, z)
+        }
+
+        fn is_chunk_loaded(&self, chunk: ChunkPos) -> bool {
+            self.0.is_chunk_loaded(chunk)
+        }
+
+        fn entities_in_box(&self, bounds: &BoundingBox) -> Vec<EntitySnapshot> {
+            self.0.entities_in_box(bounds)
+        }
+
+        fn environment(&self) -> Environment {
+            self.0.environment()
+        }
+
+        fn difficulty(&self) -> Difficulty {
+            self.0.difficulty()
+        }
+
+        fn set_difficulty(&mut self, difficulty: Difficulty) {
+            self.0.set_difficulty(difficulty);
+        }
+
+        fn time(&self) -> i64 {
+            self.0.time()
+        }
+
+        fn set_time(&mut self, ticks: i64) {
+            self.0.set_time(ticks);
+        }
+
+        fn full_time(&self) -> i64 {
+            self.0.full_time()
+        }
+
+        fn weather(&self) -> WeatherState {
+            self.0.weather()
+        }
+
+        fn set_weather(&mut self, weather: WeatherState) {
+            self.0.set_weather(weather);
+        }
+
+        fn game_rule(&self, name: &str) -> Option<GameRuleValue> {
+            self.0.game_rule(name)
+        }
+
+        fn set_game_rule(&mut self, name: &str, value: GameRuleValue) -> SdkResult<()> {
+            self.0.set_game_rule(name, value)
+        }
+
+        fn world_border(&self) -> &WorldBorder {
+            self.0.world_border()
+        }
+
+        fn set_world_border(&mut self, border: WorldBorder) {
+            self.0.set_world_border(border);
+        }
+
+        fn spawn_entity(&mut self, kind: NamespacedKey, location: Location) -> SdkResult<EntityId> {
+            <MockWorld as World>::spawn_entity(&mut self.0, kind, location)
+        }
+
+        fn drop_item(&mut self, location: Location, item: ItemStack) -> SdkResult<EntityId> {
+            self.0.drop_item(location, item)
+        }
+
+        fn create_explosion(
+            &mut self,
+            location: Location,
+            power: f32,
+            set_fire: bool,
+            break_blocks: bool,
+        ) -> SdkResult<()> {
+            self.0
+                .create_explosion(location, power, set_fire, break_blocks)
+        }
+
+        fn strike_lightning(
+            &mut self,
+            location: Location,
+            effect_only: bool,
+        ) -> SdkResult<EntityId> {
+            self.0.strike_lightning(location, effect_only)
+        }
+
+        fn biome(&self, pos: BlockPos) -> NamespacedKey {
+            self.0.biome(pos)
+        }
+
+        fn ray_trace_blocks(
+            &self,
+            start: Location,
+            direction: Vec3,
+            max_distance: f64,
+        ) -> Option<RayTraceHit> {
+            self.0.ray_trace_blocks(start, direction, max_distance)
+        }
+
+        fn with_block_entity(
+            &mut self,
+            pos: BlockPos,
+            f: &mut dyn FnMut(&mut PersistentDataContainer),
+        ) -> bool {
+            self.0.with_block_entity(pos, f)
+        }
+
+        fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
+            self.0.with_entity(id, f)
+        }
+
+        fn with_living_entity(
+            &mut self,
+            id: EntityId,
+            f: &mut dyn FnMut(&mut dyn LivingEntity),
+        ) -> bool {
+            self.0.with_living_entity(id, f)
+        }
+
+        fn remove_entity(&mut self, id: EntityId) -> bool {
+            self.0.remove_entity(id)
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn world_without_container_world_returns_false_from_the_legacy_method() -> SdkResult<()> {
+        let world_id = WorldId::new("legacy")?;
+        let pos = BlockPos::new(4, 64, 4);
+        let mut mock = MockWorld::new(world_id);
+        mock.set_container(
+            pos,
+            Inventory::new(crate::inventory::InventoryKind::Chest(1)),
+        );
+        let mut host = ContainerlessWorld(mock);
+
+        let mut called = false;
+        assert!(!World::with_container(&mut host, pos, &mut |_inventory| {
+            called = true;
+        }));
+        assert!(!called);
         Ok(())
     }
 }

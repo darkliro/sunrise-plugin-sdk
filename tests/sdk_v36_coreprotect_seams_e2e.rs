@@ -12,7 +12,9 @@ fn require<T>(value: Option<T>, what: &str) -> SdkResult<T> {
     value.ok_or_else(|| SdkError::PluginError(format!("missing {what}")))
 }
 
+// The legacy World seam stays supported through v3.9; ContainerWorld has its own coverage.
 #[test]
+#[allow(deprecated)]
 fn containers_entity_data_and_block_entities_round_trip_on_live_host() -> SdkResult<()> {
     let overworld = WorldId::new("overworld")?;
     let container_pos = BlockPos::new(4, 64, 4);
