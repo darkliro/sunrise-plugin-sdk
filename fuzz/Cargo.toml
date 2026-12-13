@@ -1,0 +1,50 @@
+[package]
+name = "sunrise-plugin-sdk-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Independent workspace: the parent crate is a plain package, not a workspace.
+[workspace]
+
+[features]
+default = []
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+sunrise-plugin-sdk = { path = ".." }
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+# The deterministic property harness is `src/lib.rs` + `tests/parsing_properties.rs`.
+# These binaries are only built for real libFuzzer runs with `--features libfuzzer`.
+[[bin]]
+name = "brigadier_parse_arg"
+path = "fuzz_targets/brigadier_parse_arg.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "command_line_tokenizer"
+path = "fuzz_targets/command_line_tokenizer.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "namespaced_key"
+path = "fuzz_targets/namespaced_key.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
