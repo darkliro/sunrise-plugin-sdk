@@ -250,14 +250,21 @@ pub trait World {
 
     /// Spawns an entity and attaches opaque persistent data (decoded by the host's adapter).
     ///
-    /// Defaults to [`World::spawn_entity`] and drops `data`, so hosts without entity persistence
-    /// keep working unchanged.
+    /// `None` delegates to [`World::spawn_entity`]. `Some(data)` needs host entity persistence:
+    /// the default returns [`SdkError::Unsupported`] and spawns nothing instead of silently
+    /// dropping the payload, so hosts without persistence fail honestly. Override this to store
+    /// the data.
     fn spawn_entity_with_data(
         &mut self,
         kind: &str,
         location: Location,
-        _data: Option<Vec<u8>>,
+        data: Option<Vec<u8>>,
     ) -> SdkResult<EntityId> {
+        if data.is_some() {
+            return Err(SdkError::Unsupported(
+                "entity data not supported by this host".to_owned(),
+            ));
+        }
         let kind = NamespacedKey::parse(kind)?;
         self.spawn_entity(kind, location)
     }
@@ -579,6 +586,8 @@ impl World for MockWorld {
         Ok(entity_id)
     }
 
+    /// Stores `data` on the spawned entity, where [`Entity::persistent_data`] returns it; `None`
+    /// spawns an entity with no persistent data.
     fn spawn_entity_with_data(
         &mut self,
         kind: &str,
@@ -1421,6 +1430,55 @@ mod tests {
             called = true;
         }));
         assert!(!called);
+        Ok(())
+    }
+
+    #[test]
+    fn host_without_entity_data_support_rejects_data_without_spawning() -> SdkResult<()> {
+        let world_id = WorldId::new("no-data")?;
+        let location = Location::at(world_id.clone(), 1.5, 64.0, 1.5);
+        let mut host = ContainerlessWorld(MockWorld::new(world_id));
+
+        match host.spawn_entity_with_data("minecraft:zombie", location.clone(), Some(vec![7])) {
+            Err(SdkError::Unsupported(message)) => {
+                assert_eq!(message, "entity data not supported by this host");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert!(host.0.entities().is_empty());
+
+        let spawned = host.spawn_entity_with_data("minecraft:zombie", location.clone(), None)?;
+        let snapshots = host.0.entities();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, spawned.as_u64());
+        assert_eq!(snapshots[0].location, location);
+        Ok(())
+    }
+
+    #[test]
+    fn mock_world_round_trips_spawn_entity_data() -> SdkResult<()> {
+        let world_id = WorldId::new("data")?;
+        let location = Location::at(world_id.clone(), 2.5, 64.0, 2.5);
+        let mut world = MockWorld::new(world_id);
+
+        let with_data = world.spawn_entity_with_data(
+            "minecraft:zombie",
+            location.clone(),
+            Some(vec![7, 8, 9]),
+        )?;
+        let mut payload = None;
+        assert!(world.with_entity(with_data, &mut |entity| {
+            payload = entity.persistent_data().map(<[u8]>::to_vec);
+        }));
+        assert_eq!(payload, Some(vec![7, 8, 9]));
+
+        let without_data = world.spawn_entity_with_data("minecraft:pig", location, None)?;
+        let mut observed = Some(Vec::new());
+        assert!(world.with_entity(without_data, &mut |entity| {
+            observed = entity.persistent_data().map(<[u8]>::to_vec);
+        }));
+        assert_eq!(observed, None);
+        assert_eq!(world.entities().len(), 2);
         Ok(())
     }
 }

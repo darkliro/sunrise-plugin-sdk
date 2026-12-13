@@ -20,6 +20,10 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 - Panic containment now refuses to build under `panic = "abort"` (a `compile_error!` in
   `src/panic.rs`), because no guard can run there. `panic = "unwind"` is a build requirement, not
   an assumption.
+- `World::spawn_entity_with_data` no longer drops `Some(data)` when a host inherits the default:
+  it returns `SdkError::Unsupported("entity data not supported by this host")` and spawns nothing.
+  `None` still delegates to `World::spawn_entity`, and `MockWorld` still stores the payload and
+  exposes it through `Entity::persistent_data`.
 - `MockServer` is now `Send + Sync`; its test scheduler queue is mutex-guarded internally.
   `LiveServerHost` stays `Send` but not `Sync` until the v4 callback-sync sweep, because plugin and
   task callbacks are only bounded by `Send`.
