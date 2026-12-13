@@ -2,6 +2,21 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- MSRV is now Rust 1.88, measured rather than aspirational: the crate relies on let-chains
+  (stable 1.88) and trait-upcasting coercion (stable 1.86). `Cargo.toml` declares
+  `rust-version = "1.88"` and CI checks the crate on a 1.88.0 toolchain, so an older compiler
+  now fails with a clear error instead of a wall of feature-gate diagnostics.
+
+### Added
+
+- CI gates: `fmt`, `clippy -D warnings`, `test --all-features`, `doc` with warnings denied,
+  a required `cargo deny` policy check, and the MSRV job. `deny.toml` permits only permissive
+  licenses, one version per crate, and crates.io as the only source.
+
 ## [3.8.0] - 2026-12-11
 
 Level-scoped event release. Existing plugins still compile: `EventBus` becomes a cheap clone

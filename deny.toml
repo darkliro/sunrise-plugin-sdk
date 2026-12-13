@@ -1,3 +1,9 @@
+# Supply-chain policy. The crate is zero-dependency by default; the only
+# optional dependency is `serde`, behind the `serde` feature.
+
+[advisories]
+yanked = "deny"
+
 [licenses]
 allow = [
     "MIT",
@@ -8,10 +14,14 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.9
+unused-allowed-license = "allow"
 
 [bans]
-multiple-versions = "warn"
-wildcards = "allow"
+# One version of each crate keeps host builds free of duplicate
+# serde/proc-macro stacks.
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
 
 [sources]
 unknown-registry = "deny"

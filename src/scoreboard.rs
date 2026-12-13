@@ -147,10 +147,7 @@ impl Scoreboard {
     ) -> &mut Objective {
         let name = name.into();
         let objective = Objective::new(name.clone(), criteria, display_name);
-        self.objectives
-            .entry(name)
-            .insert_entry(objective)
-            .into_mut()
+        self.objectives.entry(name).or_insert(objective)
     }
 
     pub fn get_objective(&self, name: &str) -> Option<&Objective> {
@@ -168,7 +165,7 @@ impl Scoreboard {
     pub fn register_team(&mut self, name: impl Into<String>) -> &mut Team {
         let name = name.into();
         let team = Team::new(name.clone());
-        self.teams.entry(name).insert_entry(team).into_mut()
+        self.teams.entry(name).or_insert(team)
     }
 
     pub fn get_team(&self, name: &str) -> Option<&Team> {
