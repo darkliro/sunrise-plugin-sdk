@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::actor::{CommandActor, MessageSink};
-use crate::brigadier::{ArgumentType, parse_arg};
+use crate::brigadier::{ArgumentType, ParsedArg, ParsedArgs, parse_arg};
 use crate::error::{SdkError, SdkResult};
 use crate::permission::PermissionProvider;
 use crate::plugin::CommandResult;
@@ -145,6 +145,39 @@ pub struct CommandContext<'a> {
     pub actor: &'a CommandActor,
     pub label: &'a str,
     pub args: &'a [String],
+    spec: &'a CommandSpec,
+}
+
+impl<'a> CommandContext<'a> {
+    pub(crate) const fn new(
+        actor: &'a CommandActor,
+        label: &'a str,
+        args: &'a [String],
+        spec: &'a CommandSpec,
+    ) -> Self {
+        Self {
+            actor,
+            label,
+            args,
+            spec,
+        }
+    }
+
+    /// Typed argument values, keyed by [`ArgSpec::name`], for the arguments whose spec declares an
+    /// [`ArgumentType`]. Arguments without a declared type, absent optionals, and values that fail
+    /// to parse are simply absent; [`args`](Self::args) stays the raw, always-available view.
+    ///
+    /// The dispatcher validates these same values before a handler runs, so a failure here can
+    /// only mean the context was built outside dispatch; that path returns an empty set instead of
+    /// panicking.
+    #[must_use]
+    pub fn parsed(&self) -> ParsedArgs {
+        let (spec, args) = resolve_leaf_spec(self.spec, self.args);
+        match parse_spec_args(spec, args) {
+            Ok((parsed, _)) => parsed,
+            Err(_) => ParsedArgs::new(),
+        }
+    }
 }
 
 pub type CommandHandler = Box<
@@ -448,11 +481,7 @@ impl CommandDispatcher {
             }
         }
 
-        let ctx = CommandContext {
-            actor,
-            label: label.as_str(),
-            args,
-        };
+        let ctx = CommandContext::new(actor, label.as_str(), args, &entry.spec);
         Ok((entry.handler)(&ctx, server, sink))
     }
 
@@ -554,11 +583,7 @@ impl CommandDispatcher {
         }
 
         if let Some(completer) = &entry.completer {
-            let ctx = CommandContext {
-                actor,
-                label: label.as_str(),
-                args: completed_args,
-            };
+            let ctx = CommandContext::new(actor, label.as_str(), completed_args, &entry.spec);
             results.extend((completer)(&ctx, server, arg_index, &current_prefix));
         }
 
@@ -638,6 +663,13 @@ fn validate_spec_chain(
 }
 
 fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<usize> {
+    parse_spec_args(spec, args).map(|(_, consumed)| consumed)
+}
+
+/// Walks the tokens a spec consumes into typed values, the same way the dispatcher validated them.
+/// Returns the number of tokens consumed so a greedy tail can stop the too-many-args check.
+fn parse_spec_args(spec: &CommandSpec, args: &[String]) -> SdkResult<(ParsedArgs, usize)> {
+    let mut parsed = ParsedArgs::new();
     let mut index = 0;
     for arg in &spec.args {
         if index >= args.len() {
@@ -647,38 +679,60 @@ fn validate_arg_types(spec: &CommandSpec, args: &[String]) -> SdkResult<usize> {
             index += 1;
             continue;
         };
-        match arg_type {
-            ArgumentType::BlockPosition => {
-                let Some(tokens) = args.get(index..index + 3) else {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "argument '{}': expected three coordinates",
-                        arg.name
-                    )));
-                };
-                parse_typed_arg(arg_type, arg, &tokens.join(" "))?;
-                index += 3;
-            }
-            ArgumentType::GreedyString => {
-                parse_typed_arg(arg_type, arg, &args[index..].join(" "))?;
-                return Ok(args.len());
-            }
-            ArgumentType::QuotedString => {
-                let escaped = args[index].replace('\\', "\\\\").replace('"', "\\\"");
-                parse_typed_arg(arg_type, arg, &format!("\"{escaped}\""))?;
-                index += 1;
-            }
-            _ => {
-                parse_typed_arg(arg_type, arg, &args[index])?;
-                index += 1;
-            }
-        }
+        let (input, width) = typed_arg_input(arg_type, arg, args, index)?;
+        parsed.insert(arg.name.clone(), parse_typed_arg(arg_type, arg, &input)?);
+        index += width;
     }
-    Ok(index)
+    Ok((parsed, index))
 }
 
-fn parse_typed_arg(arg_type: &ArgumentType, arg: &ArgSpec, input: &str) -> SdkResult<()> {
+/// Rebuilds the single input string [`parse_arg`] expects for a typed argument. `dispatch` only
+/// hands over tokens, so quoted strings lose their quotes and multi-token types are re-joined here.
+fn typed_arg_input(
+    arg_type: &ArgumentType,
+    arg: &ArgSpec,
+    args: &[String],
+    index: usize,
+) -> SdkResult<(String, usize)> {
+    match arg_type {
+        ArgumentType::BlockPosition => {
+            let Some(tokens) = args.get(index..index + 3) else {
+                return Err(SdkError::InvalidArgument(format!(
+                    "argument '{}': expected three coordinates",
+                    arg.name
+                )));
+            };
+            Ok((tokens.join(" "), 3))
+        }
+        ArgumentType::GreedyString => Ok((args[index..].join(" "), args.len() - index)),
+        ArgumentType::QuotedString => {
+            let escaped = args[index].replace('\\', "\\\\").replace('"', "\\\"");
+            Ok((format!("\"{escaped}\""), 1))
+        }
+        _ => Ok((args[index].clone(), 1)),
+    }
+}
+
+/// The spec whose arguments apply to `args`, following subcommand tokens the way dispatch does.
+fn resolve_leaf_spec<'s, 'a>(
+    spec: &'s CommandSpec,
+    args: &'a [String],
+) -> (&'s CommandSpec, &'a [String]) {
+    let mut spec = spec;
+    let mut rest = args;
+    while let Some((first, tail)) = rest.split_first() {
+        let Some(sub) = spec.find_subcommand(&first.to_ascii_lowercase()) else {
+            break;
+        };
+        spec = sub;
+        rest = tail;
+    }
+    (spec, rest)
+}
+
+fn parse_typed_arg(arg_type: &ArgumentType, arg: &ArgSpec, input: &str) -> SdkResult<ParsedArg> {
     match parse_arg(arg_type, input, 0) {
-        Ok((_, end)) if end == input.len() => Ok(()),
+        Ok((value, end)) if end == input.len() => Ok(value),
         Ok(_) => Err(SdkError::InvalidArgument(format!(
             "argument '{}': unexpected trailing input",
             arg.name
@@ -756,6 +810,7 @@ fn tokenize(input: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::actor::VecMessageSink;
+    use crate::brigadier::{BlockPositionArg, CoordAxis, EntitySelectorKind};
     use crate::identity::{PlayerId, PlayerRef, WorldId};
     use crate::live_host::LiveServerHost;
     use crate::permission::{AllowAll, DenyAll, MapPermissionProvider, Tristate};
@@ -1157,5 +1212,180 @@ mod tests {
             dispatcher.dispatch(&CommandActor::console(), &mut server, "/spawn", &mut sink),
             Ok(CommandResult::Ok(None))
         );
+    }
+
+    /// Runs `line` against one command and reports what its handler saw: the dispatch result, the
+    /// raw args, and the typed view taken from a *copy* of the context.
+    fn observed_parsed(
+        spec: CommandSpec,
+        line: &str,
+    ) -> (SdkResult<CommandResult>, Vec<String>, ParsedArgs) {
+        let mut dispatcher = CommandDispatcher::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        dispatcher.register_unowned(
+            spec,
+            Box::new(move |ctx, _server, sink| {
+                let copied = *ctx;
+                for arg in ctx.args {
+                    sink.send_message(arg);
+                }
+                let _ = tx.send(copied.parsed());
+                CommandResult::Ok(Some("ok".to_owned()))
+            }),
+        );
+
+        let mut server = LiveServerHost::new();
+        let mut sink = VecMessageSink::new();
+        let result = dispatcher.dispatch(&CommandActor::console(), &mut server, line, &mut sink);
+        (
+            result,
+            sink.messages().to_vec(),
+            rx.try_recv().unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn parsed_reads_integer_and_greedy_from_copied_context() {
+        let spec = CommandSpec::new("give")
+            .arg(ArgSpec::required("amount").with_type(ArgumentType::Integer { min: 1, max: 64 }))
+            .arg(ArgSpec::optional("note").with_type(ArgumentType::GreedyString));
+
+        let (result, raw, parsed) = observed_parsed(spec, "/give 32 hello world");
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(raw, vec!["32", "hello", "world"]);
+        assert_eq!(parsed.get_i32("amount"), Some(32));
+        assert_eq!(parsed.get_str("note"), Some("hello world"));
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn parsed_reads_block_position_from_three_tokens() {
+        let spec = CommandSpec::new("home")
+            .arg(ArgSpec::required("pos").with_type(ArgumentType::BlockPosition));
+
+        let (result, raw, parsed) = observed_parsed(spec, "/home ~ 64 -3");
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(raw, vec!["~", "64", "-3"]);
+        assert_eq!(
+            parsed.get_block_pos("pos"),
+            Some(BlockPositionArg::new(
+                CoordAxis::Relative(0.0),
+                CoordAxis::Absolute(64.0),
+                CoordAxis::Absolute(-3.0),
+            ))
+        );
+    }
+
+    #[test]
+    fn parsed_reads_entity_selector_with_filters() {
+        let spec = CommandSpec::new("kill")
+            .arg(ArgSpec::required("target").with_type(ArgumentType::EntitySelector));
+
+        let (result, raw, parsed) = observed_parsed(spec, "/kill @e[type=zombie,limit=2]");
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(raw, vec!["@e[type=zombie,limit=2]"]);
+        let selector = parsed.get_selector("target");
+        assert_eq!(
+            selector.map(|s| s.kind.clone()),
+            Some(EntitySelectorKind::AllEntities)
+        );
+        let filters = selector.map(|s| s.filters.clone()).unwrap_or_default();
+        assert_eq!(filters.get("type").map(String::as_str), Some("zombie"));
+        assert_eq!(filters.get("limit").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn parsed_requotes_tokenized_quoted_string() {
+        let spec = CommandSpec::new("say")
+            .arg(ArgSpec::required("message").with_type(ArgumentType::QuotedString));
+
+        let (result, raw, parsed) = observed_parsed(spec, r#"/say "hello world""#);
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(raw, vec!["hello world"]);
+        assert_eq!(
+            parsed.get("message"),
+            Some(&ParsedArg::QuotedString("hello world".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parsed_omits_absent_optional_argument() {
+        let spec = CommandSpec::new("heal")
+            .arg(ArgSpec::required("target").with_type(ArgumentType::Word))
+            .arg(ArgSpec::optional("amount").with_type(ArgumentType::Integer { min: 1, max: 20 }));
+
+        let (result, raw, parsed) = observed_parsed(spec, "/heal Steve");
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(raw, vec!["Steve"]);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get_str("target"), Some("Steve"));
+        assert_eq!(parsed.get_i32("amount"), None);
+    }
+
+    #[test]
+    fn parsed_matches_dispatch_validation_across_types() {
+        let spec = CommandSpec::new("l1")
+            .arg(ArgSpec::required("count").with_type(ArgumentType::Integer { min: 0, max: 100 }))
+            .arg(ArgSpec::required("pos").with_type(ArgumentType::BlockPosition))
+            .arg(ArgSpec::required("target").with_type(ArgumentType::EntitySelector))
+            .arg(ArgSpec::required("message").with_type(ArgumentType::QuotedString))
+            .arg(ArgSpec::optional("label").with_type(ArgumentType::Word))
+            .arg(ArgSpec::optional("tail").with_type(ArgumentType::GreedyString));
+
+        let (result, raw, parsed) = observed_parsed(
+            spec,
+            r#"/l1 7 1 64 -3 @e[type=zombie] "hello world" the end"#,
+        );
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(
+            raw,
+            vec![
+                "7",
+                "1",
+                "64",
+                "-3",
+                "@e[type=zombie]",
+                "hello world",
+                "the",
+                "end",
+            ]
+        );
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed.get_i32("count"), Some(7));
+        assert_eq!(
+            parsed.get_block_pos("pos"),
+            Some(BlockPositionArg::new(
+                CoordAxis::Absolute(1.0),
+                CoordAxis::Absolute(64.0),
+                CoordAxis::Absolute(-3.0),
+            ))
+        );
+        assert_eq!(
+            parsed.get_selector("target").map(|s| s.kind.clone()),
+            Some(EntitySelectorKind::AllEntities)
+        );
+        assert_eq!(parsed.get_str("message"), Some("hello world"));
+        assert_eq!(parsed.get_str("label"), Some("the"));
+        assert_eq!(parsed.get_str("tail"), Some("end"));
+    }
+
+    #[test]
+    fn parsed_follows_subcommand_spec() {
+        let spec = CommandSpec::new("warp")
+            .subcommand(CommandSpec::new("set").arg(
+                ArgSpec::required("page").with_type(ArgumentType::Integer { min: 1, max: 9 }),
+            ));
+
+        let (result, raw, parsed) = observed_parsed(spec, "/warp set 3");
+
+        assert_eq!(result, Ok(CommandResult::Ok(Some("ok".to_owned()))));
+        assert_eq!(raw, vec!["set", "3"]);
+        assert_eq!(parsed.get_i32("page"), Some(3));
     }
 }
