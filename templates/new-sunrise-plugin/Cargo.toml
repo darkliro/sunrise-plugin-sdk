@@ -1,12 +1,16 @@
 [package]
-name = "new-sunrise-plugin"
+name = "__PLUGIN_NAME__"
 version = "0.1.0"
 edition = "2024"
-description = "Starter template for a Sunrise Minecraft server plugin"
+description = "A Sunrise Minecraft server plugin scaffolded from the sunrise-plugin-sdk template"
 license = "MIT"
 
 [dependencies]
-sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk" }
+sunrise-plugin-sdk = { path = "__SDK_PATH__" }
+
+# Standalone crate: the template is deliberately not a member of the SDK package, and a
+# scaffolded copy may be created inside another Cargo project.
+[workspace]
 
 [lints.clippy]
 unwrap_used = "deny"

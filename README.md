@@ -113,6 +113,24 @@ fn main() -> SdkResult<()> {
 }
 ```
 
+## Scaffold a new plugin
+
+`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(3, 8)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
+
+```sh
+./tools/scaffold.sh my-plugin              # creates ./my-plugin
+./tools/scaffold.sh my-plugin --dir ../my-plugin --sdk-path /path/to/sunrise-plugin-sdk
+```
+
+The scaffold substitutes the plugin name, the command label (`my_plugin`), and the SDK path dependency. The rendered crate is standalone — it carries an empty `[workspace]` table, so it is never absorbed into the SDK package or another enclosing Cargo project — and it builds and tests without a server build:
+
+```sh
+cd my-plugin
+cargo test
+```
+
+Those tests drive a real enable/disable cycle through `LiveServerHost`, so the template stays a compile-and-behaviour check of the plugin API. Its dependency is a path, so the template is buildable only after rendering; scaffold from a checkout of this repository.
+
 `PluginContext` is the only view a plugin gets. Useful members:
 
 | Member | Purpose |
