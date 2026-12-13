@@ -1,8 +1,15 @@
 //! The read-only level view a level-scoped event handler receives.
 //!
 //! Deliberately narrow: it can answer questions about the level an event fired in but cannot
-//! write blocks, reach players, run commands, or schedule tasks. Hosts implement it for the
-//! duration of one dispatch.
+//! write blocks, run commands, or schedule tasks on its own. A host backed by a live server can
+//! opt into [`LevelContext::with_server`], which lends a world-scoped [`LevelServerContext`]
+//! for messages and deferred work. A narrow host returns `false` from the default and never
+//! calls the closure. Hosts implement it for the duration of one dispatch.
+
+#[path = "level_server.rs"]
+pub mod level_server;
+
+pub use level_server::{LevelServerContext, LevelTask, TestLevelServer, WorldServerState};
 
 use std::any::TypeId;
 
@@ -31,6 +38,26 @@ pub trait LevelContext {
     /// The border when the host exposes it; a narrow host may omit it.
     fn world_border(&self) -> Option<WorldBorder>;
     fn biome(&self, pos: BlockPos) -> Option<&str>;
+
+    /// Runs `f` with a world-scoped server capability for this level, returning `false` and not
+    /// calling `f` when the host has no server behind the level view.
+    ///
+    /// Borrow source: the capability is reborrowed from the host state owned by `self`, the same
+    /// exclusive borrow the dispatcher already holds; it is not a fresh handle and cannot
+    /// outlive the call. The closure argument is call-scoped
+    /// (`for<'call> FnMut(&'call mut dyn LevelServerContext)`), and `self` stays mutably
+    /// borrowed while `f` runs, so the level view is inaccessible inside the closure and the
+    /// capability cannot be stored. The host must source it from the world this level belongs
+    /// to and must not alias that world's mutable state; it also must not hold a lock that `f`
+    /// needs, because `with_server` runs synchronously on the handler's thread.
+    ///
+    /// Re-entrant with dispatch: a handler may call this at any depth. Nested `with_server` on
+    /// the same level is impossible because it needs `&mut self` again. The default returns
+    /// `false` without calling `f` and without allocating; a host opts in only when its level
+    /// view is backed by a live server.
+    fn with_server(&mut self, _f: &mut dyn FnMut(&mut dyn LevelServerContext)) -> bool {
+        false
+    }
 }
 
 struct LevelDispatchGuard<'a>(&'a EventBus);
@@ -69,11 +96,13 @@ pub fn dispatch_level_event<E: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use super::*;
+    use crate::component::Component;
     use crate::event::{Cancellable, EventBus, EventOwner, EventPriority};
+    use crate::identity::{PlayerId, PlayerRef};
     use crate::server::MAX_DISPATCH_DEPTH;
 
     struct TestLevel {
@@ -236,6 +265,178 @@ mod tests {
             bus.exit_dispatch();
         }
         assert_eq!(bus.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    struct BroadcastPing;
+
+    struct ServerLevel {
+        level: TestLevel,
+        server: TestLevelServer,
+    }
+
+    impl LevelContext for ServerLevel {
+        fn world_id(&self) -> &WorldId {
+            self.level.world_id()
+        }
+        fn block(&self, pos: BlockPos) -> Option<BlockState> {
+            self.level.block(pos)
+        }
+        fn is_chunk_loaded(&self, pos: BlockPos) -> bool {
+            self.level.is_chunk_loaded(pos)
+        }
+        fn highest_block_y(&self, x: i32, z: i32) -> i32 {
+            self.level.highest_block_y(x, z)
+        }
+        fn time(&self) -> i64 {
+            self.level.time()
+        }
+        fn full_time(&self) -> i64 {
+            self.level.full_time()
+        }
+        fn weather(&self) -> WeatherState {
+            self.level.weather()
+        }
+        fn difficulty(&self) -> Difficulty {
+            self.level.difficulty()
+        }
+        fn game_rule(&self, rule: &str) -> Option<GameRuleValue> {
+            self.level.game_rule(rule)
+        }
+        fn world_border(&self) -> Option<WorldBorder> {
+            self.level.world_border()
+        }
+        fn biome(&self, pos: BlockPos) -> Option<&str> {
+            self.level.biome(pos)
+        }
+        fn with_server(&mut self, f: &mut dyn FnMut(&mut dyn LevelServerContext)) -> bool {
+            self.server.with_capability(|capability| f(capability));
+            true
+        }
+    }
+
+    fn record(sink: &Arc<Mutex<Vec<bool>>>, value: bool) {
+        sink.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(value);
+    }
+
+    #[test]
+    fn narrow_host_default_with_server_returns_false_without_calling_the_closure() {
+        let mut level = TestLevel::new();
+        let called = std::cell::Cell::new(false);
+        let reached = level.with_server(&mut |_server| called.set(true));
+        assert!(!reached);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn level_handler_broadcasts_through_with_server_without_deadlock() -> SdkResult<()> {
+        let world = WorldId::new("overworld")?;
+        let alice = PlayerId::new(1);
+        let server = TestLevelServer::new(world.clone());
+        server.with_state(|state| state.add_player(alice, "Alice"));
+
+        let bus = EventBus::new();
+        let outcome = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&outcome);
+        bus.subscribe_level(
+            EventOwner::new("alpha"),
+            EventPriority::Normal,
+            move |_event: &mut BroadcastPing, level| {
+                let reached = level.with_server(&mut |server| {
+                    server.broadcast(&Component::text("hello"));
+                });
+                record(&sink, reached);
+            },
+        );
+
+        let mut level = ServerLevel {
+            level: TestLevel::new(),
+            server: server.clone(),
+        };
+        let mut event = BroadcastPing;
+        dispatch_level_event(&bus, &mut level, &mut event)?;
+
+        assert_eq!(bus.dispatch_depth(), 0);
+        assert_eq!(
+            *outcome.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![true]
+        );
+        assert_eq!(server.with_state(|state| state.broadcasts().len()), 1);
+        assert_eq!(
+            server.with_state(|state| state.sent_components(alice).map(|sent| sent.len())),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn level_handler_cannot_reach_another_world() -> SdkResult<()> {
+        let overworld = WorldId::new("overworld")?;
+        let nether = WorldId::new("nether")?;
+        let alice = PlayerId::new(1);
+        let bob = PlayerId::new(2);
+        let overworld_server = TestLevelServer::new(overworld);
+        let nether_server = TestLevelServer::new(nether);
+        overworld_server.with_state(|state| state.add_player(alice, "Alice"));
+        nether_server.with_state(|state| state.add_player(bob, "Bob"));
+
+        let bus = EventBus::new();
+        let outcome = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&outcome);
+        bus.subscribe_level(
+            EventOwner::new("alpha"),
+            EventPriority::Normal,
+            move |_event: &mut BroadcastPing, level| {
+                let reached = level.with_server(&mut |server| {
+                    record(
+                        &sink,
+                        server.players_in_world() == vec![PlayerRef::new(alice, "Alice")],
+                    );
+                    record(
+                        &sink,
+                        server
+                            .send_component(bob, &Component::text("cross"))
+                            .is_err(),
+                    );
+                    record(
+                        &sink,
+                        server
+                            .send_plugin_message(bob, "sunrise:test", b"x")
+                            .is_err(),
+                    );
+                    server.broadcast(&Component::text("local"));
+                    record(&sink, true);
+                });
+                record(&sink, reached);
+            },
+        );
+
+        let mut level = ServerLevel {
+            level: TestLevel::new(),
+            server: overworld_server.clone(),
+        };
+        let mut event = BroadcastPing;
+        dispatch_level_event(&bus, &mut level, &mut event)?;
+
+        assert_eq!(
+            *outcome.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![true, true, true, true, true]
+        );
+        assert_eq!(
+            overworld_server.with_state(|state| state.broadcasts().len()),
+            1
+        );
+        assert_eq!(
+            nether_server.with_state(|state| state.broadcasts().len()),
+            0
+        );
+        assert_eq!(
+            nether_server.with_state(|state| state.sent_components(bob).map(|sent| sent.len())),
+            Some(0)
+        );
+        assert!(nether_server.with_state(|state| state.plugin_messages().is_empty()));
         Ok(())
     }
 }
