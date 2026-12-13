@@ -2,38 +2,36 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [3.9.0] - 2026-12-13
 
-### Changed
-
-- `EventBus` is now `Send + Sync`: the subscription table lives behind `Arc<Mutex<..>>` with plain
-  maps and an atomic id source. Dispatch snapshots clone handler `Arc`s and drop the registry lock
-  before any handler runs, so a handler may subscribe, unsubscribe, or dispatch re-entrantly.
-- Dispatch-depth bookkeeping is per call-chain (thread-local) instead of on the shared bus, so two
-  threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget. The limit stays 16.
-- Event-dispatch panic handling is split by fault semantics. Notification dispatch
-  (`dispatch_event`, `dispatch_sub_event`, `dispatch_level_event`) catches each panicking handler,
-  reports it through a panic-free fault reporter, and keeps dispatching siblings; a fault in the
-  parent phase of a sub-event skips `apply_parent` instead of copying a half-mutated parent.
-  Mutation paths use `dispatch_event_deny_on_panic`, which cancels the event, stops the remaining
-  siblings, and returns `SdkError::PluginError` naming the plugin and subscription.
-- Panic containment now refuses to build under `panic = "abort"` (a `compile_error!` in
-  `src/panic.rs`), because no guard can run there. `panic = "unwind"` is a build requirement, not
-  an assumption.
-- `World::spawn_entity_with_data` no longer drops `Some(data)` when a host inherits the default:
-  it returns `SdkError::Unsupported("entity data not supported by this host")` and spawns nothing.
-  `None` still delegates to `World::spawn_entity`, and `MockWorld` still stores the payload and
-  exposes it through `Entity::persistent_data`.
-- `MockServer` is now `Send + Sync`; its test scheduler queue is mutex-guarded internally.
-  `LiveServerHost` stays `Send` but not `Sync` until the v4 callback-sync sweep, because plugin and
-  task callbacks are only bounded by `Send`.
-- MSRV is now Rust 1.88, measured rather than aspirational: the crate relies on let-chains
-  (stable 1.88) and trait-upcasting coercion (stable 1.86). `Cargo.toml` declares
-  `rust-version = "1.88"` and CI checks the crate on a 1.88.0 toolchain, so an older compiler
-  now fails with a clear error instead of a wall of feature-gate diagnostics.
+Host-integration and dispatch-robustness release. Existing plugins still compile: the new world
+capability is additive, `World::with_container` keeps a deprecated default, and command handlers
+still see their raw `&[String]` arguments.
 
 ### Added
 
+- `CommandContext::parsed`: typed command arguments (integer, bool, block position, entity
+  selector, quoted string, greedy string) parsed once per invocation into `ParsedArgs`, while the
+  raw `&[String]` arguments stay available unchanged.
+- `ContainerWorld`, an additive world capability for container block access. `World::with_container`
+  remains as a deprecated default that returns `false` unless overridden, with removal scheduled
+  for v4; hosts implement the capability trait instead.
+- Host command and service minting: `ServerContext::register_host_command`,
+  `register_host_command_with_completer`, and `register_host_service`, all bound to a crate-private
+  `HOST_OWNER` (`sunrise.host`) that no plugin may claim. There is no public `HOST` token.
+- `LevelServerContext` and `LevelContext::with_server`: handlers opt in to a world-scoped server
+  view lent synchronously for the call, without widening `LevelContext`'s read-only surface.
+- A bounded fault ring on every bus: the newest 64 `FaultRecord`s (plugin, event `TypeId` and name,
+  subscription id, priority, notification/deny path, redacted message, wall-clock instant) are
+  readable through `EventBus::faults`; overflow drops the oldest record. Level dispatch reports
+  through the same ring instead of stderr only.
+- The offline name-to-UUID contract is documented: known players only, ASCII case-insensitive
+  matching, `None` for unknown names or ids, and no disk-backed index before v4.
+- A foreign-host integration double (`tests/sdk_v38_foreign_host_e2e.rs`) that implements the public
+  host traits from scratch, outside `LiveServerHost` and `MockServer`, and tears them down.
+- A fuzz/property harness (`fuzz/`): `cargo fuzz` targets for command-line tokenization, Brigadier
+  argument parsing, and namespaced keys, plus a dependency-free seeded property runner proving that
+  malformed input never panics.
 - Host-emission parity ledger (`parity/PARITY_LEDGER.toml`): one `[[family]]` row per
   CoreProtect listener family, recording the SDK events it requires and whether the engine host
   emits them today, with `family_count`, `emitted_count`, and `event_total` drift-gated.
@@ -47,6 +45,49 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 - CI gates: `fmt`, `clippy -D warnings`, `test --all-features`, `doc` with warnings denied,
   a required `cargo deny` policy check, and the MSRV job. `deny.toml` permits only permissive
   licenses, one version per crate, and crates.io as the only source.
+- Loom model and OS-thread stress suites for `EventBus` in `tests/loom`, an excluded package gated
+  by its `loom-test` feature: no lost subscribe, no duplicated or torn snapshot, in-flight handler
+  clones outliving removal, and per-thread dispatch depth.
+
+### Changed
+
+- `EventBus` is now `Send + Sync`: the subscription table lives behind `Arc<Mutex<..>>` with plain
+  maps and an atomic id source. Dispatch snapshots clone handler `Arc`s and drop the registry lock
+  before any handler runs, so a handler may subscribe, unsubscribe, or dispatch re-entrantly.
+- Dispatch-depth bookkeeping is per call-chain (thread-local) instead of on the shared bus, so two
+  threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget. The limit stays 16.
+- Zero-listener dispatch is allocation-free: snapshotting returns `None` when no handler is armed,
+  so an unarmed dispatch builds no `Vec`, clones no `Arc`, and skips building a sub-event parent
+  payload, while snapshot-on-write semantics stay intact.
+- `MockServer` is now `Send + Sync`; its test scheduler queue is mutex-guarded internally.
+- MSRV is now Rust 1.88, measured rather than aspirational: the crate relies on let-chains
+  (stable 1.88) and trait-upcasting coercion (stable 1.86). Two `Entry::insert_entry` calls became
+  `or_insert` (same `&mut`, no behaviour change), `Cargo.toml` declares `rust-version = "1.88"`,
+  and CI checks the crate on a 1.88.0 toolchain, so an older compiler now fails with a clear error
+  instead of a wall of feature-gate diagnostics.
+
+### Fixed
+
+- Event-dispatch panic handling is split by fault semantics. Notification dispatch
+  (`dispatch_event`, `dispatch_sub_event`, `dispatch_level_event`) catches each panicking handler,
+  reports it through a panic-free fault reporter, and keeps dispatching siblings; a fault in the
+  parent phase of a sub-event skips `apply_parent` instead of copying a half-mutated parent.
+  Mutation paths use `dispatch_event_deny_on_panic`, which cancels the event, stops the remaining
+  siblings, and returns `SdkError::PluginError` naming the plugin and subscription.
+- Panic containment now refuses to build under `panic = "abort"` (a `compile_error!` in
+  `src/panic.rs`), because no guard can run there. `panic = "unwind"` is a build requirement, not
+  an assumption.
+- `World::spawn_entity_with_data` no longer drops `Some(data)` when a host inherits the default:
+  it returns `SdkError::Unsupported("entity data not supported by this host")` and spawns nothing.
+  `None` still delegates to `World::spawn_entity`, and `MockWorld` still stores the payload and
+  exposes it through `Entity::persistent_data`.
+- Entity persistent-data provenance: the `bool` from `Entity::set_persistent_data` is an applied
+  flag, not a capability flag. A host returns `true` only after the write reaches its durable
+  entity store and `persistent_data()` reads the same bytes back; hosts without entity persistence
+  keep the default `false`, and a bare `Entity` impl is tested to reject the write and read `None`.
+- `LiveServerHost` stays `Send` but not `Sync` until the v4 callback-sync sweep, because plugin and
+  task callbacks are only bounded by `Send`; the contract is documented alongside the thread-safety
+  notes.
 
 ## [3.8.0] - 2026-12-11
 
@@ -226,6 +267,7 @@ The owner-bound security release. Registry entries, scheduler tasks, and teardow
 - `2.x` — Paper-parity core: components, inventories, items, PDC, scoreboard, recipes, config, permissions, and mock server/world/player models used by the test suite.
 - Command and event scaffolding, text formatting helpers, and the initial service registry.
 
+[3.9.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.8.0...v3.9.0
 [3.3.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/darkliro/sunrise-plugin-sdk/compare/v3.0.0...v3.1.0

@@ -4,7 +4,7 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 3.8.0
+- **Version:** 3.9.0
 - **Edition:** 2024 (Rust 1.88+ MSRV)
 - **License:** MIT
 - **Default features:** none
@@ -28,9 +28,9 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.8.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.9.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.8.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.9.0", features = ["serde"] }
 ```
 
 Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`.
@@ -149,7 +149,7 @@ Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a contex
 
 ## Architecture & Security contract
 
-The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v3.8) without weakening those guarantees.
+The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v3.9) without weakening those guarantees.
 
 ### Unforgeable owner tokens
 
@@ -211,7 +211,7 @@ Command registration is owner-checked across both primary names and aliases:
 - **Resolution order.** `offline_player_by_name` checks players the host registered as offline first, then online players. Both answers are an `OfflinePlayer` view and `is_online()` distinguishes them, so callers do not need two lookup paths.
 - **Matching.** Names compare ASCII case-insensitively (`"aLiCe"`, `"alice"`, and `"ALICE"` all match). An unknown name or id returns `None`, never an error or panic.
 - **Known players only.** Lookup covers what the host currently knows: its online players plus offline entries registered with it (for example `MockServer::add_offline_player`). A name that has not joined this process returns `None`.
-- **Persistent index is a v4 item.** v3.8 keeps no disk-backed name-to-id index that survives a restart; that is scheduled for v4. The workaround today is to subscribe to `PlayerJoinEvent` and store the `PlayerRef` in plugin-owned state (`config()` or `data_dir()`), then resolve names from that cache once the host no longer knows them.
+- **Persistent index is a v4 item.** v3.9 keeps no disk-backed name-to-id index that survives a restart; that is scheduled for v4. The workaround today is to subscribe to `PlayerJoinEvent` and store the `PlayerRef` in plugin-owned state (`config()` or `data_dir()`), then resolve names from that cache once the host no longer knows them.
 
 ### Thread safety
 
@@ -231,8 +231,9 @@ The core crate builds with no network-facing dependencies; enable `serde` only w
 
 ```bash
 cargo test
-cargo test --features serde
-cargo clippy --all-targets -- -D warnings
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --check
 cargo doc --no-deps
 python3 tools/parity_check.py . --strict   # host-emission ledger drift gate
 ```
@@ -246,9 +247,15 @@ The suite covers unit tests in every module plus integration tests in `tests/`:
 - `sdk_v35_world_lifecycle_e2e.rs` — create/unload/delete world guards on `LiveServerHost` and `MockServer`.
 - `sdk_v36_coreprotect_seams_e2e.rs` — container access, entity persistent data, and block-entity data round-trips through `LiveServerHost`.
 - `sdk_v37_listener_parity_e2e.rs` — CoreProtect listener-parity payloads and the plugin-message sink.
+- `sdk_v38_foreign_host_e2e.rs` — the public host traits implemented from scratch, outside `LiveServerHost` and `MockServer`.
 - `paper_v2_e2e.rs` — Paper-parity behavior for the v2 surface.
 
-The 3.8 thread-safety and level-dispatch work is covered by unit tests in `src/event.rs`, `src/level.rs`, `src/panic.rs`, `src/server.rs`, and `src/live_host.rs`: shared bus clones across threads, thread-local depth budgets, per-thread reset after contained panics, level listener counts, notification-versus-deny fault semantics, panic-free fault reporting, and the `Send`/`!Sync` contract of `LiveServerHost`.
+Two opt-in suites sit outside the root package so they never enter the published dependency graph:
+
+- `tests/loom` — an excluded package with an OS-thread stress suite and a `loom-test` model suite for `EventBus` subscription churn, snapshot integrity, and per-thread depth.
+- `fuzz/` — `cargo fuzz` targets for command tokenization, Brigadier parsing, and namespaced keys, plus a dependency-free seeded property runner that malformed input never panics.
+
+The 3.9 dispatch, fault, and host work is covered by unit tests in `src/command.rs`, `src/entity.rs`, `src/event.rs`, `src/level.rs`, `src/panic.rs`, `src/server.rs`, and `src/live_host.rs`: typed parsed arguments with the raw args preserved, shared bus clones across threads, thread-local depth budgets, per-thread reset after contained panics, allocation-free zero-listener dispatch, the 64-record fault ring and its overflow policy, level listener counts, notification-versus-deny fault semantics, entity-data provenance and the fail-closed default, and the `Send`/`!Sync` contract of `LiveServerHost`.
 
 The offline player lookup contract is covered by unit tests in `src/server.rs`: an offline registration resolved by name case-insensitively, the online fallback through the same handle, and `None` for unknown names and ids.
 
@@ -258,7 +265,7 @@ There are no `#[ignore]`d tests.
 
 This repository is the standalone home of the SDK. The intended integration path is:
 
-1. Vendor or depend on this crate at the `v3.8.0` tag.
+1. Vendor or depend on this crate at the `v3.9.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, and logger.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.
