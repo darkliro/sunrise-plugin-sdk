@@ -1,0 +1,171 @@
+# Host-emission parity ledger for sunrise-plugin-sdk.
+#
+# One [[family]] per listener family in the CoreProtect reference set
+# (sunrise-coreprotect/src/listeners). Schema (schema_version = 1):
+#
+#   [meta]
+#   schema_version      = 1
+#   reference_set       source tree the family list is taken from
+#   emission_inventory  engine plan that records which host paths emit
+#   engine_ref          engine branch and commit the host_emission statuses were checked against
+#   family_count        number of [[family]] rows (drift-gated)
+#   emitted_count       rows with host_emission = "emitted" (drift-gated)
+#   event_total         sum of every row's event_count (drift-gated)
+#
+#   [[family]]
+#   id              stable family id, must exist in tools/parity_check.py's reference set
+#   listener        reference file the family mirrors
+#   host_emission   "emitted" (the engine host emits at least one event) or "pending" (none yet)
+#   event_count     documented number of events in `events` (drift-gated)
+#   events          every event type the reference family listens to; each must be declared in src/events/
+#   emitted_events  subset of `events` the engine host actually dispatches today
+#   note            what is emitted, what is still pending, or why
+#
+# Statuses describe the engine host (sunrise-test-pentest), not the SDK: the SDK always carries the
+# payload. The ledger is the documented expectation, so changing it without updating the counts in
+# [meta] (and vice versa) fails `python3 tools/parity_check.py . --strict`.
+
+[meta]
+schema_version = 1
+reference_set = "sunrise-coreprotect/src/listeners"
+emission_inventory = "sunrise-coreprotect/docs/ENGINE_EMISSION_PLAN.md"
+engine_ref = "sunrise-test-pentest feat/cp-emissions-integration @ c49e682"
+family_count = 6
+emitted_count = 6
+event_total = 51
+
+[[family]]
+id = "blocks"
+listener = "src/listeners/blocks.rs"
+host_emission = "emitted"
+event_count = 20
+events = [
+    "BlockBreakEvent",
+    "BlockPlaceEvent",
+    "BlockBurnEvent",
+    "BlockIgniteEvent",
+    "BlockExplodeEvent",
+    "BlockGrowEvent",
+    "BlockSpreadEvent",
+    "BlockFadeEvent",
+    "BlockPistonExtendEvent",
+    "BlockPistonRetractEvent",
+    "BlockFromToEvent",
+    "SignChangeEvent",
+    "LeavesDecayEvent",
+    "BlockDispenseEvent",
+    "BlockFormEvent",
+    "PlayerBucketEmptyEvent",
+    "PlayerBucketFillEvent",
+    "PortalCreateEvent",
+    "BlockFertilizeEvent",
+    "CampfireStartEvent",
+]
+emitted_events = [
+    "BlockBreakEvent",
+    "BlockPlaceEvent",
+    "BlockExplodeEvent",
+    "SignChangeEvent",
+]
+note = "Break, place, explosion and sign edits dispatch from the engine. Burn, ignite, grow, spread, fade, piston, fluid, leaves, dispense, form, bucket, portal, fertilize and campfire stay pending; most live in the gameplay-common layer."
+
+[[family]]
+id = "player"
+listener = "src/listeners/player.rs"
+host_emission = "emitted"
+event_count = 11
+events = [
+    "PlayerJoinEvent",
+    "PlayerQuitEvent",
+    "AsyncChatEvent",
+    "PlayerDeathEvent",
+    "PlayerInteractEvent",
+    "PlayerCommandPreprocessEvent",
+    "PlayerDropItemEvent",
+    "PlayerInteractEntityEvent",
+    "PlayerItemBreakEvent",
+    "PlayerPickupArrowEvent",
+    "PlayerTakeLecternBookEvent",
+]
+emitted_events = [
+    "PlayerJoinEvent",
+    "PlayerInteractEvent",
+    "AsyncChatEvent",
+    "PlayerCommandPreprocessEvent",
+    "PlayerDropItemEvent",
+    "PlayerItemBreakEvent",
+    "PlayerPickupArrowEvent",
+]
+note = "Join, interact, chat, command, drop, item break and arrow pickup dispatch. Quit, player death, entity interact and lectern take remain pending."
+
+[[family]]
+id = "containers"
+listener = "src/listeners/containers.rs"
+host_emission = "emitted"
+event_count = 6
+events = [
+    "InventoryOpenEvent",
+    "InventoryCloseEvent",
+    "InventoryClickEvent",
+    "InventoryMoveItemEvent",
+    "CraftItemEvent",
+    "PlayerArmorStandManipulateEvent",
+]
+emitted_events = [
+    "InventoryOpenEvent",
+    "InventoryCloseEvent",
+    "InventoryClickEvent",
+    "InventoryMoveItemEvent",
+    "CraftItemEvent",
+]
+note = "Menu open/close, machine item moves, hub clicks and crafting dispatch. InventoryClick is partial: hub default route only, no drag event, and QUICK_CRAFT reports InventoryAction::Nothing. CraftItem carries recipe/result/click but no craft grid field. Armor-stand manipulate remains pending."
+
+[[family]]
+id = "entities"
+listener = "src/listeners/entities.rs"
+host_emission = "emitted"
+event_count = 11
+events = [
+    "EntityChangeBlockEvent",
+    "EntityExplodeEvent",
+    "CreatureSpawnEvent",
+    "EntityDamageByEntityEvent",
+    "EntityDamageByBlockEvent",
+    "EntityDeathEvent",
+    "EntityPickupItemEvent",
+    "FoodLevelChangeEvent",
+    "ProjectileLaunchEvent",
+    "HangingPlaceEvent",
+    "HangingBreakEvent",
+]
+emitted_events = [
+    "EntityDeathEvent",
+]
+note = "Mob death dispatches from the death tail. Damage, spawn, change-block, explode, pickup, food, projectile and hanging remain pending; player deaths stay in the player family."
+
+[[family]]
+id = "channel"
+listener = "src/listeners/channel.rs"
+host_emission = "emitted"
+event_count = 2
+events = [
+    "PluginMessageEvent",
+    "PlayerQuitEvent",
+]
+emitted_events = [
+    "PluginMessageEvent",
+]
+note = "Inbound CustomPayload on a channel the engine does not handle dispatches PluginMessageEvent. PlayerQuitEvent is still not emitted (two host paths remain)."
+
+[[family]]
+id = "world"
+listener = "src/listeners/world.rs"
+host_emission = "emitted"
+event_count = 1
+events = [
+    "ChunkPopulateEvent",
+]
+emitted_events = [
+    "ChunkPopulateEvent",
+]
+note = "Chunk postprocess dispatches ChunkPopulateEvent on the level-scoped bus once a populated chunk finishes."

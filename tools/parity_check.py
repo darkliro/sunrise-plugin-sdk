@@ -15,6 +15,22 @@ MIN_MODULE_NON_EMPTY_LINES = 10
 PUB_MOD_RE = re.compile(r"^\s*pub\s+mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 FORBIDDEN_CALL_RE = re.compile(r"\.(unwrap|expect)\s*\(")
 CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+EVENT_DECL_RE = re.compile(
+    r"^\s*pub\s+(?:struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*Event)\b"
+)
+
+# Reference listener families, taken from sunrise-coreprotect/src/listeners.
+# A --strict run fails when one of these is absent from PARITY_LEDGER.toml.
+REFERENCE_FAMILIES = {
+    "blocks": "src/listeners/blocks.rs",
+    "player": "src/listeners/player.rs",
+    "containers": "src/listeners/containers.rs",
+    "entities": "src/listeners/entities.rs",
+    "channel": "src/listeners/channel.rs",
+    "world": "src/listeners/world.rs",
+}
+VALID_HOST_EMISSION = {"emitted", "pending"}
+LEDGER_SCHEMA_VERSION = 1
 
 
 def find_ledger(root: Path) -> Path | None:
@@ -34,16 +50,178 @@ def extract_ledger_rows(data: dict) -> list[dict]:
     return rows
 
 
-def check_ledger(root: Path) -> list[str]:
+def is_family_ledger(data: dict) -> bool:
+    families = data.get("family")
+    return isinstance(families, list)
+
+
+def declared_event_names(root: Path) -> set[str]:
+    src_root = root / "src"
+    names: set[str] = set()
+    if not src_root.is_dir():
+        return names
+    for rs_file in sorted(src_root.rglob("*.rs")):
+        for line in rs_file.read_text(encoding="utf-8").splitlines():
+            match = EVENT_DECL_RE.match(line)
+            if match:
+                names.add(match.group(1))
+    return names
+
+
+def check_family_ledger(root: Path, ledger: Path, data: dict, strict: bool) -> list[str]:
     errors: list[str] = []
-    ledger = find_ledger(root)
-    if ledger is None:
-        print(f"[ledger] skipped (no PARITY_LEDGER.toml in {root})")
-        return errors
+    rel = ledger.relative_to(root)
+    meta = data.get("meta", {})
+    families = data.get("family", [])
 
-    with ledger.open("rb") as fh:
-        data = tomllib.load(fh)
+    if not isinstance(meta, dict):
+        return [f"[parity] {rel}: [meta] must be a table"]
+    if any(not isinstance(row, dict) for row in families):
+        return [f"[parity] {rel}: every [[family]] entry must be a table"]
 
+    if meta.get("schema_version") != LEDGER_SCHEMA_VERSION:
+        message = (
+            f"[parity] {rel}: [meta].schema_version is {meta.get('schema_version')!r}, "
+            f"expected {LEDGER_SCHEMA_VERSION}"
+        )
+        if strict:
+            errors.append(message)
+        else:
+            print(f"WARNING: {message}")
+
+    declared = declared_event_names(root)
+    seen: set[str] = set()
+    emitted_families = 0
+    event_total = 0
+
+    for idx, row in enumerate(families):
+        row_id = row.get("id")
+        if not isinstance(row_id, str) or not row_id.strip():
+            errors.append(f"[parity] {rel}: family #{idx} is missing a non-empty id")
+            continue
+        if row_id in seen:
+            errors.append(f"[parity] {rel}: duplicate family id '{row_id}'")
+        seen.add(row_id)
+
+        status = str(row.get("host_emission", "")).strip().lower()
+        if status not in VALID_HOST_EMISSION:
+            errors.append(
+                f"[parity] {rel}: family '{row_id}' has host_emission {status!r} "
+                f"(expected 'emitted' or 'pending')"
+            )
+        if status == "emitted":
+            emitted_families += 1
+
+        note = row.get("note")
+        if not isinstance(note, str) or not note.strip():
+            errors.append(f"[parity] {rel}: family '{row_id}' has no note")
+
+        events = row.get("events")
+        if not isinstance(events, list) or not events:
+            errors.append(f"[parity] {rel}: family '{row_id}' has no events")
+            events = []
+        elif any(not isinstance(event, str) or not event.strip() for event in events):
+            errors.append(f"[parity] {rel}: family '{row_id}' has a non-string event name")
+        else:
+            if len(set(events)) != len(events):
+                errors.append(f"[parity] {rel}: family '{row_id}' lists a duplicate event")
+            for event in events:
+                if event not in declared:
+                    errors.append(
+                        f"[parity] {rel}: family '{row_id}' lists event '{event}' "
+                        f"that is not declared in src/events"
+                    )
+        event_total += len(events)
+
+        emitted_events = row.get("emitted_events", [])
+        if not isinstance(emitted_events, list) or any(
+            not isinstance(event, str) for event in emitted_events
+        ):
+            errors.append(
+                f"[parity] {rel}: family '{row_id}' has a malformed emitted_events list"
+            )
+            emitted_events = []
+        for event in emitted_events:
+            if event not in events:
+                errors.append(
+                    f"[parity] {rel}: family '{row_id}' emits '{event}' "
+                    f"which is not in its events list"
+                )
+        if status == "emitted" and not emitted_events:
+            errors.append(
+                f"[parity] {rel}: family '{row_id}' is emitted but has no emitted_events"
+            )
+        if status == "pending" and emitted_events:
+            errors.append(
+                f"[parity] {rel}: family '{row_id}' is pending but lists emitted_events"
+            )
+
+        documented_count = row.get("event_count")
+        if not isinstance(documented_count, int) or isinstance(documented_count, bool):
+            if strict:
+                errors.append(
+                    f"[parity] {rel}: family '{row_id}' is missing an integer event_count"
+                )
+        elif documented_count != len(events):
+            message = (
+                f"[parity] {rel}: family '{row_id}' documents event_count = "
+                f"{documented_count} but lists {len(events)} events"
+            )
+            if strict:
+                errors.append(message)
+            else:
+                print(f"WARNING: {message}")
+
+        if strict:
+            expected_listener = REFERENCE_FAMILIES.get(row_id)
+            if expected_listener is None:
+                errors.append(
+                    f"[parity] {rel}: family '{row_id}' is not in the reference set"
+                )
+            elif row.get("listener") != expected_listener:
+                errors.append(
+                    f"[parity] {rel}: family '{row_id}' listener is "
+                    f"{row.get('listener')!r}, expected {expected_listener!r}"
+                )
+
+    if strict:
+        for family_id in sorted(set(REFERENCE_FAMILIES) - seen):
+            errors.append(
+                f"[parity] {rel}: reference family '{family_id}' "
+                f"({REFERENCE_FAMILIES[family_id]}) is absent from the ledger"
+            )
+
+        documented_families = meta.get("family_count")
+        if documented_families != len(families):
+            errors.append(
+                f"[parity] {rel}: [meta].family_count = {documented_families!r} "
+                f"but the ledger lists {len(families)} families"
+            )
+
+        documented_emitted = meta.get("emitted_count")
+        if documented_emitted != emitted_families:
+            errors.append(
+                f"[parity] {rel}: [meta].emitted_count = {documented_emitted!r} "
+                f"but {emitted_families} families are emitted"
+            )
+
+        documented_events = meta.get("event_total")
+        if documented_events != event_total:
+            errors.append(
+                f"[parity] {rel}: [meta].event_total = {documented_events!r} "
+                f"but the ledger lists {event_total} events"
+            )
+
+    print(
+        f"[parity] {rel}: {len(families)} families "
+        f"({emitted_families} emitted, {len(families) - emitted_families} pending), "
+        f"{event_total} events"
+    )
+    return errors
+
+
+def check_weight_ledger(root: Path, ledger: Path, data: dict) -> list[str]:
+    errors: list[str] = []
     rows = extract_ledger_rows(data)
     total_weight = 0.0
     earned_weight = 0.0
@@ -74,6 +252,22 @@ def check_ledger(root: Path) -> list[str]:
         f"({pct:.1f}%) [{summary}]"
     )
     return errors
+
+
+def check_ledger(root: Path, strict: bool) -> list[str]:
+    ledger = find_ledger(root)
+    if ledger is None:
+        if strict:
+            return [f"[parity] no PARITY_LEDGER.toml found under {root}"]
+        print(f"[ledger] skipped (no PARITY_LEDGER.toml in {root})")
+        return []
+
+    with ledger.open("rb") as fh:
+        data = tomllib.load(fh)
+
+    if is_family_ledger(data):
+        return check_family_ledger(root, ledger, data, strict=strict)
+    return check_weight_ledger(root, ledger, data)
 
 
 def resolve_module_file(src_root: Path, declaring_file: Path, mod_name: str) -> Path | None:
@@ -211,7 +405,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Fail if src/lib.rs is missing deny(clippy::unwrap_used...)",
+        help=(
+            "Fail if src/lib.rs is missing deny(clippy::unwrap_used...), if the parity "
+            "ledger is missing a reference family, or if its documented counts drift"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -224,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     errors: list[str] = []
-    errors.extend(check_ledger(root))
+    errors.extend(check_ledger(root, strict=args.strict))
     errors.extend(check_pub_modules(root))
     errors.extend(check_unwrap_expect(root, strict=args.strict))
 
