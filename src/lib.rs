@@ -9,8 +9,9 @@
 //!
 //! # Configuration and serde
 //!
-//! [`PluginContext::config`](crate::manager::PluginContext::config) is a per-plugin store rooted
-//! at the plugin's data directory, so plugins cannot collide on `config.txt`.
+//! [`PluginContext::config`](crate::manager::PluginContext::config) returns a scoped store by
+//! value whose relative paths resolve under the plugin's `plugins/<name>/` root (the same root as
+//! `data_dir()`), so plugins cannot collide on `config.txt`.
 //! [`PluginContext::host_config`](crate::manager::PluginContext::host_config) is the explicit
 //! escape hatch for a deliberate host-wide or cross-plugin read.
 //!
@@ -27,6 +28,9 @@
 //! let raw = ctx.config().load_raw("config.toml")?.unwrap_or_default();
 //! let root = toml::from_str::<Root>(&raw).unwrap_or_default();
 //! ```
+//!
+//! A helper that takes `&dyn ConfigStore` receives the scoped view by reference:
+//! `load_or_default_raw(&ctx.config(), ...)`.
 //!
 //! Writing a parser for this in the SDK would be a scope trap, not a feature.
 
@@ -94,7 +98,8 @@ pub mod prelude {
     pub use crate::component::{Component, DecorationState, NamedColor, TextColor};
     pub use crate::component_json::{from_mc_json, to_mc_json};
     pub use crate::config::{
-        ConfigFormat, ConfigStore, FileConfigStore, MemoryConfigStore, load_or_default_raw,
+        ConfigFormat, ConfigStore, FileConfigStore, MemoryConfigStore, ScopedConfigStore,
+        load_or_default_raw,
     };
     pub use crate::data_components::{DataComponentMap, ItemRarity};
     pub use crate::entity::{

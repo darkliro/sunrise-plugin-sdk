@@ -49,6 +49,54 @@ pub trait ConfigStore: Send + Sync {
     fn delete(&self, path: &str) -> SdkResult<bool>;
 }
 
+/// Config-store view that prefixes every path with one plugin's namespace.
+///
+/// [`PluginContext::config`](crate::manager::PluginContext::config) returns one by value; the host
+/// keeps a single shared store rooted at the plugins directory, and every path is prefixed with
+/// the plugin name, so `config.txt` resolves under `plugins/<name>/` (the same root as
+/// `data_dir()`) without a per-plugin store materialized in the host.
+#[derive(Clone, Copy)]
+pub struct ScopedConfigStore<'a> {
+    inner: &'a dyn ConfigStore,
+    namespace: &'a str,
+}
+
+impl<'a> ScopedConfigStore<'a> {
+    /// Wraps `inner`, prefixing every relative path with `namespace`.
+    #[must_use]
+    pub fn new(inner: &'a dyn ConfigStore, namespace: &'a str) -> Self {
+        Self { inner, namespace }
+    }
+
+    /// The prefix applied to every path, normally the plugin name.
+    #[must_use]
+    pub const fn namespace(&self) -> &'a str {
+        self.namespace
+    }
+
+    fn scoped(&self, path: &str) -> String {
+        format!("{}/{}", self.namespace, path)
+    }
+}
+
+impl ConfigStore for ScopedConfigStore<'_> {
+    fn load_raw(&self, path: &str) -> SdkResult<Option<String>> {
+        self.inner.load_raw(&self.scoped(path))
+    }
+
+    fn save_raw(&self, path: &str, contents: &str) -> SdkResult<()> {
+        self.inner.save_raw(&self.scoped(path), contents)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(&self.scoped(path))
+    }
+
+    fn delete(&self, path: &str) -> SdkResult<bool> {
+        self.inner.delete(&self.scoped(path))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MemoryConfigStore {
     entries: RwLock<BTreeMap<String, String>>,
@@ -303,6 +351,66 @@ mod tests {
         assert!(store.delete("config.toml")?);
         assert!(!store.exists("config.toml"));
         assert!(!store.delete("config.toml")?);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_store_prefixes_paths_and_isolates_namespaces() -> SdkResult<()> {
+        assert_send_sync::<ScopedConfigStore<'static>>();
+        let store = MemoryConfigStore::new();
+        let alpha = ScopedConfigStore::new(&store, "alpha");
+        let beta = ScopedConfigStore::new(&store, "beta");
+
+        assert_eq!(alpha.namespace(), "alpha");
+        alpha.save_raw("config.txt", "who = \"alpha\"\n")?;
+        beta.save_raw("config.txt", "who = \"beta\"\n")?;
+
+        assert_eq!(
+            store.load_raw("alpha/config.txt")?,
+            Some("who = \"alpha\"\n".to_owned())
+        );
+        assert_eq!(
+            store.load_raw("beta/config.txt")?,
+            Some("who = \"beta\"\n".to_owned())
+        );
+        assert_eq!(store.load_raw("config.txt")?, None);
+        assert_eq!(
+            alpha.load_raw("config.txt")?.as_deref(),
+            Some("who = \"alpha\"\n")
+        );
+        assert_eq!(
+            beta.load_raw("config.txt")?.as_deref(),
+            Some("who = \"beta\"\n")
+        );
+
+        assert!(alpha.exists("config.txt"));
+        assert!(alpha.delete("config.txt")?);
+        assert!(!alpha.exists("config.txt"));
+        assert!(beta.exists("config.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_file_store_resolves_under_the_plugin_root() -> SdkResult<()> {
+        let root = make_temp_root("scoped");
+        let _ = fs::remove_dir_all(&root);
+        let store = FileConfigStore::new(&root);
+        let plugin = ScopedConfigStore::new(&store, "demo");
+
+        plugin.save_raw("config.txt", "enabled = true\n")?;
+        assert_eq!(
+            plugin.load_raw("config.txt")?.as_deref(),
+            Some("enabled = true\n")
+        );
+        assert!(root.join("demo").join("config.txt").is_file());
+        assert!(!root.join("config.txt").exists());
+        // The scope is a prefix, not an escape: the underlying store still rejects traversal.
+        assert!(matches!(
+            plugin.load_raw("../escape.txt"),
+            Err(SdkError::ConfigError(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

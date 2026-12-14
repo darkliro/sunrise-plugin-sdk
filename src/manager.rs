@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
-use crate::config::{ConfigStore, FileConfigStore};
+use crate::config::{ConfigStore, ScopedConfigStore};
 use crate::error::{SdkError, SdkResult};
 use crate::event::{
     Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
@@ -39,7 +39,6 @@ pub enum PluginState {
 pub struct PluginContext<'a> {
     server: &'a mut dyn ServerContext,
     plugin_name: &'a str,
-    config: FileConfigStore,
 }
 
 impl LiveServerHost {
@@ -51,11 +50,9 @@ impl LiveServerHost {
 
 impl<'a> PluginContext<'a> {
     pub(crate) fn new(server: &'a mut dyn ServerContext, plugin_name: &'a str) -> Self {
-        let config = FileConfigStore::new(server.data_dir().join(plugin_name));
         Self {
             server,
             plugin_name,
-            config,
         }
     }
 
@@ -67,10 +64,11 @@ impl<'a> PluginContext<'a> {
         self.server
     }
 
-    /// Per-plugin configuration, rooted at [`data_dir`](Self::data_dir), so two plugins that
-    /// both use `config.txt` cannot collide.
-    pub fn config(&self) -> &dyn ConfigStore {
-        &self.config
+    /// Per-plugin configuration: an owned view of the host-wide store whose relative paths
+    /// resolve under [`data_dir`](Self::data_dir), so two plugins that both use `config.txt`
+    /// cannot collide.
+    pub fn config(&self) -> ScopedConfigStore<'_> {
+        ScopedConfigStore::new(self.server.config(), self.plugin_name)
     }
 
     /// Host-wide configuration shared by every plugin; the explicit escape hatch for a
@@ -726,7 +724,7 @@ impl PluginManager {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -737,17 +735,6 @@ mod tests {
     use crate::plugin::{ApiVersion, ThreadingMode};
     use crate::scheduler::TaskSchedule;
     use crate::spatial::ChunkPos;
-
-    fn make_temp_root(label: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "sunrise-sdk-manager-test-{label}-{}-{seq}",
-            std::process::id()
-        ))
-    }
 
     struct DemoEvent {
         hits: u32,
@@ -986,10 +973,8 @@ mod tests {
             }
 
             fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-                assert_eq!(
-                    ctx.data_dir().file_name().and_then(|name| name.to_str()),
-                    Some(self.meta.name.as_str())
-                );
+                assert_eq!(ctx.data_dir(), Path::new("plugins").join(&self.meta.name));
+                assert_eq!(ctx.config().namespace(), self.meta.name.as_str());
                 ctx.logger().info(&self.meta.name, "enabled");
                 ctx.config().save_raw("settings.toml", "enabled = true")?;
                 assert_eq!(
@@ -1000,25 +985,19 @@ mod tests {
             }
         }
 
-        let root = make_temp_root("context");
-        let _ = std::fs::remove_dir_all(&root);
-
         let mut manager = PluginManager::new();
         manager.register(Box::new(EnvPlugin {
             meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
         }))?;
 
         let mut host = LiveServerHost::new();
-        host.server_mut().set_data_dir(&root);
         manager.enable_all(&mut host)?;
 
+        // The host store is rooted at the plugins directory; the plugin scope is its name.
         assert_eq!(
-            std::fs::read_to_string(root.join("env").join("settings.toml"))
-                .ok()
-                .as_deref(),
+            host.server().config().load_raw("env/settings.toml")?.as_deref(),
             Some("enabled = true")
         );
-        // Config is re-homed under the plugin's data directory, not the host-wide store.
         assert_eq!(host.server().config().load_raw("settings.toml")?, None);
         assert_eq!(
             host.server().logger().entries(),
@@ -1028,8 +1007,6 @@ mod tests {
                 message: "enabled".to_owned(),
             }]
         );
-
-        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
@@ -1039,7 +1016,6 @@ mod tests {
             meta: PluginMeta,
             contents: &'static str,
             seen: Arc<Mutex<Option<String>>>,
-            data_dir: Arc<Mutex<Option<PathBuf>>>,
         }
 
         impl Plugin for ConfigPlugin {
@@ -1048,42 +1024,32 @@ mod tests {
             }
 
             fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-                ctx.config().save_raw("config.txt", self.contents)?;
-                let read_back = ctx.config().load_raw("config.txt")?;
+                let config = ctx.config();
+                config.save_raw("config.txt", self.contents)?;
+                let read_back = config.load_raw("config.txt")?;
                 if let Ok(mut slot) = self.seen.lock() {
                     *slot = read_back;
-                }
-                if let Ok(mut slot) = self.data_dir.lock() {
-                    *slot = Some(ctx.data_dir());
                 }
                 Ok(())
             }
         }
 
-        let root = make_temp_root("config-isolation");
-        let _ = std::fs::remove_dir_all(&root);
-
         let alpha_seen = Arc::new(Mutex::new(None));
         let beta_seen = Arc::new(Mutex::new(None));
-        let alpha_dir = Arc::new(Mutex::new(None));
-        let beta_dir = Arc::new(Mutex::new(None));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(ConfigPlugin {
             meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
             contents: "who = \"alpha\"\n",
             seen: Arc::clone(&alpha_seen),
-            data_dir: Arc::clone(&alpha_dir),
         }))?;
         manager.register(Box::new(ConfigPlugin {
             meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
             contents: "who = \"beta\"\n",
             seen: Arc::clone(&beta_seen),
-            data_dir: Arc::clone(&beta_dir),
         }))?;
 
         let mut host = LiveServerHost::new();
-        host.server_mut().set_data_dir(&root);
         assert_eq!(manager.enable_all(&mut host)?, vec!["alpha", "beta"]);
 
         assert_eq!(
@@ -1102,35 +1068,17 @@ mod tests {
                 .as_deref(),
             Some("who = \"beta\"\n")
         );
-        assert_eq!(
-            alpha_dir
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default(),
-            Some(root.join("alpha"))
-        );
-        assert_eq!(
-            beta_dir
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default(),
-            Some(root.join("beta"))
-        );
 
-        let alpha_path = root.join("alpha").join("config.txt");
-        let beta_path = root.join("beta").join("config.txt");
-        assert_ne!(alpha_path, beta_path);
+        // Same file name, different plugin scopes: no collision in the single host store.
         assert_eq!(
-            std::fs::read_to_string(&alpha_path).ok().as_deref(),
+            host.server().config().load_raw("alpha/config.txt")?.as_deref(),
             Some("who = \"alpha\"\n")
         );
         assert_eq!(
-            std::fs::read_to_string(&beta_path).ok().as_deref(),
+            host.server().config().load_raw("beta/config.txt")?.as_deref(),
             Some("who = \"beta\"\n")
         );
-        assert_eq!(host.server().config().load_raw("alpha/config.txt")?, None);
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(host.server().config().load_raw("config.txt")?, None);
         Ok(())
     }
 
@@ -1161,9 +1109,6 @@ mod tests {
             }
         }
 
-        let root = make_temp_root("host-config");
-        let _ = std::fs::remove_dir_all(&root);
-
         let observed: Arc<Mutex<(Option<String>, Option<String>)>> =
             Arc::new(Mutex::new((None, None)));
         let mut manager = PluginManager::new();
@@ -1173,7 +1118,6 @@ mod tests {
         }))?;
 
         let mut host = LiveServerHost::new();
-        host.server_mut().set_data_dir(&root);
         manager.enable_all(&mut host)?;
 
         let (plugin_view, host_view) = observed
@@ -1189,13 +1133,55 @@ mod tests {
         );
         assert_eq!(host.server().config().load_raw("config.txt")?, None);
         assert_eq!(
-            std::fs::read_to_string(root.join("shared").join("config.txt"))
-                .ok()
-                .as_deref(),
+            host.server().config().load_raw("shared/config.txt")?.as_deref(),
             Some("scope = \"plugin\"\n")
         );
+        Ok(())
+    }
 
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn scoped_config_works_with_load_or_default_helper() -> SdkResult<()> {
+        struct HelperPlugin {
+            meta: PluginMeta,
+            greeting: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Plugin for HelperPlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                let raw = crate::config::load_or_default_raw(
+                    &ctx.config(),
+                    "config.txt",
+                    "hello = \"default\"\n",
+                )?;
+                if let Ok(mut slot) = self.greeting.lock() {
+                    *slot = Some(raw);
+                }
+                Ok(())
+            }
+        }
+
+        let greeting = Arc::new(Mutex::new(None));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(HelperPlugin {
+            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            greeting: Arc::clone(&greeting),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+
+        assert_eq!(
+            greeting.lock().map(|guard| guard.clone()).unwrap_or_default().as_deref(),
+            Some("hello = \"default\"\n")
+        );
+        assert_eq!(
+            host.server().config().load_raw("helper/config.txt")?.as_deref(),
+            Some("hello = \"default\"\n")
+        );
         Ok(())
     }
 
