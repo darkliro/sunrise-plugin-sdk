@@ -434,8 +434,8 @@ pub trait PluginHost: ServerContext + CommandHost + FoliaHost {
 }
 
 /// The mutex lets `MockServer` stay `Sync` even though ticking a task needs `&mut` on the
-/// queue: concurrent callers take turns, and `Scheduler::schedule` callbacks are `Send + Sync`
-/// so the guarded `TestScheduler` is `Sync` too.
+/// queue: concurrent callers take turns, and `Scheduler::schedule_without_server` callbacks are
+/// `Send + Sync`, so the guarded `TestScheduler` is `Sync` too.
 struct SharedTestScheduler(Mutex<TestScheduler>);
 
 impl SharedTestScheduler {

@@ -1,14 +1,22 @@
 # Scheduler ownership: handles and tokens
 
 Two P1 findings from the Chunky/WorldGuard probes, same class as the 5.0.0
-`cancel_plugin` hole. These are **capability/ownership decisions** for DE1/DE4;
-nothing here is implemented in the DE5 node.
+`cancel_plugin` hole. This page recorded them as decisions; the status of each
+is now stated at the heading.
 
-## 1. The handle an async callback receives is unowned
+## 1. The handle an async callback receives is unowned - **FIXED in 6.0**
 
-Measured: 400 submissions from one async callback were accepted 128 / rejected
-272 at the shared cap, and `cancel_plugin("burst")` withdrew **0 of 128** queued
-tasks.
+Implemented in `bf3b20f`: `advance_async` invokes both async branches with a
+local owner-bound clone (`self.handle.owned_by(&task.plugin)`), so submissions
+are charged to the scheduling plugin. Regression tests reproduce the measurement
+below: `async_callback_submissions_are_charged_to_the_scheduling_plugin`,
+`async_callback_caps_are_separate_per_plugin`,
+`foreign_plugin_cannot_cancel_async_callback_submissions`,
+`repeating_async_callback_submissions_are_owned_too`.
+
+Original measurement: 400 submissions from one async callback were accepted 128
+/ rejected 272 at the shared cap, and `cancel_plugin("burst")` withdrew **0 of
+128** queued tasks.
 
 ### Why it happens
 

@@ -119,8 +119,9 @@ impl<'a> PluginContext<'a> {
     }
 
     /// Owner token for [`ServerContext::batch_host`] batches; a batch is bound to this plugin's
-    /// name plus the region and options it opened.
-    pub fn batch_owner(&self) -> BatchOwner<'a> {
+    /// name plus the region and options it opened. The token owns the name, so a command handler
+    /// or a scheduled run can store it and use it after this context is gone.
+    pub fn batch_owner(&self) -> BatchOwner {
         BatchOwner::new(self.plugin_name)
     }
 
@@ -620,7 +621,7 @@ impl PluginManager {
         server.cancel_plugin_tasks(name);
         FoliaHost::cancel_plugin(server, name);
         if let Some(batches) = server.batch_host() {
-            batches.revoke_batches(BatchOwner::new(name));
+            batches.revoke_batches(&BatchOwner::new(name));
         }
         server.commands_mut().unregister_plugin(name);
     }

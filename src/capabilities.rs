@@ -34,7 +34,8 @@
 //! 1. A trait with required methods only: no defaults, no `-> false` or `-> None` helpers.
 //! 2. An owner token (see [`BatchOwner`]) minted by
 //!    [`PluginContext`](crate::manager::PluginContext), never constructible outside the crate, so
-//!    a plugin cannot act on another plugin's behalf.
+//!    a plugin cannot act on another plugin's behalf. It is owned and `'static`, so a command
+//!    handler or a scheduled run can store it and use it later.
 //! 3. A required `ServerContext` accessor `fn x_host(&mut self) -> Option<&mut dyn XHost>` with no
 //!    default, plus an explicit implementation on every host (`None` is a declaration, not a
 //!    default).
@@ -46,6 +47,7 @@
 //! accessors and must never gate behaviour: call the accessor instead. There is no hand-written
 //! list to edit, so a host cannot advertise a capability it does not implement.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{SdkError, SdkResult};
@@ -58,21 +60,27 @@ use crate::world_services::BoundingBox;
 /// Owner token for one plugin's batches, minted by
 /// [`PluginContext::batch_owner`](crate::manager::PluginContext::batch_owner).
 ///
-/// The constructor is crate-private, mirroring
+/// Owns its plugin name and is `Clone + 'static`, so a caller can store it and keep using it after
+/// the [`PluginContext`](crate::manager::PluginContext) that minted it is gone. That is what lets a
+/// command handler (a WorldEdit paste) or a scheduled run (a Chunky pre-generation) open, flush and
+/// revoke batches. The constructor stays crate-private, mirroring
 /// [`SchedulerOwner`](crate::scheduler::SchedulerOwner): a plugin can only name itself, so it
 /// cannot flush or revoke a batch another plugin opened.
-pub struct BatchOwner<'a> {
-    plugin: &'a str,
+#[derive(Clone, Debug)]
+pub struct BatchOwner {
+    plugin: Arc<str>,
 }
 
-impl<'a> BatchOwner<'a> {
-    pub(crate) const fn new(plugin: &'a str) -> Self {
-        Self { plugin }
+impl BatchOwner {
+    pub(crate) fn new(plugin: &str) -> Self {
+        Self {
+            plugin: Arc::from(plugin),
+        }
     }
 
     /// Name of the plugin this token was minted for.
-    pub const fn plugin_name(&self) -> &'a str {
-        self.plugin
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin
     }
 }
 
@@ -198,18 +206,20 @@ pub struct BatchReport {
 /// 4. **Overlapping batches are refused.** Opening a region that
 ///    [`overlaps`](BatchRegion::overlaps) a live batch fails with `SdkError::InvalidArgument`;
 ///    overlapping batches are never silently ordered.
-/// 5. **Ownership is token plus region.** [`open_batch`](Self::open_batch) records the owner, the
-///    region and the options; [`flush_batch`](Self::flush_batch) refuses a different owner with
+/// 5. **Ownership is token plus region.** The owned, `'static` token and the region are recorded
+///    when the batch opens; [`flush_batch`](Self::flush_batch) takes the same token by reference
+///    (so a stored token opens the next batch) and refuses a different owner with
 ///    `SdkError::PermissionDenied`, and [`revoke_batches`](Self::revoke_batches) releases
 ///    everything one owner holds.
 pub trait BatchHost {
     /// Opens a staged batch over `region` for `owner`; nothing is written yet.
     ///
-    /// Fails with `SdkError::InvalidArgument` when `region` is invalid or overlaps a live batch,
-    /// and with `SdkError::Unsupported` when the host cannot honour the contract right now.
+    /// Takes `owner` by reference, so the caller keeps the token for the next batch. Fails with
+    /// `SdkError::InvalidArgument` when `region` is invalid or overlaps a live batch, and with
+    /// `SdkError::Unsupported` when the host cannot honour the contract right now.
     fn open_batch(
         &mut self,
-        owner: BatchOwner<'_>,
+        owner: &BatchOwner,
         region: BatchRegion,
         options: BatchOptions,
     ) -> SdkResult<Box<dyn BatchHandle>>;
@@ -218,10 +228,10 @@ pub trait BatchHost {
     ///
     /// All or nothing: on `Err` or a panic the world keeps its pre-flush state. `elapsed` in the
     /// report covers this call. A handle that this host did not mint, or whose batch was revoked,
-    /// fails.
+    /// fails. Takes `owner` by reference so a stored token can flush more than once.
     fn flush_batch(
         &mut self,
-        owner: BatchOwner<'_>,
+        owner: &BatchOwner,
         batch: Box<dyn BatchHandle>,
     ) -> SdkResult<BatchReport>;
 
@@ -231,7 +241,7 @@ pub trait BatchHost {
     /// This is the host-side bulk path on plugin teardown, mirroring
     /// [`PluginHost::cancel_plugin_tasks`](crate::server::PluginHost::cancel_plugin_tasks). A later
     /// flush of a revoked handle fails; the world is untouched.
-    fn revoke_batches(&mut self, owner: BatchOwner<'_>) -> usize;
+    fn revoke_batches(&mut self, owner: &BatchOwner) -> usize;
 }
 
 /// Names of the optional capabilities `host` answers, derived by probing the typed accessors.
@@ -254,6 +264,11 @@ const _: fn() = || {
     fn assert_send_sync<T: ?Sized + Send + Sync>() {}
     assert_send_sync::<dyn BatchHandle>();
 
+    // The token is owned and `'static`: a command handler or a scheduled run stores it after the
+    // context that minted it is gone.
+    fn assert_owned<T: Clone + Send + Sync + 'static>() {}
+    assert_owned::<BatchOwner>();
+
     fn object_safe(_accessor: Option<&mut dyn BatchHost>) {}
     let _ = object_safe;
 };
@@ -275,6 +290,7 @@ mod tests {
     };
     use crate::identity::{PlayerId, PlayerRef, WorldId};
     use crate::lifecycle::PluginLogger;
+    use crate::live_host::LiveServerHost;
     use crate::permission::PermissionProvider;
     use crate::player::{OfflinePlayer, Player};
     use crate::plugin::ServiceRegistry;
@@ -298,7 +314,7 @@ mod tests {
     impl BatchHost for TestBatchHost {
         fn open_batch(
             &mut self,
-            _owner: BatchOwner<'_>,
+            _owner: &BatchOwner,
             _region: BatchRegion,
             _options: BatchOptions,
         ) -> SdkResult<Box<dyn BatchHandle>> {
@@ -307,13 +323,13 @@ mod tests {
 
         fn flush_batch(
             &mut self,
-            _owner: BatchOwner<'_>,
+            _owner: &BatchOwner,
             _batch: Box<dyn BatchHandle>,
         ) -> SdkResult<BatchReport> {
             unimplemented!()
         }
 
-        fn revoke_batches(&mut self, _owner: BatchOwner<'_>) -> usize {
+        fn revoke_batches(&mut self, _owner: &BatchOwner) -> usize {
             unimplemented!()
         }
     }
@@ -509,6 +525,46 @@ mod tests {
         }
     }
 
+    /// Minimal host that records which token each call presented, so the stored-token test can
+    /// prove two calls saw the same owner.
+    #[derive(Default)]
+    struct RecordingBatchHost {
+        seen: Vec<String>,
+    }
+
+    impl BatchHost for RecordingBatchHost {
+        fn open_batch(
+            &mut self,
+            owner: &BatchOwner,
+            region: BatchRegion,
+            _options: BatchOptions,
+        ) -> SdkResult<Box<dyn BatchHandle>> {
+            self.seen.push(owner.plugin_name().to_owned());
+            Ok(Box::new(VecBatch {
+                region,
+                blocks: Vec::new(),
+            }))
+        }
+
+        fn flush_batch(
+            &mut self,
+            owner: &BatchOwner,
+            batch: Box<dyn BatchHandle>,
+        ) -> SdkResult<BatchReport> {
+            self.seen.push(owner.plugin_name().to_owned());
+            let applied = batch.take_blocks().len();
+            Ok(BatchReport {
+                applied,
+                ..BatchReport::default()
+            })
+        }
+
+        fn revoke_batches(&mut self, owner: &BatchOwner) -> usize {
+            self.seen.push(owner.plugin_name().to_owned());
+            0
+        }
+    }
+
     #[test]
     fn staged_writes_round_trip_through_the_dyn_handle() -> SdkResult<()> {
         let region = BatchRegion::new(
@@ -610,5 +666,39 @@ mod tests {
     fn batch_owner_names_the_plugin_it_was_minted_for() {
         let owner = BatchOwner::new("worldedit");
         assert_eq!(owner.plugin_name(), "worldedit");
+    }
+
+    #[test]
+    fn batch_owner_is_owned_clone_static_and_send_sync() {
+        fn assert_owner<T: Clone + Send + Sync + 'static>() {}
+        assert_owner::<BatchOwner>();
+
+        let owner = BatchOwner::new("worldedit");
+        let clone = owner.clone();
+        assert_eq!(clone.plugin_name(), owner.plugin_name());
+    }
+
+    #[test]
+    fn stored_batch_owner_outlives_the_context_and_serves_two_calls() -> SdkResult<()> {
+        // The block is the plugin's enable: the token must survive the context going away.
+        let stored = {
+            let mut server = LiveServerHost::new();
+            let ctx = server.plugin_context("worldedit");
+            ctx.batch_owner()
+        };
+
+        let mut host = RecordingBatchHost::default();
+        let region = BatchRegion::new(
+            WorldId::new("overworld")?,
+            BlockPos::new(0, 0, 0),
+            BlockPos::new(15, 15, 15),
+        )?;
+        let batch = host.open_batch(&stored, region, BatchOptions::default())?;
+        let report = host.flush_batch(&stored, batch)?;
+
+        assert_eq!(report.applied, 0);
+        assert_eq!(host.seen.len(), 2);
+        assert!(host.seen.iter().all(|seen| seen == "worldedit"));
+        Ok(())
     }
 }
