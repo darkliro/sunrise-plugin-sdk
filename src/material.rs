@@ -88,6 +88,16 @@ pub trait MaterialProperties {
 }
 
 /// An explicit material table.
+///
+/// ```
+/// use sunrise_plugin_sdk::item::MaterialId;
+/// use sunrise_plugin_sdk::material::{MaterialProperties, MaterialTable};
+///
+/// let table = MaterialTable::vanilla_subset();
+/// assert_eq!(table.is_block(&MaterialId::vanilla("stone")), Some(true));
+/// assert_eq!(table.is_item(&MaterialId::vanilla("diamond_sword")), Some(true));
+/// assert_eq!(table.is_block(&MaterialId::vanilla("unknown_key")), None);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaterialTable {
     entries: BTreeMap<MaterialId, MaterialEntry>,

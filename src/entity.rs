@@ -39,6 +39,19 @@ impl EntityId {
 ///
 /// Use [`EntityRef::entity_id`] only when you know the target is a runtime id;
 /// it returns `None` for players rather than guessing.
+///
+/// ```
+/// use sunrise_plugin_sdk::entity::{EntityId, EntityRef};
+/// use sunrise_plugin_sdk::identity::PlayerId;
+///
+/// let entity = EntityRef::from(EntityId::new(42));
+/// let player = EntityRef::from(PlayerId::new(7));
+///
+/// assert_eq!(entity.entity_id(), Some(EntityId::new(42)));
+/// assert_eq!(entity.player_id(), None);
+/// assert_eq!(player.entity_id(), None);
+/// assert_eq!(player.player_id(), Some(PlayerId::new(7)));
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]

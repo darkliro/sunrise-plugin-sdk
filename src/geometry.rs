@@ -12,9 +12,8 @@
 //! plugin on any host.
 
 use crate::block_data::BlockFace;
-use crate::spatial::Vec3;
 
-pub use crate::spatial::{BlockPos, ChunkPos, Location};
+pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
 
 impl Vec3 {
     /// The length of this vector.
@@ -103,6 +102,19 @@ impl std::ops::Sub<Vec3> for Location {
 ///
 /// `new` orders the corners, so a caller that passes max-then-min still gets a
 /// valid box. All coordinates must be finite.
+///
+/// ```
+/// use sunrise_plugin_sdk::block_data::BlockFace;
+/// use sunrise_plugin_sdk::geometry::{Aabb, Vec3};
+///
+/// let body = Aabb::from_half_extents(Vec3::new(5.0, 0.0, 0.0), 0.5, 0.5, 0.5)
+///     .expect("finite box");
+/// let hit = body
+///     .ray_intersection(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 10.0)
+///     .expect("ray hits the box");
+/// assert_eq!(hit.face, BlockFace::West);
+/// assert!((hit.distance - 4.5).abs() < 1e-9);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Aabb {
