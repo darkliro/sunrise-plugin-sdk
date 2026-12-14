@@ -362,6 +362,74 @@ not mark it `adapted` on `ConfigStore::load_raw`.
 
 ---
 
+## 6. `ServiceRegistry` and trait-object services (probe item 5)
+
+Probe finding (not classified as a wart in the follow-up, so it is routed as
+design input, not code): the registry keys on `TypeId` of a **sized** `T`, so
+registering a trait object means `T = Arc<dyn Trait>` and a lookup returns
+`Arc<Arc<dyn Trait>>`. Discovery also requires every consumer to know the exact
+registered type.
+
+### Preferred shape: relax `T: ?Sized` and store the `Arc` in a box
+
+```rust
+pub struct ServiceRegistry { /* key: TypeId, value: Box<dyn Any + Send + Sync> */ }
+
+impl ServiceRegistry {
+    pub fn register<T: ?Sized + Send + Sync + 'static>(
+        &mut self,
+        owner: ServiceOwner<'_>,
+        service: Arc<T>,
+    ) -> SdkResult<()>;
+
+    pub fn get<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>>;
+
+    /// Registered service type names, for diagnostics/discovery.
+    pub fn keys(&self) -> Vec<&'static str>;
+}
+```
+
+`Arc<T>` is `Sized` even when `T` is not, so `Box::new(service)` erases to
+`Box<dyn Any + Send + Sync>` and `downcast_ref::<Arc<T>>()` returns the single
+`Arc` with no extra layer. `TypeId::of::<T>()` accepts `?Sized`. `keys()` uses
+`type_name::<T>()` recorded at registration; it is diagnostic, not a lookup
+mechanism (a string key is not stable across builds).
+
+Call site after the change:
+
+```rust
+registry.register(owner, economy_impl.clone())?;          // Arc<dyn EconomyProvider>
+let economy: Arc<dyn EconomyProvider> = registry.require()?;
+```
+
+### Alternative: an explicit `ServiceKey<T>` for same-trait multiplicity
+
+If two `EconomyProvider` implementations must coexist, add a typed key:
+
+```rust
+pub struct ServiceKey<T: ?Sized + Send + Sync + 'static> {
+    name: &'static str,
+    _marker: PhantomData<fn() -> T>,
+}
+impl<T: ?Sized + Send + Sync + 'static> ServiceKey<T> {
+    pub const fn of(name: &'static str) -> Self;
+    pub const fn name(&self) -> &'static str;
+}
+// register_keyed/get_keyed/require_keyed key on (TypeId, name)
+```
+
+Cost: one new public type and four methods; the unkeyed path stays for the
+common one-implementation case.
+
+Neither shape changes ownership semantics: a foreign owner still cannot replace
+an existing service (the `PluginError` on a different owner stays).
+
+Files: `src/plugin.rs` (DE8 owns the surface) and any registry re-export.
+DE1/DE8 should choose; this page records the shape rather than editing their
+file.
+
+---
+
 ## Not proposed here
 
 * `Bukkit#getTPS` / `ServerStatus` accessor: exists as a value
