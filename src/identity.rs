@@ -3,6 +3,13 @@ use std::str::FromStr;
 
 use crate::error::{SdkError, SdkResult};
 
+/// A player uuid, stored as its 128-bit big-endian value.
+///
+/// [`PlayerId::new`] is the raw bit-cast: the `u128` is exactly
+/// `u128::from_be_bytes(uuid.as_bytes())`, so `new` and [`PlayerId::from_bytes`]
+/// are the same mapping (and [`PlayerId::to_bytes`] is its inverse). It is not a
+/// runtime entity id: `EntityId` is a separate `u64`, and the SDK never
+/// truncates a player uuid into one.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct PlayerId(pub u128);
 
@@ -287,6 +294,10 @@ mod tests {
         assert_eq!(bytes[0], 0x55);
         assert_eq!(bytes[15], 0x00);
         assert_eq!(PlayerId::from_bytes(bytes), id);
+
+        // `new` is the UUID bit-cast, not a runtime entity id.
+        assert_eq!(PlayerId::new(u128::from_be_bytes(bytes)), id);
+        assert_eq!(PlayerId::new(SAMPLE_RAW).to_bytes(), SAMPLE_RAW.to_be_bytes());
     }
 
     #[test]

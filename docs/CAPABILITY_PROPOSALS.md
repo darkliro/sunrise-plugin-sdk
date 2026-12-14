@@ -430,6 +430,52 @@ file.
 
 ---
 
+## 7. `player_by_entity` — runtime entity id to player id
+
+Probe finding: an event or scheduler callback carries an `EntityId`, and there
+is no way to ask whether that entity is a player, so a plugin does
+`PlayerId::new(uuid.as_u128())` from some other source or cannot bridge at all.
+`PlayerId` is a 128-bit uuid bit-cast (now documented); `EntityId` is a 64-bit
+runtime id; the mapping is host state, not arithmetic.
+
+### Shape
+
+```rust
+impl ServerContext {
+    /// The player whose current runtime entity is `entity`, or `None` when the
+    /// entity is not a player.
+    fn player_by_entity(&self, entity: EntityId) -> Option<PlayerId>;
+}
+```
+
+* Required accessor, no default. A default `-> None` would silently report every
+  entity as "not a player" on a host that forgot to implement it, which is
+  indistinguishable from a real mob; that is the default-`false` trap this
+  milestone removed. A host that cannot map runtime ids must say so by not
+  implementing the capability (or by failing the required method), not by
+  answering `None`.
+* `None` means "not a player" for a host that does implement it. An unknown
+  entity id is also `None`; the host cannot distinguish a stale id from a mob,
+  and neither can Bukkit.
+* No reverse `entity_of_player` here; that is the async-handle/scheduler item in
+  `docs/OWNERSHIP_AND_HANDLES.md`.
+
+### Impls it forces (capabilities are major-only)
+
+`LiveServerHost`, the out-of-crate `ForeignHost` test fixture
+(`tests/support/foreign_host.rs`), and every downstream host (the fork and any
+embedder) gain one method. That is a 6.0 change; if it is not in the 6.0 cut it
+is a 7.0 item, never a minor.
+
+### Mapping rules
+
+`org/bukkit/entity/Entity#getUniqueId` and `HumanEntity#getUniqueId` stay
+`adapted` but the note gains the real symbol: an `EntityId` becomes a
+`PlayerId` through `ServerContext::player_by_entity`, then a live handle through
+`with_player`. `Player#getUniqueId` stays `direct` on `PlayerId`.
+
+---
+
 ## Not proposed here
 
 * `Bukkit#getTPS` / `ServerStatus` accessor: exists as a value

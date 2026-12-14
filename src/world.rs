@@ -436,6 +436,8 @@ pub trait ContainerWorld {
 pub struct MockWorld {
     id: WorldId,
     blocks: BTreeMap<(i32, i32, i32), BlockState>,
+    /// Highest non-air `y` per column, maintained by `set_block`.
+    heights: BTreeMap<(i32, i32), i32>,
     loaded_chunks: BTreeSet<(i32, i32)>,
     entities: Vec<MockEntity>,
     entity_ids: Arc<AtomicU64>,
@@ -458,6 +460,7 @@ impl MockWorld {
         Self {
             id,
             blocks: BTreeMap::new(),
+            heights: BTreeMap::new(),
             loaded_chunks: BTreeSet::new(),
             entities: Vec::new(),
             entity_ids: Arc::new(AtomicU64::new(1)),
@@ -559,6 +562,23 @@ impl MockWorld {
 
     fn allocate_entity_id(&mut self) -> EntityId {
         EntityId(self.entity_ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Recomputes one column's cached height after its top block was removed.
+    fn refresh_height(&mut self, x: i32, z: i32) {
+        let highest = self
+            .blocks
+            .range((x, i32::MIN, z)..=(x, i32::MAX, z))
+            .map(|(&(_, y, _), _)| y)
+            .max();
+        match highest {
+            Some(y) => {
+                self.heights.insert((x, z), y);
+            }
+            None => {
+                self.heights.remove(&(x, z));
+            }
+        }
     }
 
     fn trace_ray(
@@ -720,21 +740,27 @@ impl World for MockWorld {
     fn set_block(&mut self, pos: BlockPos, state: BlockState) -> SdkResult<()> {
         let key = (pos.x, pos.y, pos.z);
         if state == BlockState::air() {
-            self.blocks.remove(&key);
+            if self.blocks.remove(&key).is_some() {
+                self.refresh_height(pos.x, pos.z);
+            }
         } else {
             self.blocks.insert(key, state);
+            match self.heights.get_mut(&(pos.x, pos.z)) {
+                Some(height) if pos.y > *height => *height = pos.y,
+                Some(_) => {}
+                None => {
+                    self.heights.insert((pos.x, pos.z), pos.y);
+                }
+            }
         }
         Ok(())
     }
 
     fn highest_block_y(&self, x: i32, z: i32) -> i32 {
-        let air = BlockState::air();
-        self.blocks
-            .iter()
-            .filter(|&(&(bx, _, bz), state)| bx == x && bz == z && state != &air)
-            .map(|(&(_, by, _), _)| by)
-            .max()
-            .unwrap_or(0)
+        // O(log columns) instead of scanning every block in the world; the cache
+        // is maintained by `set_block` and only recomputed when the top block of
+        // a column is removed.
+        self.heights.get(&(x, z)).copied().unwrap_or(0)
     }
 
     fn is_chunk_loaded(&self, chunk: ChunkPos) -> bool {
@@ -991,6 +1017,35 @@ mod tests {
 
         world.set_block(BlockPos::new(1, 70, 2), BlockState::air())?;
         assert_eq!(world.highest_block_y(1, 2), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn highest_block_y_cache_tracks_top_removal_and_below_zero() -> SdkResult<()> {
+        let mut world = MockWorld::new(WorldId::new("heights")?);
+        let stone = BlockState::new(MaterialId::minecraft("stone")?);
+
+        world.set_block(BlockPos::new(1, -5, 2), stone.clone())?;
+        assert_eq!(world.highest_block_y(1, 2), -5);
+        assert_eq!(world.highest_block_y(0, 0), 0);
+
+        world.set_block(BlockPos::new(1, 10, 2), stone.clone())?;
+        world.set_block(BlockPos::new(1, 20, 2), stone.clone())?;
+        assert_eq!(world.highest_block_y(1, 2), 20);
+
+        // Removing the top recomputes the column, not just decrements it.
+        world.set_block(BlockPos::new(1, 20, 2), BlockState::air())?;
+        assert_eq!(world.highest_block_y(1, 2), 10);
+        world.set_block(BlockPos::new(1, 10, 2), BlockState::air())?;
+        assert_eq!(world.highest_block_y(1, 2), -5);
+        world.set_block(BlockPos::new(1, -5, 2), BlockState::air())?;
+        assert_eq!(world.highest_block_y(1, 2), 0);
+
+        // Removing a non-top block leaves the cache alone.
+        world.set_block(BlockPos::new(1, 3, 2), stone.clone())?;
+        world.set_block(BlockPos::new(1, 8, 2), stone)?;
+        world.set_block(BlockPos::new(1, 3, 2), BlockState::air())?;
+        assert_eq!(world.highest_block_y(1, 2), 8);
         Ok(())
     }
 

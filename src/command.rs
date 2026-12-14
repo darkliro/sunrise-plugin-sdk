@@ -587,7 +587,13 @@ impl CommandDispatcher {
 
         if let Some(completer) = &entry.completer {
             let ctx = CommandContext::new(actor, label.as_str(), completed_args, &entry.spec);
-            results.extend((completer)(&ctx, server, arg_index, &current_prefix));
+            results.extend(
+                (completer)(&ctx, server, arg_index, &current_prefix)
+                    .into_iter()
+                    .filter(|suggestion| {
+                        suggestion.to_ascii_lowercase().starts_with(&current_prefix)
+                    }),
+            );
         }
 
         results.sort();
@@ -1051,6 +1057,34 @@ mod tests {
         assert_eq!(
             dispatcher.tab_complete(&player, &server, "/warp set s"),
             vec!["shop", "spawn"]
+        );
+    }
+
+    #[test]
+    fn tab_complete_narrows_an_unfiltered_completer_by_prefix() {
+        let mut dispatcher = CommandDispatcher::new();
+        dispatcher.register_unowned_with_completer(
+            CommandSpec::new("demo").arg(ArgSpec::required("name")),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+            Box::new(|_ctx, _server, _arg_index, _prefix| {
+                vec![
+                    "alpha".to_owned(),
+                    "beta".to_owned(),
+                    "alpine".to_owned(),
+                    "Alpha".to_owned(),
+                ]
+            }),
+        );
+
+        let (_id, player) = test_player("Steve");
+        let server = test_server(MapPermissionProvider::new());
+        assert_eq!(
+            dispatcher.tab_complete(&player, &server, "/demo al"),
+            vec!["Alpha", "alpha", "alpine"]
+        );
+        assert_eq!(
+            dispatcher.tab_complete(&player, &server, "/demo "),
+            vec!["Alpha", "alpha", "alpine", "beta"]
         );
     }
 

@@ -15,6 +15,15 @@ use crate::block_data::BlockFace;
 
 pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
 
+impl std::fmt::Display for BlockPos {
+    /// Diagnostic form used by logs and error messages: `(x, y, z)`.
+    ///
+    /// This is not a wire format; use the struct's fields for serialisation.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "({}, {}, {})", self.x, self.y, self.z)
+    }
+}
+
 impl Vec3 {
     /// The length of this vector.
     pub fn length(self) -> f64 {
@@ -42,7 +51,11 @@ impl Vec3 {
         if !length.is_finite() || length == 0.0 {
             return None;
         }
-        Some(Self::new(self.x / length, self.y / length, self.z / length))
+        Some(Self::new(
+            self.x / length,
+            self.y / length,
+            self.z / length,
+        ))
     }
 
     /// The horizontal (X/Z) distance to `other`.
@@ -261,6 +274,12 @@ mod tests {
     use crate::identity::WorldId;
 
     #[test]
+    fn block_pos_display_is_diagnostic() {
+        assert_eq!(BlockPos::new(1, -2, 3).to_string(), "(1, -2, 3)");
+        assert_eq!(format!("{}", BlockPos::default()), "(0, 0, 0)");
+    }
+
+    #[test]
     fn vec3_arithmetic() {
         let a = Vec3::new(3.0, 4.0, 0.0);
         let b = Vec3::new(0.0, 7.0, 0.0);
@@ -333,8 +352,11 @@ mod tests {
         };
 
         // From the west, moving east: the ray enters through the west face.
-        let hit =
-            entity.ray_intersection(Vec3::new(0.0, 64.9, 0.0), Vec3::new(1.0, 0.0, 0.0), 10.0);
+        let hit = entity.ray_intersection(
+            Vec3::new(0.0, 64.9, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            10.0,
+        );
         let Some(hit) = hit else {
             panic!("expected a hit");
         };
@@ -342,8 +364,11 @@ mod tests {
         assert!((hit.distance - 4.7).abs() < 1e-9);
 
         // From above, moving down: the ray enters through the up face.
-        let hit =
-            entity.ray_intersection(Vec3::new(5.0, 70.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 10.0);
+        let hit = entity.ray_intersection(
+            Vec3::new(5.0, 70.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            10.0,
+        );
         let Some(hit) = hit else {
             panic!("expected a hit");
         };
@@ -363,8 +388,11 @@ mod tests {
         );
 
         // An origin inside the box has no entry face.
-        let hit =
-            entity.ray_intersection(Vec3::new(5.0, 64.9, 0.0), Vec3::new(1.0, 0.0, 0.0), 10.0);
+        let hit = entity.ray_intersection(
+            Vec3::new(5.0, 64.9, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            10.0,
+        );
         assert!(matches!(hit, Some(hit) if hit.face == BlockFace::Self_ && hit.distance == 0.0));
     }
 }
