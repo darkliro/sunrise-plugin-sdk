@@ -4,11 +4,13 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 3.9.0
-- **Edition:** 2024 (Rust 1.88+ MSRV)
+- **Version:** 4.1.0
+- **Toolchain:** edition 2024, `rust-version = "1.88"` (MSRV)
 - **License:** MIT
 - **Default features:** none
 - **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
+
+Upgrading a plugin written against 3.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four API breaks, the now-required `api_version`, the per-plugin config move, and how a plugin actually gets loaded.
 
 ## Design philosophy
 
@@ -28,12 +30,12 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.9.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v4.1.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v3.9.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v4.1.0", features = ["serde"] }
 ```
 
-Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`.
+Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and a 4.1 host accepts any `4.x` plugin whose minor is not newer than its own, so a plugin declaring API `4.0` and one declaring `4.1` both load here.
 
 ```rust
 use std::sync::Arc;
@@ -46,7 +48,8 @@ struct WelcomePlugin {
 
 impl WelcomePlugin {
     fn new() -> Self {
-        let mut meta = PluginMeta::new("welcome", "1.0.0");
+        let mut meta = PluginMeta::new("welcome", "1.0.0")
+            .with_api_version(ApiVersion::new(4, 1));
         meta.authors.push("you".to_owned());
         Self { meta }
     }
@@ -113,9 +116,17 @@ fn main() -> SdkResult<()> {
 }
 ```
 
+## How a plugin is installed and distributed
+
+Sunrise plugins are compiled into the host. A plugin is a Rust crate the server depends on; the host's build produces one server binary that contains the plugin, and the host registers each compiled plugin type with `PluginManager` before `enable_all` (the Sunrise host does this from its built-in plugin list at boot). There is no dynamic library to drop into a plugin folder and no runtime plugin loader:
+
+- **No drop-in install.** A plugin that is not compiled into the host binary and registered there is never loaded. Copying a `.so`, `.dll`, `.dylib`, or a config file next to the server does nothing.
+- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v4.1.0` tag is a build-time dependency, not an artifact a server loads at runtime.
+- **Data and config outlive the binary.** `plugins/<name>/` (data directory) and the per-plugin config store under it survive a rebuild, so a plugin upgrade keeps its state.
+
 ## Scaffold a new plugin
 
-`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(3, 8)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
+`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(4, 1)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
 
 ```sh
 ./tools/scaffold.sh my-plugin              # creates ./my-plugin
@@ -137,7 +148,7 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 | --- | --- |
 | `plugin_name()` | Name fixed when the manager created the context. |
 | `server()` | Narrow `&mut dyn ServerContext` (scoped world/player access, feedback, permissions, config, logger, schedulers, event bus). |
-| `config()`, `logger()`, `data_dir()` | Per-plugin config store, logger, and `plugins/<name>` data directory. |
+| `config()`, `logger()`, `data_dir()` | Per-plugin config store namespaced under `plugins/<name>/`, per-plugin logger, and the same `plugins/<name>` data directory. |
 | `subscribe::<E>(...)` / `subscribe_cancellable::<E>(...)` | Owner-bound event subscription with priority. |
 | `register_service(Arc<T>)` | Publish a typed service other plugins can resolve. |
 | `register_command(spec, handler)` / `register_command_with_completer(...)` | Owner-bound command registration. |
@@ -147,9 +158,11 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 
 Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a context for another plugin's name; the compile-fail doctests in the source enforce it.
 
+`config()` is scoped per plugin: the config store is rooted at `plugins/<name>/`, the same root as `data_dir()`, so two plugins that both read `config.txt` cannot collide. A separate explicit accessor exposes the host-shared store for the rare legitimate cross-plugin or host-config read; the default path is the plugin's own namespace, never the shared one.
+
 ## Architecture & Security contract
 
-The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v3.9) without weakening those guarantees.
+The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v4.1) without weakening those guarantees.
 
 ### Unforgeable owner tokens
 
@@ -171,6 +184,10 @@ Event dispatch is fail-closed by construction:
 Every Folia scheduler callback (global, region, entity, async, repeating, and retired-entity tasks) contains its own panic, so one broken plugin cannot abort a tick or poison another plugin's task. Containment requires a `panic = "unwind"` build: under `panic = "abort"` no guard can run, so the crate fails to compile instead of silently dropping the guarantee.
 
 Teardown is RAII-style through `cleanup_plugin`, which runs on disable, on enable failure, and on panic: unsubscribe the plugin's events, drop its services, cancel its scheduler and Folia tasks, and unregister its commands. A partially registered plugin is never left behind.
+
+**Containment covers panics, not hangs.** There is no watchdog and no preemptive timeout: a handler that blocks — sleeping, blocking I/O, waiting on a lock another thread holds, or looping forever — freezes the tick thread that called it, exactly as a blocking plugin freezes the Bukkit main thread. No guard in this crate can interrupt a running handler, and a frozen tick thread stops the whole server rather than one plugin. Keep per-tick work bounded, and move blocking work to the async Folia callbacks (`AsyncOnceTask`/`AsyncRepeatingTask`) instead of doing it inside an event handler or lifecycle hook.
+
+**Toolchain bar.** The crate pins `rust-version = "1.88"` and `edition = "2024"` in `Cargo.toml`, so a host or plugin building against it needs Rust 1.88 or newer. Panic containment additionally needs a `panic = "unwind"` profile: under `panic = "abort"` no guard can run, so the crate refuses to compile rather than silently drop the guarantee.
 
 ### Per-plugin backpressure
 
@@ -206,14 +223,16 @@ Command registration is owner-checked across both primary names and aliases:
 
 `Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in `sunrise-main`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
 
+**Logging is a host obligation.** `ServerContext::logger` returns `&dyn PluginLogger`, a trait with a single `log(level, plugin, message)` method, so a host routes plugin output wherever it wants (tracing, a file, the console). `LiveServerHost` answers with the in-memory `RecordingLogger` that `MockServer` owns: that default exists for tests and is not a production log sink, so an embedder that wants durable logs implements `PluginLogger` and returns it from its own `ServerContext`. A host that returns a logger which drops records silently gives plugins no feedback path.
+
 ### Player lookup: online and offline
 
 `player_by_name` resolves a name to a `PlayerId`; `offline_player(id)` and `offline_player_by_name(name)` return a read-only `OfflinePlayer` view for the same players even when they are not online:
 
 - **Resolution order.** `offline_player_by_name` checks players the host registered as offline first, then online players. Both answers are an `OfflinePlayer` view and `is_online()` distinguishes them, so callers do not need two lookup paths.
 - **Matching.** Names compare ASCII case-insensitively (`"aLiCe"`, `"alice"`, and `"ALICE"` all match). An unknown name or id returns `None`, never an error or panic.
-- **Known players only.** Lookup covers what the host currently knows: its online players plus offline entries registered with it (for example `MockServer::add_offline_player`). A name that has not joined this process returns `None`.
-- **Persistent index is a v4 item.** v3.9 keeps no disk-backed name-to-id index that survives a restart; that is scheduled for v4. The workaround today is to subscribe to `PlayerJoinEvent` and store the `PlayerRef` in plugin-owned state (`config()` or `data_dir()`), then resolve names from that cache once the host no longer knows them.
+- **Known players only.** Lookup covers what the host currently knows: its online players plus offline entries registered with it (for example `MockServer::add_offline_player`, or an index a host loaded at boot). A name the host never registered returns `None`.
+- **What the SDK provides, and what a host implements.** The SDK owns the lookup contract, not the storage. `offline_player` and `offline_player_by_name` search the offline players the host has registered (for example `MockServer::add_offline_player`) and then its online players, and return `None` for anything the host does not know. A **disk index that survives a restart is host work**: the host persists its own name-to-id map, reads it at boot, and registers each entry as an offline player — the two SDK methods then resolve those names for every plugin without any plugin-side cache. `LiveServerHost` keeps no such index, so under it (and in the template's tests) a name resolves only when the test registered it. The Sunrise host implements the disk side in its own data directory and loads it at boot, which is why `offline_player_by_name` there reaches players from earlier runs. The SDK ships no disk index, no file format, and no background writer.
 
 ### Thread safety
 
@@ -221,7 +240,7 @@ Command registration is owner-checked across both primary names and aliases:
 
 `LiveServerHost` is `Send + Sync` as of 4.0.0. `Plugin`, `PluginBootstrap`, `LifecycleHandler` and every scheduler callback (`Scheduler`, `DynScheduler`, the Folia `OnceTask`/`RepeatingTask`/`AsyncOnceTask`/`AsyncRepeatingTask` aliases, and `LevelTask`) now require `Sync` as well as `Send`, so the host composes out of thread-safe parts. A compile-time assertion in `src/live_host.rs` pins `LiveServerHost`, `PluginRuntime`, `MockServer` and `EventBus` to `Send + Sync`, and dropping `Sync` from any stored callback fails the build.
 
-The host still mutates through `&mut` — the tick thread is the single writer — so `Sync` lets other threads share a `&LiveServerHost` (read host state, or clone the interior-mutability handles it exposes), not run the tick loop concurrently. Plugins that captured `Rc`, `RefCell` or `Cell` need `Arc`/`Mutex` instead; see the 4.0.0 migration notes.
+The host still mutates through `&mut` — the tick thread is the single writer — so `Sync` lets other threads share a `&LiveServerHost` (read host state, or clone the interior-mutability handles it exposes), not run the tick loop concurrently. Plugins that captured `Rc`, `RefCell` or `Cell` need `Arc`/`Mutex` instead; see [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md).
 
 ## Feature flags
 
@@ -269,7 +288,7 @@ There are no `#[ignore]`d tests.
 
 This repository is the standalone home of the SDK. The intended integration path is:
 
-1. Vendor or depend on this crate at the `v3.9.0` tag.
+1. Vendor or depend on this crate at the `v4.1.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, and logger.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.
