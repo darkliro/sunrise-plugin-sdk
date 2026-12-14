@@ -97,7 +97,8 @@ impl FoliaTaskHandle {
 
 pub type OnceTask = Box<dyn FnOnce(&mut dyn ServerContext) + Send + Sync>;
 pub type RepeatingTask = Box<dyn FnMut(&mut dyn ServerContext, &mut FoliaTaskHandle) + Send + Sync>;
-/// Runs on an async worker thread; the handle submits work back to a scheduler thread.
+/// Runs on an async worker thread; the handle is bound to the plugin that scheduled the task and
+/// submits work back to a scheduler thread.
 pub type AsyncOnceTask = Box<dyn FnOnce(&FoliaSchedulerHandle) + Send + Sync>;
 pub type AsyncRepeatingTask =
     Box<dyn FnMut(&mut FoliaTaskHandle, &FoliaSchedulerHandle) + Send + Sync>;
@@ -144,6 +145,16 @@ struct FoliaHandleInner {
 /// Cheap, cloneable handle for submitting Folia work from contexts that cannot hold a
 /// `&mut dyn ServerContext`, such as async callbacks. Submitted tasks are queued until the
 /// owning server drains them on the matching scheduler.
+///
+/// Submissions are charged to the plugin the handle is bound to:
+/// [`PluginContext::folia_handle`](crate::manager::PluginContext::folia_handle) returns an
+/// owner-bound clone, which is what makes them count against that plugin's
+/// [`MAX_PENDING_TASKS`] budget and lets [`FoliaHost::cancel_plugin`] withdraw them on disable.
+/// Async callbacks get the same binding without capturing anything: the scheduler invokes them
+/// with an owner-bound clone of its own handle, so `submit` calls inside an [`AsyncOnceTask`] or
+/// [`AsyncRepeatingTask`] belong to the scheduling plugin. Capturing
+/// `PluginContext::folia_handle()` at enable and using it inside the callback is equivalent and
+/// remains supported.
 #[derive(Clone)]
 pub struct FoliaSchedulerHandle {
     inner: Arc<FoliaHandleInner>,
@@ -898,15 +909,18 @@ impl TestFoliaScheduler {
             };
             self.states.insert(id, TaskExecutionState::Running);
             self.running.insert(id);
+            // The callback only sees `&FoliaSchedulerHandle`; a local owner-bound clone makes its
+            // submissions belong to the plugin that scheduled the task (cap + cancellation).
+            let owned = self.handle.owned_by(&task.plugin);
             match task.callback {
                 AsyncTaskCallback::Once(cb) => {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb(&self.handle)));
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb(&owned)));
                     self.finish_once_task(id);
                 }
                 AsyncTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
                     let panicked =
-                        catch_unwind(AssertUnwindSafe(|| cb(&mut handle, &self.handle))).is_err();
+                        catch_unwind(AssertUnwindSafe(|| cb(&mut handle, &owned))).is_err();
                     if panicked || handle.is_cancelled() || self.is_cancelled_running(id) {
                         self.clear_task(id);
                     } else if let Some(next_run) =
@@ -1797,6 +1811,183 @@ mod tests {
             GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("owner"), id),
             Ok(())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn async_callback_submissions_are_charged_to_the_scheduling_plugin() -> SdkResult<()> {
+        const ATTEMPTS: u32 = 400;
+        let mut sched = TestFoliaScheduler::new();
+        let accepted = Arc::new(AtomicU32::new(0));
+        let refused = Arc::new(AtomicU32::new(0));
+        let wrong_error = Arc::new(AtomicBool::new(false));
+
+        let ok = Arc::clone(&accepted);
+        let no = Arc::clone(&refused);
+        let wrong = Arc::clone(&wrong_error);
+        AsyncScheduler::run_now(
+            &mut sched,
+            FoliaOwner::new("burst"),
+            Box::new(move |handle| {
+                for _ in 0..ATTEMPTS {
+                    match handle.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {})) {
+                        Ok(_) => {
+                            ok.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(SdkError::PluginError(message)) => {
+                            if !message.contains("plugin 'burst'") {
+                                wrong.store(true, Ordering::SeqCst);
+                            }
+                            no.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(_) => {
+                            wrong.store(true, Ordering::SeqCst);
+                            no.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }),
+        )?;
+        sched.advance_async(Duration::from_millis(1));
+
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_PENDING_TASKS as u32);
+        assert_eq!(
+            refused.load(Ordering::SeqCst),
+            ATTEMPTS - MAX_PENDING_TASKS as u32
+        );
+        assert!(
+            !wrong_error.load(Ordering::SeqCst),
+            "the cap error must name the scheduling plugin"
+        );
+        assert_eq!(sched.folia_handle().pending_len(), MAX_PENDING_TASKS);
+
+        // The measured 128/272/0: withdrawal works only if the callback submissions are owned.
+        assert_eq!(sched.cancel_all_for_plugin("burst"), MAX_PENDING_TASKS);
+        assert!(sched.folia_handle().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn async_callback_caps_are_separate_per_plugin() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let alpha = Arc::new(AtomicU32::new(0));
+        let beta = Arc::new(AtomicU32::new(0));
+
+        let a = Arc::clone(&alpha);
+        AsyncScheduler::run_now(
+            &mut sched,
+            FoliaOwner::new("alpha"),
+            Box::new(move |handle| {
+                for _ in 0..(MAX_PENDING_TASKS * 2) {
+                    if handle
+                        .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))
+                        .is_ok()
+                    {
+                        a.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+        )?;
+        let b = Arc::clone(&beta);
+        AsyncScheduler::run_now(
+            &mut sched,
+            FoliaOwner::new("beta"),
+            Box::new(move |handle| {
+                for _ in 0..MAX_PENDING_TASKS {
+                    if handle
+                        .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))
+                        .is_ok()
+                    {
+                        b.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+        )?;
+        sched.advance_async(Duration::from_millis(1));
+
+        assert_eq!(alpha.load(Ordering::SeqCst), MAX_PENDING_TASKS as u32);
+        assert_eq!(beta.load(Ordering::SeqCst), MAX_PENDING_TASKS as u32);
+        assert_eq!(sched.folia_handle().pending_len(), MAX_PENDING_TASKS * 2);
+
+        assert_eq!(sched.cancel_all_for_plugin("alpha"), MAX_PENDING_TASKS);
+        assert_eq!(sched.folia_handle().pending_len(), MAX_PENDING_TASKS);
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_plugin_cannot_cancel_async_callback_submissions() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let submitted: Arc<Mutex<Vec<FoliaTaskId>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&submitted);
+        AsyncScheduler::run_now(
+            &mut sched,
+            FoliaOwner::new("victim"),
+            Box::new(move |handle| {
+                for _ in 0..3 {
+                    let id = handle
+                        .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))
+                        .unwrap_or_else(|_| panic!("submission must fit"));
+                    if let Ok(mut ids) = sink.lock() {
+                        ids.push(id);
+                    }
+                }
+            }),
+        )?;
+        sched.advance_async(Duration::from_millis(1));
+
+        let ids = submitted.lock().map(|ids| ids.clone()).unwrap_or_default();
+        assert_eq!(ids.len(), 3);
+        for id in &ids {
+            assert_eq!(
+                GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("thief"), *id),
+                Err(SdkError::TaskNotFound(id.0))
+            );
+        }
+        assert_eq!(sched.folia_handle().pending_len(), 3);
+
+        assert_eq!(
+            GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("victim"), ids[0]),
+            Ok(())
+        );
+        assert_eq!(sched.folia_handle().pending_len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn repeating_async_callback_submissions_are_owned_too() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let submitted = Arc::new(AtomicU32::new(0));
+        let failed = Arc::new(AtomicU32::new(0));
+
+        let s = Arc::clone(&submitted);
+        let f = Arc::clone(&failed);
+        AsyncScheduler::run_at_fixed_rate(
+            &mut sched,
+            FoliaOwner::new("repeat"),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Box::new(
+                move |_handle: &mut FoliaTaskHandle, scheduler: &FoliaSchedulerHandle| {
+                    match scheduler.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {})) {
+                        Ok(_) => {
+                            s.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(_) => {
+                            f.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                },
+            ),
+        )?;
+        sched.advance_async(Duration::from_millis(1));
+
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(failed.load(Ordering::SeqCst), 0);
+        assert_eq!(sched.folia_handle().pending_len(), 1);
+
+        // One repeating async task plus the one queued submission it owns.
+        assert_eq!(sched.cancel_all_for_plugin("repeat"), 2);
+        assert!(sched.folia_handle().is_empty());
         Ok(())
     }
 }
