@@ -111,6 +111,8 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
     });
     let mut dmg = EntityDamageEvent {
         entity_id: EntityId(77),
+        world: WorldId::new("overworld")?,
+        pos: BlockPos::new(0, 64, 0),
         damage: 10.0,
         final_damage: 10.0,
         cause: DamageCause::EntityAttack,

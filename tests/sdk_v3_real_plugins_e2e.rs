@@ -331,6 +331,8 @@ fn real_plugin_3_protection_cancels_protected_block_and_pvp_sub_event() -> SdkRe
     let mut pvp = EntityDamageByEntityEvent {
         entity_id: EntityId(10),
         damager_id: EntityId(20),
+        world: WorldId::new("overworld")?,
+        pos: BlockPos::new(0, 64, 0),
         damage: 6.0,
         final_damage: 6.0,
         cause: DamageCause::EntityAttack,
