@@ -3,14 +3,17 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::entity::EntityId;
 use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::identity::WorldId;
 use crate::plugin::owner_generation_ceiling;
+use crate::scheduler::BudgetTracker;
 use crate::server::ServerContext;
 use crate::spatial::ChunkPos;
+
+pub use crate::scheduler::{TickBudget, TickBudgetTelemetry};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -237,6 +240,13 @@ impl FoliaSchedulerHandle {
     pub(crate) fn drain(&self) -> Vec<PendingFoliaTask> {
         lock_queue(&self.inner.queue).drain(..).collect()
     }
+
+    pub(crate) fn requeue_front(&self, tasks: Vec<PendingFoliaTask>) {
+        let mut queue = lock_queue(&self.inner.queue);
+        for task in tasks.into_iter().rev() {
+            queue.push_front(task);
+        }
+    }
 }
 
 impl fmt::Debug for FoliaSchedulerHandle {
@@ -418,6 +428,7 @@ pub(crate) enum TickTaskTarget {
 
 pub(crate) struct TickTask {
     plugin: String,
+    generation: u64,
     target: TickTaskTarget,
     next_run_tick: u64,
     period: Option<u64>,
@@ -426,6 +437,7 @@ pub(crate) struct TickTask {
 
 pub(crate) struct PendingRetiredTask {
     pub(crate) plugin: String,
+    generation: u64,
     pub(crate) task: OnceTask,
 }
 
@@ -437,6 +449,7 @@ impl TickTask {
 
 struct AsyncTask {
     plugin: String,
+    generation: u64,
     next_run_at: Duration,
     period: Option<Duration>,
     callback: AsyncTaskCallback,
@@ -455,6 +468,7 @@ pub struct TestFoliaScheduler {
     retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
     pending_retired: Vec<PendingRetiredTask>,
     revoked_before: BTreeMap<String, u64>,
+    budget: BudgetTracker,
 }
 
 impl Default for TestFoliaScheduler {
@@ -479,11 +493,28 @@ impl TestFoliaScheduler {
             retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
             pending_retired: Vec::new(),
             revoked_before: BTreeMap::new(),
+            budget: BudgetTracker::new(TickBudget::default()),
         }
     }
 
     pub const fn current_tick(&self) -> u64 {
         self.current_tick
+    }
+
+    pub fn set_tick_budget(&mut self, budget: TickBudget) {
+        self.budget.set_budget(budget);
+    }
+
+    pub fn tick_budget(&self) -> TickBudget {
+        self.budget.budget()
+    }
+
+    pub fn tick_budget_telemetry(&self, plugin: &str) -> TickBudgetTelemetry {
+        self.budget.telemetry(plugin)
+    }
+
+    pub fn is_over_budget(&self, plugin: &str) -> bool {
+        self.budget.is_over_budget(plugin)
     }
 
     /// Handle async tasks use to queue work back onto this scheduler.
@@ -550,20 +581,24 @@ impl TestFoliaScheduler {
         Ok(())
     }
 
-    fn ensure_owner(&self, owner: &FoliaOwner) -> SdkResult<()> {
-        if self
+    fn generation_valid(&self, plugin: &str, generation: u64) -> bool {
+        !self
             .revoked_before
-            .get(owner.plugin())
-            .is_some_and(|cutoff| owner.generation() <= *cutoff)
-        {
+            .get(plugin)
+            .is_some_and(|cutoff| generation <= *cutoff)
+    }
+
+    fn ensure_owner(&self, owner: &FoliaOwner) -> SdkResult<()> {
+        if !self.generation_valid(owner.plugin(), owner.generation()) {
             return Err(SdkError::Schedule(ScheduleError::OwnerRevoked));
         }
         Ok(())
     }
 
-    fn store_retired(&mut self, plugin: &str, task: OnceTask) {
+    fn store_retired(&mut self, plugin: &str, generation: u64, task: OnceTask) {
         self.pending_retired.push(PendingRetiredTask {
             plugin: plugin.to_owned(),
+            generation,
             task,
         });
     }
@@ -571,17 +606,21 @@ impl TestFoliaScheduler {
     fn schedule_tick_task(
         &mut self,
         plugin: &str,
+        generation: u64,
         target: TickTaskTarget,
         delay: u64,
         period: Option<u64>,
         callback: TickTaskCallback,
     ) -> SdkResult<FoliaTaskId> {
+        if self.budget.is_over_budget(plugin) {
+            return Err(SdkError::Schedule(ScheduleError::TickBudgetExceeded));
+        }
         self.ensure_capacity(plugin)?;
         let id = self.alloc_id();
         if let TickTaskTarget::Entity { entity, retired } = target {
             if self.is_retired(entity) {
                 if let Some(cb) = retired {
-                    self.store_retired(plugin, cb);
+                    self.store_retired(plugin, generation, cb);
                 }
                 return Ok(id);
             }
@@ -589,6 +628,7 @@ impl TestFoliaScheduler {
                 id,
                 TickTask {
                     plugin: plugin.to_string(),
+                    generation,
                     target: TickTaskTarget::Entity { entity, retired },
                     next_run_tick: self.current_tick.saturating_add(delay),
                     period,
@@ -601,6 +641,7 @@ impl TestFoliaScheduler {
                 id,
                 TickTask {
                     plugin: plugin.to_string(),
+                    generation,
                     target,
                     next_run_tick: self.current_tick.saturating_add(delay),
                     period,
@@ -616,16 +657,21 @@ impl TestFoliaScheduler {
     fn schedule_async_task(
         &mut self,
         plugin: &str,
+        generation: u64,
         delay: Duration,
         period: Option<Duration>,
         callback: AsyncTaskCallback,
     ) -> SdkResult<FoliaTaskId> {
+        if self.budget.is_over_budget(plugin) {
+            return Err(SdkError::Schedule(ScheduleError::TickBudgetExceeded));
+        }
         self.ensure_capacity(plugin)?;
         let id = self.alloc_id();
         self.async_tasks.insert(
             id,
             AsyncTask {
                 plugin: plugin.to_string(),
+                generation,
                 next_run_at: self.async_clock.saturating_add(delay),
                 period,
                 callback,
@@ -694,15 +740,30 @@ impl TestFoliaScheduler {
         let before = self.pending_retired.len();
         self.pending_retired.retain(|entry| entry.plugin != plugin);
         removed += before - self.pending_retired.len();
+        let stale_in_flight: Vec<FoliaTaskId> = self
+            .owners
+            .iter()
+            .filter_map(|(&id, owner)| (owner == plugin).then_some(id))
+            .collect();
+        for id in stale_in_flight {
+            self.states.remove(&id);
+            self.owners.remove(&id);
+            self.running.remove(&id);
+        }
         removed + self.handle.cancel_plugin(plugin)
     }
 
     pub(crate) fn drain_due_tick_tasks(
         &mut self,
     ) -> (u64, Vec<PendingRetiredTask>, Vec<(FoliaTaskId, TickTask)>) {
-        let retired = std::mem::take(&mut self.pending_retired);
         self.current_tick = self.current_tick.saturating_add(1);
+        self.budget.begin_tick();
         let now = self.current_tick;
+        let retired_all = std::mem::take(&mut self.pending_retired);
+        let retired: Vec<PendingRetiredTask> = retired_all
+            .into_iter()
+            .filter(|entry| self.generation_valid(&entry.plugin, entry.generation))
+            .collect();
 
         let due_ids: Vec<FoliaTaskId> = self
             .tick_tasks
@@ -713,6 +774,10 @@ impl TestFoliaScheduler {
         let mut due_tasks = Vec::with_capacity(due_ids.len());
         for id in due_ids {
             if let Some(task) = self.tick_tasks.remove(&id) {
+                if !self.generation_valid(&task.plugin, task.generation) {
+                    self.clear_task(id);
+                    continue;
+                }
                 self.states.insert(id, TaskExecutionState::Running);
                 self.running.insert(id);
                 due_tasks.push((id, task));
@@ -786,7 +851,10 @@ impl TestFoliaScheduler {
             self.states.get(&id),
             Some(TaskExecutionState::Cancelled | TaskExecutionState::CancelledRunning)
         );
-        if cancelled || externally_cancelled {
+        if cancelled
+            || externally_cancelled
+            || !self.generation_valid(&task.plugin, task.generation)
+        {
             self.states.remove(&id);
             self.owners.remove(&id);
             return;
@@ -795,11 +863,12 @@ impl TestFoliaScheduler {
             self.states.remove(&id);
             self.owners.remove(&id);
             let plugin = task.plugin;
+            let generation = task.generation;
             if let TickTaskTarget::Entity {
                 retired: Some(cb), ..
             } = task.target
             {
-                self.store_retired(&plugin, cb);
+                self.store_retired(&plugin, generation, cb);
             }
             return;
         }
@@ -820,20 +889,49 @@ impl TestFoliaScheduler {
         }
     }
 
+    fn defer_tick_task(&mut self, id: FoliaTaskId, mut task: TickTask, now: u64) {
+        task.next_run_tick = now;
+        self.states.insert(id, TaskExecutionState::Idle);
+        self.running.remove(&id);
+        self.tick_tasks.insert(id, task);
+    }
+
     pub fn tick_with(&mut self, ctx: &mut dyn ServerContext) {
         let submitted = self.handle.drain();
         self.begin_batch(&submitted);
         let (now, retired, due_tasks) = self.drain_due_tick_tasks();
 
         for entry in retired {
+            if !self.generation_valid(&entry.plugin, entry.generation) {
+                continue;
+            }
+            if self.budget.is_over_budget(&entry.plugin) {
+                self.budget.record_skip(&entry.plugin);
+                self.pending_retired.push(entry);
+                continue;
+            }
+            let started = Instant::now();
             let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(ctx)));
+            self.budget.record_run(&entry.plugin, started.elapsed());
         }
 
         for (id, mut task) in due_tasks {
+            if !self.generation_valid(&task.plugin, task.generation) {
+                self.clear_task(id);
+                continue;
+            }
+            if self.budget.is_over_budget(&task.plugin) {
+                self.budget.record_skip(&task.plugin);
+                self.defer_tick_task(id, task, now);
+                continue;
+            }
             if self.is_retired_target(task.target()) {
+                let plugin = task.plugin.clone();
                 self.clear_task(id);
                 if let Some(cb) = Self::take_retired_callback(task) {
+                    let started = Instant::now();
                     let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx)));
+                    self.budget.record_run(&plugin, started.elapsed());
                 }
                 continue;
             }
@@ -843,12 +941,17 @@ impl TestFoliaScheduler {
             }
             match task.callback {
                 TickTaskCallback::Once(cb) => {
+                    let started = Instant::now();
                     let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx)));
+                    self.budget.record_run(&task.plugin, started.elapsed());
                     self.finish_once_task(id);
                 }
                 TickTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
-                    let panicked = catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut handle))).is_err();
+                    let started = Instant::now();
+                    let panicked =
+                        catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut handle))).is_err();
+                    self.budget.record_run(&task.plugin, started.elapsed());
                     if panicked {
                         self.clear_task(id);
                     } else {
@@ -864,8 +967,10 @@ impl TestFoliaScheduler {
     }
 
     fn run_submitted(&mut self, submitted: Vec<PendingFoliaTask>, ctx: &mut dyn ServerContext) {
+        let mut deferred = Vec::new();
         for task in submitted {
             let id = task.id();
+            let plugin = task.owner().map(str::to_owned);
             if !self.admits_submitted(&task) {
                 self.cancel_submitted(id);
                 continue;
@@ -874,9 +979,26 @@ impl TestFoliaScheduler {
                 self.clear_task(id);
                 continue;
             }
+            if let Some(plugin) = plugin.as_deref()
+                && self.budget.is_over_budget(plugin)
+            {
+                self.budget.record_skip(plugin);
+                self.states.remove(&id);
+                self.owners.remove(&id);
+                self.running.remove(&id);
+                deferred.push(task);
+                continue;
+            }
             self.begin_submitted(id);
+            let started = Instant::now();
             let _ = catch_unwind(AssertUnwindSafe(|| task.run(ctx)));
+            if let Some(plugin) = plugin.as_deref() {
+                self.budget.record_run(plugin, started.elapsed());
+            }
             self.finish_once_task(id);
+        }
+        if !deferred.is_empty() {
+            self.handle.requeue_front(deferred);
         }
     }
 
@@ -919,6 +1041,10 @@ impl TestFoliaScheduler {
             let Some(mut task) = self.async_tasks.remove(&id) else {
                 continue;
             };
+            if !self.generation_valid(&task.plugin, task.generation) {
+                self.clear_task(id);
+                continue;
+            }
             self.states.insert(id, TaskExecutionState::Running);
             self.running.insert(id);
             // The callback only sees `&FoliaSchedulerHandle`; a local owner-bound clone makes its
@@ -933,7 +1059,11 @@ impl TestFoliaScheduler {
                     let mut handle = FoliaTaskHandle::new(id);
                     let panicked =
                         catch_unwind(AssertUnwindSafe(|| cb(&mut handle, &owned))).is_err();
-                    if panicked || handle.is_cancelled() || self.is_cancelled_running(id) {
+                    if panicked
+                        || handle.is_cancelled()
+                        || self.is_cancelled_running(id)
+                        || !self.generation_valid(&task.plugin, task.generation)
+                    {
                         self.clear_task(id);
                     } else if let Some(next_run) =
                         task.period.and_then(|period| run_at.checked_add(period))
@@ -970,11 +1100,12 @@ impl TestFoliaScheduler {
                 self.owners.remove(&id);
                 self.running.remove(&id);
                 let plugin = task.plugin;
+                let generation = task.generation;
                 if let TickTaskTarget::Entity {
                     retired: Some(cb), ..
                 } = task.target
                 {
-                    self.store_retired(&plugin, cb);
+                    self.store_retired(&plugin, generation, cb);
                 }
             }
         }
@@ -985,6 +1116,9 @@ impl TestFoliaScheduler {
         let count = self.retire_entity(entity);
         let retired = std::mem::take(&mut self.pending_retired);
         for entry in retired {
+            if !self.generation_valid(&entry.plugin, entry.generation) {
+                continue;
+            }
             let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(ctx)));
         }
         count
@@ -996,6 +1130,7 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Global,
             1,
             None,
@@ -1013,6 +1148,7 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Global,
             delay,
             None,
@@ -1032,6 +1168,7 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Global,
             delay,
             Some(period),
@@ -1055,6 +1192,7 @@ impl RegionScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Region {
                 _world: world,
                 _chunk: chunk,
@@ -1077,6 +1215,7 @@ impl RegionScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Region {
                 _world: world,
                 _chunk: chunk,
@@ -1101,6 +1240,7 @@ impl RegionScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Region {
                 _world: world,
                 _chunk: chunk,
@@ -1127,6 +1267,7 @@ impl EntityScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Entity { entity, retired },
             1,
             None,
@@ -1146,6 +1287,7 @@ impl EntityScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Entity { entity, retired },
             delay,
             None,
@@ -1167,6 +1309,7 @@ impl EntityScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
+            owner.generation(),
             TickTaskTarget::Entity { entity, retired },
             delay,
             Some(period),
@@ -1184,6 +1327,7 @@ impl AsyncScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_async_task(
             owner.plugin(),
+            owner.generation(),
             Duration::ZERO,
             None,
             AsyncTaskCallback::Once(task),
@@ -1197,7 +1341,13 @@ impl AsyncScheduler for TestFoliaScheduler {
         task: AsyncOnceTask,
     ) -> SdkResult<FoliaTaskId> {
         self.ensure_owner(owner)?;
-        self.schedule_async_task(owner.plugin(), delay, None, AsyncTaskCallback::Once(task))
+        self.schedule_async_task(
+            owner.plugin(),
+            owner.generation(),
+            delay,
+            None,
+            AsyncTaskCallback::Once(task),
+        )
     }
 
     fn run_at_fixed_rate(
@@ -1211,6 +1361,7 @@ impl AsyncScheduler for TestFoliaScheduler {
         self.ensure_owner(owner)?;
         self.schedule_async_task(
             owner.plugin(),
+            owner.generation(),
             delay,
             Some(period),
             AsyncTaskCallback::Repeating(task),
@@ -2012,6 +2163,191 @@ mod tests {
         // One repeating async task plus the one queued submission it owns.
         assert_eq!(sched.cancel_all_for_plugin("repeat"), 2);
         assert!(sched.folia_handle().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn tick_budget_defers_due_and_submitted_tasks_per_plugin_until_next_tick() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        sched.set_tick_budget(TickBudget::new(
+            Duration::from_micros(500),
+            Duration::from_millis(1),
+        ));
+        let hot = FoliaOwner::new("hot");
+        let cool = FoliaOwner::new("cool");
+
+        let hot_hits = Arc::new(AtomicU32::new(0));
+        let hot_second_hits = Arc::new(AtomicU32::new(0));
+        let cool_hits = Arc::new(AtomicU32::new(0));
+        let hot_submitted = Arc::new(AtomicU32::new(0));
+        let cool_submitted = Arc::new(AtomicU32::new(0));
+
+        let h = Arc::clone(&hot_hits);
+        GlobalRegionScheduler::run_delayed(
+            &mut sched,
+            &hot,
+            1,
+            Box::new(move |_| {
+                std::thread::sleep(Duration::from_millis(3));
+                h.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        let h = Arc::clone(&hot_second_hits);
+        let hot_second = GlobalRegionScheduler::run_delayed(
+            &mut sched,
+            &hot,
+            1,
+            Box::new(move |_| {
+                h.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        let c = Arc::clone(&cool_hits);
+        GlobalRegionScheduler::run_delayed(
+            &mut sched,
+            &cool,
+            1,
+            Box::new(move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+
+        let h = Arc::clone(&hot_submitted);
+        sched
+            .folia_handle()
+            .owned_by("hot")
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    h.fetch_add(1, Ordering::SeqCst);
+                }),
+            )?;
+        let c = Arc::clone(&cool_submitted);
+        sched
+            .folia_handle()
+            .owned_by("cool")
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }),
+            )?;
+
+        sched.tick_with(&mut host);
+        assert_eq!(hot_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_second_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(cool_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_submitted.load(Ordering::SeqCst), 0);
+        assert_eq!(cool_submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(sched.folia_handle().pending_len(), 1);
+        assert!(sched.is_over_budget("hot"));
+        assert!(!sched.is_over_budget("cool"));
+        assert!(sched.task_state(hot_second).is_some());
+
+        let telemetry = sched.tick_budget_telemetry("hot");
+        assert_eq!(telemetry.hard_overruns, 1);
+        assert_eq!(telemetry.soft_overruns, 1);
+        assert_eq!(telemetry.skipped_tasks, 2);
+        assert!(telemetry.max_tick_nanos >= Duration::from_millis(1).as_nanos() as u64);
+
+        assert!(matches!(
+            GlobalRegionScheduler::run(&mut sched, &hot, Box::new(|_| {})),
+            Err(SdkError::Schedule(ScheduleError::TickBudgetExceeded))
+        ));
+
+        sched.tick_with(&mut host);
+        assert_eq!(hot_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_second_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(sched.folia_handle().pending_len(), 0);
+        assert!(sched.task_state(hot_second).is_none());
+        assert!(!sched.is_over_budget("hot"));
+        GlobalRegionScheduler::run(&mut sched, &hot, Box::new(|_| {}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_all_revokes_generation_and_no_old_task_runs() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let old = FoliaOwner::new("alpha");
+        let runs = Arc::new(AtomicU32::new(0));
+
+        let r = Arc::clone(&runs);
+        let tick_id = GlobalRegionScheduler::run(
+            &mut sched,
+            &old,
+            Box::new(move |_| {
+                r.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        let r = Arc::clone(&runs);
+        let async_id = AsyncScheduler::run_now(
+            &mut sched,
+            &old,
+            Box::new(move |_| {
+                r.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+
+        assert_eq!(sched.cancel_all_for_plugin("alpha"), 2);
+        assert_eq!(sched.cancel_all_for_plugin("alpha"), 0);
+        assert_eq!(
+            GlobalRegionScheduler::cancel(&mut sched, &old, tick_id),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        );
+        assert_eq!(
+            AsyncScheduler::cancel(&mut sched, &old, async_id),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        );
+        assert!(matches!(
+            GlobalRegionScheduler::run(&mut sched, &old, Box::new(|_| {})),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+
+        sched.advance_with(3, &mut host);
+        sched.advance_async(Duration::from_millis(10));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let fresh = FoliaOwner::new("alpha");
+        let fresh_runs = Arc::new(AtomicU32::new(0));
+        let r = Arc::clone(&fresh_runs);
+        GlobalRegionScheduler::run(
+            &mut sched,
+            &fresh,
+            Box::new(move |_| {
+                r.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        sched.advance_with(1, &mut host);
+        assert_eq!(fresh_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_all_drops_pending_retired_callbacks_by_generation() -> SdkResult<()> {
+        let mut sched = TestFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let old = FoliaOwner::new("alpha");
+        let entity = EntityId::new(99);
+        let retired_runs = Arc::new(AtomicU32::new(0));
+
+        let r = Arc::clone(&retired_runs);
+        EntityScheduler::run_delayed(
+            &mut sched,
+            &old,
+            entity,
+            5,
+            Box::new(|_| {}),
+            Some(Box::new(move |_| {
+                r.fetch_add(1, Ordering::SeqCst);
+            })),
+        )?;
+        assert_eq!(sched.retire_entity(entity), 1);
+        assert_eq!(sched.cancel_all_for_plugin("alpha"), 1);
+        sched.advance_with(3, &mut host);
+        assert_eq!(retired_runs.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }

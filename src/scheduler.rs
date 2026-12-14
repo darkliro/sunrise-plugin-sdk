@@ -1,8 +1,127 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::plugin::owner_generation_ceiling;
+
+/// Soft and hard wall-time budgets for one plugin's work inside a single tick.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TickBudget {
+    soft: Duration,
+    hard: Duration,
+}
+
+impl TickBudget {
+    pub const DEFAULT_SOFT: Duration = Duration::from_millis(2);
+    pub const DEFAULT_HARD: Duration = Duration::from_millis(5);
+
+    pub const fn new(soft: Duration, hard: Duration) -> Self {
+        Self { soft, hard }
+    }
+
+    pub const fn soft(&self) -> Duration {
+        self.soft
+    }
+
+    pub const fn hard(&self) -> Duration {
+        self.hard
+    }
+}
+
+impl Default for TickBudget {
+    fn default() -> Self {
+        Self {
+            soft: Self::DEFAULT_SOFT,
+            hard: Self::DEFAULT_HARD,
+        }
+    }
+}
+
+/// Cumulative tick-budget counters observed for one plugin.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TickBudgetTelemetry {
+    pub soft_overruns: u64,
+    pub hard_overruns: u64,
+    pub skipped_tasks: u64,
+    pub max_tick_nanos: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct BudgetTracker {
+    budget: TickBudget,
+    spent: BTreeMap<String, Duration>,
+    soft_hit: BTreeSet<String>,
+    over_budget: BTreeSet<String>,
+    telemetry: BTreeMap<String, TickBudgetTelemetry>,
+}
+
+impl BudgetTracker {
+    pub(crate) fn new(budget: TickBudget) -> Self {
+        Self {
+            budget,
+            spent: BTreeMap::new(),
+            soft_hit: BTreeSet::new(),
+            over_budget: BTreeSet::new(),
+            telemetry: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn begin_tick(&mut self) {
+        self.spent.clear();
+        self.soft_hit.clear();
+        self.over_budget.clear();
+    }
+
+    pub(crate) fn is_over_budget(&self, plugin: &str) -> bool {
+        self.over_budget.contains(plugin)
+    }
+
+    pub(crate) fn record_run(&mut self, plugin: &str, elapsed: Duration) {
+        let total = {
+            let spent = self
+                .spent
+                .entry(plugin.to_owned())
+                .or_insert(Duration::ZERO);
+            *spent = spent.saturating_add(elapsed);
+            *spent
+        };
+        let hit_soft =
+            total >= self.budget.soft && self.soft_hit.insert(plugin.to_owned());
+        let hit_hard =
+            total >= self.budget.hard && self.over_budget.insert(plugin.to_owned());
+        let nanos = u64::try_from(total.as_nanos()).unwrap_or(u64::MAX);
+        let telemetry = self.telemetry.entry(plugin.to_owned()).or_default();
+        if nanos > telemetry.max_tick_nanos {
+            telemetry.max_tick_nanos = nanos;
+        }
+        if hit_soft {
+            telemetry.soft_overruns = telemetry.soft_overruns.saturating_add(1);
+        }
+        if hit_hard {
+            telemetry.hard_overruns = telemetry.hard_overruns.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn record_skip(&mut self, plugin: &str) {
+        let telemetry = self.telemetry.entry(plugin.to_owned()).or_default();
+        telemetry.skipped_tasks = telemetry.skipped_tasks.saturating_add(1);
+    }
+
+    pub(crate) fn budget(&self) -> TickBudget {
+        self.budget
+    }
+
+    pub(crate) fn set_budget(&mut self, budget: TickBudget) {
+        self.budget = budget;
+    }
+
+    pub(crate) fn telemetry(&self, plugin: &str) -> TickBudgetTelemetry {
+        self.telemetry.get(plugin).copied().unwrap_or_default()
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -130,6 +249,7 @@ pub trait Scheduler {
 
 struct ScheduledTask {
     plugin: String,
+    generation: u64,
     next_run_tick: u64,
     period: Option<u64>,
     callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
@@ -140,6 +260,7 @@ pub struct TestScheduler {
     next_id: u64,
     tasks: BTreeMap<TaskId, ScheduledTask>,
     revoked_before: BTreeMap<String, u64>,
+    budget: BudgetTracker,
 }
 
 impl Default for TestScheduler {
@@ -155,18 +276,38 @@ impl TestScheduler {
             next_id: 1,
             tasks: BTreeMap::new(),
             revoked_before: BTreeMap::new(),
+            budget: BudgetTracker::new(TickBudget::default()),
         }
     }
 
-    fn ensure_owner(&self, owner: &SchedulerOwner) -> SdkResult<()> {
-        if self
+    fn generation_valid(&self, plugin: &str, generation: u64) -> bool {
+        !self
             .revoked_before
-            .get(owner.plugin())
-            .is_some_and(|cutoff| owner.generation() <= *cutoff)
-        {
+            .get(plugin)
+            .is_some_and(|cutoff| generation <= *cutoff)
+    }
+
+    fn ensure_owner(&self, owner: &SchedulerOwner) -> SdkResult<()> {
+        if !self.generation_valid(owner.plugin(), owner.generation()) {
             return Err(SdkError::Schedule(ScheduleError::OwnerRevoked));
         }
         Ok(())
+    }
+
+    pub fn set_tick_budget(&mut self, budget: TickBudget) {
+        self.budget.set_budget(budget);
+    }
+
+    pub fn tick_budget(&self) -> TickBudget {
+        self.budget.budget()
+    }
+
+    pub fn tick_budget_telemetry(&self, plugin: &str) -> TickBudgetTelemetry {
+        self.budget.telemetry(plugin)
+    }
+
+    pub fn is_over_budget(&self, plugin: &str) -> bool {
+        self.budget.is_over_budget(plugin)
     }
 
     pub fn tick(&mut self) {
@@ -177,6 +318,7 @@ impl TestScheduler {
     pub fn tick_at(&mut self, now: u64) -> usize {
         if now > self.current_tick {
             self.current_tick = now;
+            self.budget.begin_tick();
         }
         let now = self.current_tick;
 
@@ -191,9 +333,19 @@ impl TestScheduler {
             let Some(mut task) = self.tasks.remove(&id) else {
                 continue;
             };
+            if !self.generation_valid(&task.plugin, task.generation) {
+                continue;
+            }
+            if self.budget.is_over_budget(&task.plugin) {
+                self.budget.record_skip(&task.plugin);
+                self.tasks.insert(id, task);
+                continue;
+            }
 
+            let started = Instant::now();
             let mut handle = TaskHandle::new(id);
             (task.callback)(&mut handle);
+            self.budget.record_run(&task.plugin, started.elapsed());
             ran += 1;
 
             // A handle can only cancel inside its own plugin: `TaskId` is a guessable counter,
@@ -210,6 +362,7 @@ impl TestScheduler {
 
             if !handle.is_self_cancelled()
                 && let Some(period) = task.period
+                && self.generation_valid(&task.plugin, task.generation)
             {
                 task.next_run_tick = now.saturating_add(period);
                 self.tasks.insert(id, task);
@@ -248,6 +401,9 @@ impl Scheduler for TestScheduler {
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
         self.ensure_owner(owner)?;
+        if self.budget.is_over_budget(owner.plugin()) {
+            return Err(SdkError::Schedule(ScheduleError::TickBudgetExceeded));
+        }
         let (next_run_tick, period) = match schedule {
             TaskSchedule::Immediate => (self.current_tick, None),
             TaskSchedule::Delayed(delay) => (self.current_tick.saturating_add(delay), None),
@@ -268,6 +424,7 @@ impl Scheduler for TestScheduler {
             id,
             ScheduledTask {
                 plugin: owner.plugin().to_owned(),
+                generation: owner.generation(),
                 next_run_tick,
                 period,
                 callback,
@@ -689,5 +846,122 @@ mod tests {
         // The real owner still can.
         assert_eq!(sched.cancel(&alpha, victim), Ok(()));
         assert!(!sched.is_scheduled(victim));
+    }
+
+    #[test]
+    fn tick_budget_skips_only_the_over_budget_plugins_remaining_tasks() -> SdkResult<()> {
+        let mut sched = TestScheduler::new();
+        sched.set_tick_budget(TickBudget::new(
+            Duration::from_micros(500),
+            Duration::from_millis(1),
+        ));
+        let hot = SchedulerOwner::new("hot");
+        let cool = SchedulerOwner::new("cool");
+        let run_log = Arc::new(Mutex::new(Vec::new()));
+
+        let log = Arc::clone(&run_log);
+        sched.schedule_without_server(
+            &hot,
+            TaskSchedule::Immediate,
+            Box::new(move |_| {
+                std::thread::sleep(Duration::from_millis(3));
+                push_log(&log, "hot-1");
+            }),
+        )?;
+        let log = Arc::clone(&run_log);
+        let hot_second = sched.schedule_without_server(
+            &hot,
+            TaskSchedule::Immediate,
+            Box::new(move |_| push_log(&log, "hot-2")),
+        )?;
+        let log = Arc::clone(&run_log);
+        sched.schedule_without_server(
+            &cool,
+            TaskSchedule::Immediate,
+            Box::new(move |_| push_log(&log, "cool-1")),
+        )?;
+
+        assert_eq!(sched.tick_at(1), 2);
+        assert_eq!(read_log(&run_log), vec!["hot-1", "cool-1"]);
+        assert!(sched.is_scheduled(hot_second));
+        assert!(sched.is_over_budget("hot"));
+        assert!(!sched.is_over_budget("cool"));
+
+        let telemetry = sched.tick_budget_telemetry("hot");
+        assert_eq!(telemetry.hard_overruns, 1);
+        assert_eq!(telemetry.soft_overruns, 1);
+        assert_eq!(telemetry.skipped_tasks, 1);
+        assert!(telemetry.max_tick_nanos >= Duration::from_millis(1).as_nanos() as u64);
+
+        assert!(matches!(
+            sched.schedule_without_server(&hot, TaskSchedule::Immediate, Box::new(|_| {})),
+            Err(SdkError::Schedule(ScheduleError::TickBudgetExceeded))
+        ));
+        assert!(
+            sched
+                .schedule_without_server(&cool, TaskSchedule::Immediate, Box::new(|_| {}))
+                .is_ok()
+        );
+
+        assert_eq!(sched.tick_at(2), 2);
+        assert_eq!(read_log(&run_log), vec!["hot-1", "cool-1", "hot-2"]);
+        assert!(!sched.is_scheduled(hot_second));
+        assert!(!sched.is_over_budget("hot"));
+        assert!(
+            sched
+                .schedule_without_server(&hot, TaskSchedule::Immediate, Box::new(|_| {}))
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_plugin_tasks_revokes_generation_and_no_old_task_runs() -> SdkResult<()> {
+        let mut sched = TestScheduler::new();
+        let old = SchedulerOwner::new("alpha");
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = Arc::clone(&runs);
+        let old_id = sched.schedule_without_server(
+            &old,
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 1,
+            },
+            Box::new(move |_| {
+                if let Ok(mut count) = r.lock() {
+                    *count += 1;
+                }
+            }),
+        )?;
+        assert_eq!(sched.cancel_plugin_tasks("alpha"), 1);
+        assert!(!sched.is_scheduled(old_id));
+        assert_eq!(sched.cancel_plugin_tasks("alpha"), 0);
+        assert_eq!(
+            sched.cancel(&old, old_id),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        );
+        assert!(matches!(
+            sched.schedule_without_server(&old, TaskSchedule::Immediate, Box::new(|_| {})),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        sched.advance(3);
+        assert_eq!(runs.lock().map(|c| *c).unwrap_or(99), 0);
+
+        let fresh = SchedulerOwner::new("alpha");
+        let fresh_runs = Arc::new(Mutex::new(0u32));
+        let r = Arc::clone(&fresh_runs);
+        sched.schedule_without_server(
+            &fresh,
+            TaskSchedule::Immediate,
+            Box::new(move |_| {
+                if let Ok(mut count) = r.lock() {
+                    *count += 1;
+                }
+            }),
+        )?;
+        sched.advance(1);
+        assert_eq!(fresh_runs.lock().map(|c| *c).unwrap_or(99), 1);
+        assert_eq!(runs.lock().map(|c| *c).unwrap_or(99), 0);
+        Ok(())
     }
 }
