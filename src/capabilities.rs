@@ -979,6 +979,8 @@ mod tests {
 
 #[cfg(test)]
 mod wave0_contracts {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use std::path::Path;
 
     use super::BatchHost;

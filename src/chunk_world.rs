@@ -1268,10 +1268,12 @@ mod tests {
 
     #[test]
     fn ticket_quotas_enforce_per_plugin_then_global_caps() -> SdkResult<()> {
-        let mut config = ChunkWorldConfig::default();
-        config.max_tickets_per_plugin = 2;
-        config.global_ticket_cap = 3;
-        config.max_loaded_chunks_per_world = 16;
+        let config = ChunkWorldConfig {
+            max_tickets_per_plugin: 2,
+            global_ticket_cap: 3,
+            max_loaded_chunks_per_world: 16,
+            ..ChunkWorldConfig::default()
+        };
         let mut engine = ChunkWorldEngine::with_config(config);
         let alpha = token("alpha");
         let alpha_fresh_generation = token("alpha");
@@ -1347,8 +1349,10 @@ mod tests {
 
     #[test]
     fn pregen_enforces_hard_tick_budget_and_completes() -> SdkResult<()> {
-        let mut config = ChunkWorldConfig::default();
-        config.chunk_gen_tick_budget = 3;
+        let config = ChunkWorldConfig {
+            chunk_gen_tick_budget: 3,
+            ..ChunkWorldConfig::default()
+        };
         let mut engine = ChunkWorldEngine::with_config(config);
         let owner = token("chunky");
         let overworld = world("overworld");
@@ -1398,9 +1402,11 @@ mod tests {
 
     #[test]
     fn pregen_player_loads_strictly_preempt_and_generate_loaded_chunks() -> SdkResult<()> {
-        let mut config = ChunkWorldConfig::default();
-        config.chunk_gen_tick_budget = 2;
-        config.max_loaded_chunks_per_world = 4;
+        let config = ChunkWorldConfig {
+            chunk_gen_tick_budget: 2,
+            max_loaded_chunks_per_world: 4,
+            ..ChunkWorldConfig::default()
+        };
         let mut engine = ChunkWorldEngine::with_config(config);
         let owner = token("chunky");
         let overworld = world("overworld");
@@ -1438,9 +1444,11 @@ mod tests {
 
     #[test]
     fn pregen_queue_is_bounded_and_jobs_are_owner_bound_and_cancellable() -> SdkResult<()> {
-        let mut config = ChunkWorldConfig::default();
-        config.max_queued_pregen_jobs = 2;
-        config.chunk_gen_tick_budget = 1;
+        let config = ChunkWorldConfig {
+            max_queued_pregen_jobs: 2,
+            chunk_gen_tick_budget: 1,
+            ..ChunkWorldConfig::default()
+        };
         let mut engine = ChunkWorldEngine::with_config(config);
         let owner = token("chunky");
         let other = token("other");
@@ -1509,10 +1517,12 @@ mod tests {
 
     #[test]
     fn loaded_chunk_cap_evicts_unpinned_and_stalls_pregen() -> SdkResult<()> {
-        let mut config = ChunkWorldConfig::default();
-        config.max_loaded_chunks_per_world = 2;
-        config.chunk_gen_tick_budget = 8;
-        config.max_tickets_per_plugin = 8;
+        let config = ChunkWorldConfig {
+            max_loaded_chunks_per_world: 2,
+            chunk_gen_tick_budget: 8,
+            max_tickets_per_plugin: 8,
+            ..ChunkWorldConfig::default()
+        };
         let mut engine = ChunkWorldEngine::with_config(config);
         let owner = token("chunky");
         let overworld = world("overworld");

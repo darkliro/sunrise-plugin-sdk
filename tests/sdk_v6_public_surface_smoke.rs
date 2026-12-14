@@ -131,7 +131,7 @@ fn prelude_exposes_legacy_and_6_0_surface() -> SdkResult<()> {
         Box::new(|_handle| {}),
     )?;
     let _ = scheduler_id;
-    assert!(ctx.capabilities().is_empty());
+    assert_eq!(ctx.capabilities(), vec!["chunk_world"]);
     let batch_owner = ctx.batch_owner();
     assert_eq!(batch_owner.plugin_name(), "smoke");
     #[allow(clippy::drop_non_drop)]
@@ -440,7 +440,7 @@ fn batch_surface_round_trips_through_the_reference_host() -> SdkResult<()> {
     let mut mock_world = MockWorld::new(world_id.clone());
     mock_world.load_chunk(ChunkPos::new(0, 0));
     host.host_mut().server_mut().add_world(mock_world);
-    assert_eq!(capabilities(&mut host), vec!["batch"]);
+    assert_eq!(capabilities(&mut host), vec!["batch", "chunk_world"]);
     assert!(!host.event_bus().has_batch_listeners());
 
     let mut options = BatchOptions::default();
@@ -510,6 +510,7 @@ fn batch_surface_round_trips_through_the_reference_host() -> SdkResult<()> {
     let seen = Arc::clone(&deliveries);
     let mut ctx = host.host_mut().plugin_context("smoke");
     let event_owner = ctx.event_owner();
+    let fresh_owner = ctx.batch_owner();
     ctx.server().event_bus().subscribe_block_changes(
         event_owner,
         region.clone(),
@@ -532,9 +533,9 @@ fn batch_surface_round_trips_through_the_reference_host() -> SdkResult<()> {
 
     let mut veto_options = BatchOptions::default();
     veto_options.per_block_veto = true;
-    let mut handle = host.open_batch(&owner_clone, region.clone(), veto_options)?;
+    let mut handle = host.open_batch(&fresh_owner, region.clone(), veto_options)?;
     handle.set_block(BlockPos::new(2, 64, 0), stone.clone())?;
-    let report = host.flush_batch(&owner_clone, handle)?;
+    let report = host.flush_batch(&fresh_owner, handle)?;
     assert_eq!(report.applied, 1);
     assert_eq!(deliveries.lock().map(|guard| guard.len()).unwrap_or(0), 1);
 
@@ -548,10 +549,10 @@ fn batch_surface_round_trips_through_the_reference_host() -> SdkResult<()> {
         BlockPos::new(10, 64, 10),
         BlockPos::new(10, 64, 10),
     )?;
-    let empty = batch_host.open_batch(&owner, region2.clone(), BatchOptions::default())?;
-    let report = batch_host.flush_batch(&owner, empty)?;
+    let empty = batch_host.open_batch(&fresh_owner, region2.clone(), BatchOptions::default())?;
+    let report = batch_host.flush_batch(&fresh_owner, empty)?;
     assert_eq!(report.applied, 0);
-    assert_eq!(batch_host.revoke_batches(&owner), 0);
+    assert_eq!(batch_host.revoke_batches(&fresh_owner), 0);
 
     Ok(())
 }

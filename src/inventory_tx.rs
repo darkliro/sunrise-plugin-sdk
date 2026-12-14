@@ -406,8 +406,10 @@ impl InventoryTxEngine {
                     };
                     target = next;
                 }
-                if !primary_inventory.contains_key(&target) {
-                    primary_inventory.insert(target, item);
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    primary_inventory.entry(target)
+                {
+                    slot.insert(item);
                 }
             }
         }
@@ -931,6 +933,8 @@ impl InventoryTxHost for InventoryTxEngine {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex};
@@ -1202,10 +1206,10 @@ mod tests {
         let owner = InventoryTxOwner::with_generation("shop", next_owner_generation());
         let from = player_slot(1, 0);
         let to = player_slot(2, 0);
-        host.put(from.clone(), 5);
+        host.put(from, 5);
         let mut tx = host.begin_transaction(&owner).expect("begin");
-        tx.reserve(&[from.clone(), to.clone()]).expect("reserve");
-        tx.transfer(from.clone(), to.clone(), 3).expect("stage");
+        tx.reserve(&[from, to]).expect("reserve");
+        tx.transfer(from, to, 3).expect("stage");
         host.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1222,10 +1226,10 @@ mod tests {
         let owner = InventoryTxOwner::with_generation("shop", next_owner_generation());
         let from = player_slot(1, 0);
         let to = player_slot(2, 0);
-        host.put(from.clone(), 4);
+        host.put(from, 4);
         let mut tx = host.begin_transaction(&owner).expect("begin");
-        tx.reserve(&[from.clone(), to.clone()]).expect("reserve");
-        tx.transfer(from.clone(), to.clone(), 2).expect("stage");
+        tx.reserve(&[from, to]).expect("reserve");
+        tx.transfer(from, to, 2).expect("stage");
 
         let shared = Arc::clone(&host.state);
         let revoker = std::thread::spawn(move || {
@@ -1249,10 +1253,10 @@ mod tests {
         let alice = PlayerId::new(1);
         let from = InventorySlot::new(InventoryRef::Player(alice), 0);
         let to = player_slot(2, 0);
-        host.put(from.clone(), 6);
+        host.put(from, 6);
         let mut tx = host.begin_transaction(&owner).expect("begin");
-        tx.reserve(&[from.clone(), to.clone()]).expect("reserve");
-        tx.transfer(from.clone(), to.clone(), 6).expect("stage");
+        tx.reserve(&[from, to]).expect("reserve");
+        tx.transfer(from, to, 6).expect("stage");
         host.on_player_disconnect(alice);
         assert_eq!(tx.commit(), Err(TxError::StaleInventory));
         assert_eq!(host.amount(&from), 6);
@@ -1277,7 +1281,7 @@ mod tests {
 
     fn engine_item(name: &str, amount: u8) -> ItemStack {
         let material = crate::item::MaterialId::minecraft(name)
-            .unwrap_or_else(|_| crate::item::MaterialId::IRON_INGOT);
+            .unwrap_or(crate::item::MaterialId::IRON_INGOT);
         ItemStack::new(material, amount).unwrap_or_else(|_| {
             ItemStack::new(crate::item::MaterialId::IRON_INGOT, 1)
                 .unwrap_or_else(|_| unreachable!())
@@ -1644,9 +1648,7 @@ mod tests {
         let world = WorldUuid::new(99);
         let chest = InventoryRef::Container(world, BlockPos::new(0, 64, 0));
         let mut inventory = crate::inventory::Inventory::new(crate::inventory::InventoryKind::Chest(1));
-        inventory
-            .set(0, Some(engine_item("bread", 3)))
-            .unwrap_or_else(|_| ());
+        let _ = inventory.set(0, Some(engine_item("bread", 3)));
         engine.load_inventory(chest, &inventory);
         assert_eq!(
             engine

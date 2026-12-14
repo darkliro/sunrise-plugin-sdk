@@ -574,10 +574,10 @@ impl FeedbackSink for LiveServerHost {
     }
 
     fn show_boss_bar(&mut self, player: PlayerId, bar: &BossBar) {
-        if let Some(display) = self.display_host() {
-            if display.show_boss_bar(player, bar).is_ok() {
-                return;
-            }
+        if let Some(display) = self.display_host()
+            && display.show_boss_bar(player, bar).is_ok()
+        {
+            return;
         }
         self.feedback.show_boss_bar(player, bar);
     }

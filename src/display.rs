@@ -165,7 +165,7 @@ pub enum DisplayPacket {
         player: PlayerId,
     },
     Team {
-        team: TeamSpec,
+        team: Box<TeamSpec>,
     },
     RemoveTeam {
         name: String,
@@ -410,10 +410,10 @@ impl DisplayEngine {
         match key {
             DirtyKey::Sidebar(player) => {
                 let Some(handle) = self.active_sidebar.get(player) else {
-                    return self.rendered_sidebars.get(player).is_none();
+                    return !self.rendered_sidebars.contains_key(player);
                 };
                 let Some(entry) = self.sidebars.get(handle) else {
-                    return self.rendered_sidebars.get(player).is_none();
+                    return !self.rendered_sidebars.contains_key(player);
                 };
                 self.rendered_sidebars
                     .get(player)
@@ -423,15 +423,15 @@ impl DisplayEngine {
             }
             DirtyKey::Team(name) => match self.teams.get(name) {
                 Some(entry) => self.rendered_teams.get(name) == Some(&entry.spec),
-                None => self.rendered_teams.get(name).is_none(),
+                None => !self.rendered_teams.contains_key(name),
             },
             DirtyKey::BossBar(handle) => match self.boss_bars.get(handle) {
                 Some(entry) => self.rendered_boss_bars.get(handle) == Some(&entry.bar),
-                None => self.rendered_boss_bars.get(handle).is_none(),
+                None => !self.rendered_boss_bars.contains_key(handle),
             },
             DirtyKey::Shim(player) => match self.player_bars.get(player) {
                 Some(bar) => self.rendered_player_bars.get(player) == Some(bar),
-                None => self.rendered_player_bars.get(player).is_none(),
+                None => !self.rendered_player_bars.contains_key(player),
             },
         }
     }
@@ -468,7 +468,7 @@ impl DisplayEngine {
                     return true;
                 };
                 DisplayPacket::Team {
-                    team: entry.spec.clone(),
+                    team: Box::new(entry.spec.clone()),
                 }
             }
             DirtyKey::BossBar(handle) => {
@@ -916,8 +916,10 @@ mod tests {
 
     #[test]
     fn sidebar_line_cap_is_enforced() -> SdkResult<()> {
-        let mut budget = PacketBudget::default();
-        budget.max_sidebar_lines = 2;
+        let budget = PacketBudget {
+            max_sidebar_lines: 2,
+            ..PacketBudget::default()
+        };
         let mut engine = DisplayEngine::with_budget(budget);
         let owner = DisplayOwner::new("board");
         let lines = [text("one"), text("two"), text("three")];
@@ -936,9 +938,11 @@ mod tests {
 
     #[test]
     fn team_caps_are_enforced() -> SdkResult<()> {
-        let mut budget = PacketBudget::default();
-        budget.max_teams = 2;
-        budget.max_teams_entries = 3;
+        let budget = PacketBudget {
+            max_teams: 2,
+            max_teams_entries: 3,
+            ..PacketBudget::default()
+        };
         let mut engine = DisplayEngine::with_budget(budget);
         let owner = DisplayOwner::new("teams");
         engine.set_team(&owner, TeamSpec::new("alpha"))?;
@@ -995,8 +999,10 @@ mod tests {
 
     #[test]
     fn coalesce_ticks_zero_emits_updates_immediately() -> SdkResult<()> {
-        let mut budget = PacketBudget::default();
-        budget.coalesce_ticks = 0;
+        let budget = PacketBudget {
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
         let mut engine = DisplayEngine::with_budget(budget);
         let owner = DisplayOwner::new("board");
         let handle = engine.set_sidebar(&owner, player(1), &text("t"), &[text("a")])?;
@@ -1008,9 +1014,11 @@ mod tests {
 
     #[test]
     fn bytes_per_second_cap_defers_then_refills() -> SdkResult<()> {
-        let mut budget = PacketBudget::default();
-        budget.bytes_per_second = 64;
-        budget.coalesce_ticks = 0;
+        let budget = PacketBudget {
+            bytes_per_second: 64,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
         let mut engine = DisplayEngine::with_budget(budget);
         let owner = DisplayOwner::new("board");
         let handle = engine.set_sidebar(&owner, player(1), &text("t"), &[text("a")])?;
