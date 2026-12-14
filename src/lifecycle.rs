@@ -29,6 +29,15 @@ impl fmt::Display for LogLevel {
     }
 }
 
+/// A host's log sink for plugin-facing lines, handed to plugins through `ServerContext::logger`
+/// (and through it, [`BootstrapContext::log`]).
+///
+/// Implementing this trait is where a host answers "where do a plugin's log lines go"; the SDK
+/// never prints plugin lines on its own. [`RecordingLogger`] satisfies the type but only keeps
+/// entries in memory, so a host that returns it leaves every ordinary `info` and `warn` line
+/// invisible to an operator. A production host backs this trait with the server console, the
+/// log file, or the platform logger. Contained handler-panic reports arrive on this same sink,
+/// so a silent sink hides those too.
 pub trait PluginLogger: Send + Sync {
     fn log(&self, level: LogLevel, plugin: &str, message: &str);
 
@@ -61,6 +70,16 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Test and diagnostic logger: it retains every line in memory and writes nowhere.
+///
+/// This is the default the reference host hands to plugins (see
+/// [`crate::live_host::LiveServerHost`]) because tests read the entries back with [`entries`]
+/// and [`take_entries`]. That default is deliberate and is not a production sink: an operator
+/// sees nothing that lands here. Use it to assert and to inspect; implement [`PluginLogger`]
+/// over the real server log for a production host.
+///
+/// [`entries`]: RecordingLogger::entries
+/// [`take_entries`]: RecordingLogger::take_entries
 #[derive(Debug, Default)]
 pub struct RecordingLogger {
     entries: Mutex<Vec<LogEntry>>,

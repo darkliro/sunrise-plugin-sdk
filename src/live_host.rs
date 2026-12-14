@@ -172,6 +172,24 @@ impl PluginRuntime {
     }
 }
 
+/// Reference in-process host: a [`MockServer`] behind the full host surface, plus a
+/// [`PluginRuntime`] and a recording [`RecordingFeedbackSink`].
+///
+/// # Logging is the embedder's obligation
+///
+/// The `MockServer` this host owns answers `ServerContext::logger` with a
+/// [`crate::lifecycle::RecordingLogger`]. That recorder is the **test and diagnostic default**:
+/// it keeps entries in memory so tests can read them back, and it writes them nowhere. A real
+/// host must supply its own [`PluginLogger`] - one that writes to the server console, the log
+/// file, or a platform logger - because otherwise a plugin's ordinary `info` and `warn` lines
+/// are invisible in production. Nothing in the SDK prints them on the host's behalf: the fault
+/// reporter's stderr fallback only covers level-event faults and a logger that panicked.
+///
+/// `MockServer` fixes its logger at construction and exposes it as `&RecordingLogger`, so this
+/// host has no setter to swap it. An embedder that wants operator-readable output implements
+/// `ServerContext::logger` over its own [`PluginLogger`] rather than forwarding
+/// `self.server().logger()`; that forwarding line is the only thing standing between the
+/// reference wiring and real logs.
 pub struct LiveServerHost {
     server: MockServer,
     feedback: RecordingFeedbackSink,
@@ -185,6 +203,11 @@ impl Default for LiveServerHost {
 }
 
 impl LiveServerHost {
+    /// Builds the reference host with in-memory defaults: a [`MockServer`] whose
+    /// [`crate::lifecycle::RecordingLogger`] is a test/diagnostic recorder rather than a
+    /// production log sink (see the type-level note), a [`RecordingFeedbackSink`], and a fresh
+    /// [`PluginRuntime`]. An embedder that needs operator-visible plugin logs must route
+    /// `ServerContext::logger` to its own [`PluginLogger`].
     pub fn new() -> Self {
         let runtime = PluginRuntime::new();
         let server = MockServer::with_folia_handle(
