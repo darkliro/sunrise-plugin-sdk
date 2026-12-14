@@ -9,6 +9,7 @@ use crate::spatial::Location;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ItemFlag {
     HideEnchants,
     HideAttributes,
@@ -45,6 +46,7 @@ pub struct BannerPattern {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BookGeneration {
     #[default]
     Original,
@@ -56,6 +58,7 @@ pub enum BookGeneration {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ItemMetaData {
     Damageable {
         damage: u32,

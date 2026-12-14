@@ -34,6 +34,7 @@ impl MessageSink for VecMessageSink {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum CommandActor {
     Console,
     Player {

@@ -26,6 +26,7 @@ macro_rules! impl_cancellable {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum RegainReason {
     Regen,
     Satiated,
@@ -40,6 +41,7 @@ pub enum RegainReason {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TargetReason {
     TargetDied,
     ClosestPlayer,
@@ -52,6 +54,7 @@ pub enum TargetReason {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum PotionEffectAction {
     Added,
     Changed,

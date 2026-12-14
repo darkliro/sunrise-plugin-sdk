@@ -1,17 +1,20 @@
 //! Event registration and dispatch.
 //!
-//! Dispatch has two fault semantics:
+//! Dispatch is fail-closed by construction. [`dispatch_event`] and [`dispatch_sub_event`] accept
+//! only [`Cancellable`] events and use the deny path: the first handler fault cancels the event,
+//! stops the remaining siblings, and returns [`SdkError::PluginError`] naming the plugin and
+//! subscription.
 //!
-//! * **Notification** — [`dispatch_event`], [`dispatch_sub_event`], and
-//!   [`dispatch_level_event`](crate::level::dispatch_level_event) catch a panicking handler,
-//!   report it through the panic-free fault reporter, and keep dispatching the remaining
-//!   siblings. They return `Ok(())`. The event keeps whatever the failed handler mutated before
-//!   it panicked, because a panicked handler cannot be rolled back. For a [`SubEvent`], if any
-//!   parent-phase handler faults, `apply_parent` is skipped so a half-mutated parent is never
-//!   copied into the child.
-//! * **Deny** — [`dispatch_event_deny_on_panic`] is for mutation paths. The first fault cancels
-//!   the event, stops the remaining siblings, and returns [`SdkError::PluginError`] naming the
-//!   plugin and subscription.
+//! Notification-only events that a host cannot cancel take the explicitly named observe path,
+//! [`dispatch_event_observe`] and [`dispatch_sub_event_observe`]. It catches a panicking handler,
+//! reports it through the panic-free fault reporter, and keeps dispatching the remaining
+//! siblings; it returns `Ok(())`. The event keeps whatever the failed handler mutated before it
+//! panicked, because a panicked handler cannot be rolled back. For a [`SubEvent`], if any
+//! parent-phase handler faults, `apply_parent` is skipped so a half-mutated parent is never
+//! copied into the child.
+//!
+//! [`dispatch_level_event`](crate::level::dispatch_level_event) is the level-scoped notification
+//! path and follows the observe semantics.
 //!
 //! Both paths also keep a bounded ring of the last faults on the bus, readable with
 //! [`EventBus::faults`]. Writing a record is part of the reporting path, so it never runs user
@@ -41,6 +44,7 @@ use crate::server::{MAX_DISPATCH_DEPTH, ServerContext};
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum EventPriority {
     Lowest = 0,
     Low = 1,
@@ -126,6 +130,7 @@ const FAULT_RING_CAPACITY: usize = 64;
 /// The two paths recover differently, so reports keep them apart: a notification fault is
 /// logged and its siblings still run, while a deny fault cancels the event and fails dispatch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FaultPath {
     /// Notification dispatch contained the fault and kept going.
     Notification,
@@ -701,12 +706,67 @@ impl Drop for DispatchGuard<'_> {
     }
 }
 
+/// Dispatches a cancellable event for mutation paths, denying on the first handler panic.
+///
+/// This is the default dispatch path: the [`Cancellable`] bound means a mutation event cannot be
+/// routed through the containment-only observe path by accident. A panic on a mutation path could
+/// leave a half-applied change, so the first fault cancels the event, stops the remaining
+/// siblings, and returns [`SdkError::PluginError`] naming the plugin and subscription. The depth
+/// guard drops on the early return, and the event stays cancelled so the host can reject the
+/// mutation.
+///
+/// A notification-only event that cannot be cancelled dispatches through
+/// [`dispatch_event_observe`]. Rust cannot express "does not implement `Cancellable`" without
+/// specialization, so the observe path is an explicit, distinctly named opt-in rather than a
+/// compiler-forbidden one.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::event::dispatch_event;
+/// use sunrise_plugin_sdk::server::ServerContext;
+///
+/// struct Ping;
+///
+/// fn publish(ctx: &mut dyn ServerContext, ping: &mut Ping) {
+///     let _ = dispatch_event(ctx, ping);
+/// }
+/// ```
+pub fn dispatch_event<E: Cancellable + 'static>(
+    ctx: &mut dyn ServerContext,
+    event: &mut E,
+) -> SdkResult<()> {
+    ctx.enter_dispatch()?;
+    let guard = DispatchGuard(ctx);
+    let Some(handlers) = guard.0.event_bus().snapshot(TypeId::of::<E>()) else {
+        return Ok(());
+    };
+    for handler in handlers {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(event, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            event.set_cancelled(true);
+            let fault = guard.0.event_bus().report_fault::<E>(
+                Some(guard.0.logger()),
+                &handler,
+                FaultPath::Deny,
+                &*payload,
+            );
+            return Err(denied_fault(&fault));
+        }
+    }
+    Ok(())
+}
+
 /// Dispatches a notification event, containing handler panics.
 ///
-/// Each handler runs inside its own `catch_unwind`; a fault is counted and reported through the
-/// panic-free path, then dispatch continues with the remaining siblings. The depth guard still
-/// drops normally, so a contained panic never leaks depth.
-pub fn dispatch_event<E: 'static>(ctx: &mut dyn ServerContext, event: &mut E) -> SdkResult<()> {
+/// Opt-in counterpart to [`dispatch_event`] for events that are not [`Cancellable`]. Each handler
+/// runs inside its own `catch_unwind`; a fault is counted and reported through the panic-free
+/// path, then dispatch continues with the remaining siblings. The depth guard still drops
+/// normally, so a contained panic never leaks depth.
+pub fn dispatch_event_observe<E: 'static>(
+    ctx: &mut dyn ServerContext,
+    event: &mut E,
+) -> SdkResult<()> {
     ctx.enter_dispatch()?;
     let guard = DispatchGuard(ctx);
     let Some(handlers) = guard.0.event_bus().snapshot(TypeId::of::<E>()) else {
@@ -728,12 +788,70 @@ pub fn dispatch_event<E: 'static>(ctx: &mut dyn ServerContext, event: &mut E) ->
     Ok(())
 }
 
+/// Dispatches a cancellable sub-event and its parent handlers, denying on the first handler panic.
+///
+/// Same fail-closed semantics as [`dispatch_event`]: a fault in the child phase or the parent
+/// phase cancels the event, stops the remaining handlers, and returns
+/// [`SdkError::PluginError`]. `apply_parent` is skipped when the parent phase faults, so a
+/// half-mutated parent is never copied into the child.
+///
+/// A notification-only sub-event dispatches through [`dispatch_sub_event_observe`].
+pub fn dispatch_sub_event<E: SubEvent + Cancellable>(
+    ctx: &mut dyn ServerContext,
+    event: &mut E,
+) -> SdkResult<()> {
+    ctx.enter_dispatch()?;
+    let guard = DispatchGuard(ctx);
+    let sub_handlers = guard
+        .0
+        .event_bus()
+        .snapshot(TypeId::of::<E>())
+        .unwrap_or_default();
+    for handler in sub_handlers {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(event, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            event.set_cancelled(true);
+            let fault = guard.0.event_bus().report_fault::<E>(
+                Some(guard.0.logger()),
+                &handler,
+                FaultPath::Deny,
+                &*payload,
+            );
+            return Err(denied_fault(&fault));
+        }
+    }
+    let Some(parent_handlers) = guard.0.event_bus().snapshot(TypeId::of::<E::Parent>()) else {
+        return Ok(());
+    };
+    let mut parent = event.to_parent();
+    for handler in parent_handlers {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (handler.handler)(&mut parent, &mut *guard.0);
+        }));
+        if let Err(payload) = outcome {
+            event.set_cancelled(true);
+            let fault = guard.0.event_bus().report_fault::<E::Parent>(
+                Some(guard.0.logger()),
+                &handler,
+                FaultPath::Deny,
+                &*payload,
+            );
+            return Err(denied_fault(&fault));
+        }
+    }
+    event.apply_parent(parent);
+    Ok(())
+}
+
 /// Dispatches a sub-event and its parent handlers, containing handler panics.
 ///
-/// The sub-event handlers follow [`dispatch_event`]. In the parent phase a fault still lets the
-/// remaining parent siblings run, but `apply_parent` is skipped entirely: the parent may be
+/// Opt-in counterpart to [`dispatch_sub_event`] for sub-events that are not [`Cancellable`]. The
+/// sub-event handlers follow [`dispatch_event_observe`]. In the parent phase a fault still lets
+/// the remaining parent siblings run, but `apply_parent` is skipped entirely: the parent may be
 /// half-mutated, and copying it into the child would launder that corruption.
-pub fn dispatch_sub_event<E: SubEvent>(
+pub fn dispatch_sub_event_observe<E: SubEvent>(
     ctx: &mut dyn ServerContext,
     event: &mut E,
 ) -> SdkResult<()> {
@@ -782,40 +900,11 @@ pub fn dispatch_sub_event<E: SubEvent>(
     Ok(())
 }
 
-/// Dispatches a cancellable event for mutation paths, denying on the first handler panic.
-///
-/// Semantics differ from [`dispatch_event`] on purpose: a panic on a mutation path could leave a
-/// half-applied change, so the first fault cancels the event, stops the remaining siblings, and
-/// returns [`SdkError::PluginError`] naming the plugin and subscription. The depth guard drops on
-/// the early return, and the event stays cancelled so the host can reject the mutation.
-pub fn dispatch_event_deny_on_panic<E: Cancellable + 'static>(
-    ctx: &mut dyn ServerContext,
-    event: &mut E,
-) -> SdkResult<()> {
-    ctx.enter_dispatch()?;
-    let guard = DispatchGuard(ctx);
-    let Some(handlers) = guard.0.event_bus().snapshot(TypeId::of::<E>()) else {
-        return Ok(());
-    };
-    for handler in handlers {
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            (handler.handler)(event, &mut *guard.0);
-        }));
-        if let Err(payload) = outcome {
-            event.set_cancelled(true);
-            let fault = guard.0.event_bus().report_fault::<E>(
-                Some(guard.0.logger()),
-                &handler,
-                FaultPath::Deny,
-                &*payload,
-            );
-            return Err(SdkError::PluginError(format!(
-                "handler for plugin '{}' (subscription {}) panicked while dispatching {}; event cancelled: {}",
-                fault.plugin, fault.subscription_id.0, fault.event_name, fault.message
-            )));
-        }
-    }
-    Ok(())
+fn denied_fault(fault: &FaultRecord) -> SdkError {
+    SdkError::PluginError(format!(
+        "handler for plugin '{}' (subscription {}) panicked while dispatching {}; event cancelled: {}",
+        fault.plugin, fault.subscription_id.0, fault.event_name, fault.message
+    ))
 }
 
 #[cfg(test)]
@@ -1008,7 +1097,7 @@ mod tests {
         );
 
         let mut first = PingEvent { hits: Vec::new() };
-        dispatch_event(&mut host, &mut first)?;
+        dispatch_event_observe(&mut host, &mut first)?;
         assert_eq!(first.hits, vec!["a2", "b1"]);
 
         assert_eq!(
@@ -1023,7 +1112,7 @@ mod tests {
         );
 
         let mut second = PingEvent { hits: Vec::new() };
-        dispatch_event(&mut host, &mut second)?;
+        dispatch_event_observe(&mut host, &mut second)?;
         assert_eq!(second.hits, vec!["b1"]);
         Ok(())
     }
@@ -1057,7 +1146,7 @@ mod tests {
                 .unsubscribe(EventOwner::new("rogue"), victim)
         );
         let mut event = PingEvent { hits: 0 };
-        dispatch_event(&mut host, &mut event)?;
+        dispatch_event_observe(&mut host, &mut event)?;
         assert_eq!(event.hits, 11);
         assert_eq!(host.event_bus().listener_count_for::<PingEvent>(), 2);
 
@@ -1114,7 +1203,7 @@ mod tests {
                     }
                     ctx.broadcast(&Component::text("from EventA"));
                     let mut inner = EventB;
-                    let _ = dispatch_event(ctx, &mut inner);
+                    let _ = dispatch_event_observe(ctx, &mut inner);
                 },
             );
         }
@@ -1156,7 +1245,7 @@ mod tests {
         }
 
         let mut outer = EventA;
-        dispatch_event(&mut host, &mut outer)?;
+        dispatch_event_observe(&mut host, &mut outer)?;
 
         let recorded = trace.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(
@@ -1185,12 +1274,12 @@ mod tests {
             EventPriority::Normal,
             |e: &mut LoopEvent, ctx| {
                 e.count += 1;
-                let _ = dispatch_event(ctx, e);
+                let _ = dispatch_event_observe(ctx, e);
             },
         );
 
         let mut event = LoopEvent { count: 0 };
-        let res = dispatch_event(&mut host, &mut event);
+        let res = dispatch_event_observe(&mut host, &mut event);
         assert!(res.is_ok());
         assert_eq!(event.count, MAX_DISPATCH_DEPTH);
         assert_eq!(host.dispatch_depth(), 0);
@@ -1248,7 +1337,7 @@ mod tests {
             cancelled: false,
             radius: 3.0,
         };
-        dispatch_sub_event(&mut host, &mut event)?;
+        dispatch_sub_event_observe(&mut host, &mut event)?;
 
         assert_eq!(event.damage, 20.0);
         assert!(event.cancelled);
@@ -1314,11 +1403,11 @@ mod tests {
                         EventPriority::Normal,
                         |e: &mut LoopEvent, ctx| {
                             e.count += 1;
-                            let _ = dispatch_event(ctx, e);
+                            let _ = dispatch_event_observe(ctx, e);
                         },
                     );
                     let mut event = LoopEvent { count: 0 };
-                    let res = dispatch_event(&mut host, &mut event);
+                    let res = dispatch_event_observe(&mut host, &mut event);
                     (res, event.count, host.dispatch_depth())
                 })
             })
@@ -1362,7 +1451,7 @@ mod tests {
                         },
                     );
                     let mut inner = Inner;
-                    let _ = dispatch_event(ctx, &mut inner);
+                    let _ = dispatch_event_observe(ctx, &mut inner);
                     if let Ok(mut log) = depths.lock() {
                         log.push(ctx.dispatch_depth());
                     }
@@ -1382,7 +1471,7 @@ mod tests {
             );
         }
 
-        dispatch_event(&mut host, &mut Outer)?;
+        dispatch_event_observe(&mut host, &mut Outer)?;
 
         let recorded = depths.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(recorded, vec![1, 2, 1]);
@@ -1390,7 +1479,7 @@ mod tests {
         assert_eq!(host.dispatch_depth(), 0);
         assert!(host.event_bus().is_armed(TypeId::of::<Outer>()));
 
-        dispatch_event(&mut host, &mut Outer)?;
+        dispatch_event_observe(&mut host, &mut Outer)?;
         assert_eq!(late_hits.load(Ordering::Relaxed), 1);
         assert_eq!(host.dispatch_depth(), 0);
         Ok(())
@@ -1431,7 +1520,7 @@ mod tests {
         );
 
         let mut event = PingEvent { hits: Vec::new() };
-        dispatch_event(&mut host, &mut event)?;
+        dispatch_event_observe(&mut host, &mut event)?;
 
         assert_eq!(event.hits, vec!["sibling"]);
         assert_eq!(host.dispatch_depth(), 0);
@@ -1472,7 +1561,7 @@ mod tests {
             cancelled: false,
             hits: Vec::new(),
         };
-        let result = dispatch_event_deny_on_panic(&mut host, &mut event);
+        let result = dispatch_event(&mut host, &mut event);
 
         match result {
             Err(SdkError::PluginError(message)) => {
@@ -1555,7 +1644,7 @@ mod tests {
             damage: 6.0,
             applied: 0,
         };
-        dispatch_sub_event(&mut host, &mut event)?;
+        dispatch_sub_event_observe(&mut host, &mut event)?;
 
         assert_eq!(event.damage, 6.0);
         assert_eq!(event.applied, 0);
@@ -1596,7 +1685,7 @@ mod tests {
             cancelled: false,
             hits: 0,
         };
-        dispatch_event(&mut host, &mut notification)?;
+        dispatch_event_observe(&mut host, &mut notification)?;
         assert_eq!(notification.hits, 1);
         assert_eq!(host.dispatch_depth(), 0);
 
@@ -1604,7 +1693,7 @@ mod tests {
             cancelled: false,
             hits: 0,
         };
-        assert!(dispatch_event_deny_on_panic(&mut host, &mut mutation).is_err());
+        assert!(dispatch_event(&mut host, &mut mutation).is_err());
         assert!(mutation.is_cancelled());
         assert_eq!(mutation.hits, 0);
         assert_eq!(host.dispatch_depth(), 0);
@@ -1631,14 +1720,14 @@ mod tests {
         assert!(bus.is_armed(type_id));
 
         let mut armed = ChurnEvent { hits: 0 };
-        dispatch_event(&mut host, &mut armed)?;
+        dispatch_event_observe(&mut host, &mut armed)?;
         assert_eq!(armed.hits, 1);
 
         assert!(bus.unsubscribe(EventOwner::new("p"), id));
         assert!(!bus.is_armed(type_id));
 
         let mut removed = ChurnEvent { hits: 0 };
-        dispatch_event(&mut host, &mut removed)?;
+        dispatch_event_observe(&mut host, &mut removed)?;
         assert_eq!(removed.hits, 0);
 
         bus.subscribe(
@@ -1649,7 +1738,7 @@ mod tests {
         assert!(bus.is_armed(type_id));
 
         let mut rearmed = ChurnEvent { hits: 0 };
-        dispatch_event(&mut host, &mut rearmed)?;
+        dispatch_event_observe(&mut host, &mut rearmed)?;
         assert_eq!(rearmed.hits, 1);
 
         assert_eq!(
@@ -1681,11 +1770,11 @@ mod tests {
         assert!(!host.event_bus().is_armed(TypeId::of::<Quiet>()));
 
         let mut notified = Quiet { cancelled: false };
-        dispatch_event(&mut host, &mut notified)?;
+        dispatch_event_observe(&mut host, &mut notified)?;
         assert!(!notified.is_cancelled());
 
         let mut denied = Quiet { cancelled: false };
-        dispatch_event_deny_on_panic(&mut host, &mut denied)?;
+        dispatch_event(&mut host, &mut denied)?;
         assert!(!denied.is_cancelled());
 
         assert_eq!(
@@ -1719,7 +1808,7 @@ mod tests {
         let baseline = snapshot_builds();
 
         let mut child = Child;
-        dispatch_sub_event(&mut host, &mut child)?;
+        dispatch_sub_event_observe(&mut host, &mut child)?;
 
         assert_eq!(PARENT_BUILDS.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1749,8 +1838,8 @@ mod tests {
         );
         let before = SystemTime::now();
 
-        dispatch_event(&mut host, &mut FirstEvent)?;
-        dispatch_event(&mut host, &mut SecondEvent)?;
+        dispatch_event_observe(&mut host, &mut FirstEvent)?;
+        dispatch_event_observe(&mut host, &mut SecondEvent)?;
 
         let faults = bus.faults();
         assert_eq!(faults.len(), 2);
@@ -1794,7 +1883,7 @@ mod tests {
         );
 
         for _ in 0..FAULT_RING_CAPACITY + 36 {
-            dispatch_event(&mut host, &mut HotEvent)?;
+            dispatch_event_observe(&mut host, &mut HotEvent)?;
         }
 
         let faults = bus.faults();
@@ -1845,12 +1934,12 @@ mod tests {
             |e: &mut DenyEvent, _| e.hits += 1,
         );
 
-        dispatch_event(&mut host, &mut NotifyEvent)?;
+        dispatch_event_observe(&mut host, &mut NotifyEvent)?;
         let mut denied = DenyEvent {
             cancelled: false,
             hits: 0,
         };
-        assert!(dispatch_event_deny_on_panic(&mut host, &mut denied).is_err());
+        assert!(dispatch_event(&mut host, &mut denied).is_err());
         assert!(denied.is_cancelled());
         assert_eq!(denied.hits, 0, "deny stops the remaining siblings");
 
@@ -1878,7 +1967,7 @@ mod tests {
         );
         fault::set_fault_hook(Arc::new(|_record: &fault::PanicReport| panic!("hook boom")));
 
-        dispatch_event(&mut host, &mut ReportEvent)?;
+        dispatch_event_observe(&mut host, &mut ReportEvent)?;
 
         let faults = bus.faults();
         assert_eq!(faults.len(), 1, "a panicking hook must not lose the fault");

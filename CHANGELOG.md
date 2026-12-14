@@ -2,6 +2,33 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.0.0] - 2026-12-14
+
+Breaking release. Three API breaks: dispatch is fail-closed by construction, container access is
+only reachable through `ContainerWorld`, and every public enum is `#[non_exhaustive]`.
+
+### Changed (breaking)
+
+- **Dispatch is fail-closed by construction.** `dispatch_event` and `dispatch_sub_event` now
+  require `Cancellable` and use the deny path: the first handler fault cancels the event, stops
+  the remaining siblings, and returns `SdkError::PluginError`. The old containment-only path is
+  now the explicitly named `dispatch_event_observe` / `dispatch_sub_event_observe` for events that
+  cannot be cancelled. `dispatch_event_deny_on_panic` was removed.
+  Migration: mutation call sites keep `dispatch_event`; notification call sites whose event is not
+  `Cancellable` switch to `dispatch_event_observe` (or `dispatch_sub_event_observe`).
+- **Container access is only `ContainerWorld`.** `World::with_container` (deprecated in 3.9.0) was
+  removed, and `ContainerWorld` joined the prelude.
+  Migration: implement `ContainerWorld` on the host world type and call
+  `ContainerWorld::with_container`; a host without container support simply does not implement the
+  trait.
+- **Public enums are `#[non_exhaustive]`.** Every public enum, plus `SdkError`, is
+  `#[non_exhaustive]`, so downstream matches must include a wildcard arm.
+  Migration: add the wildcard arm; a variant added in a minor release is additive.
+
+### Added
+
+- `dispatch_event_observe`, `dispatch_sub_event_observe`, and `PluginContext::dispatch_observe`.
+
 ## [3.9.0] - 2026-12-13
 
 Host-integration and dispatch-robustness release. Existing plugins still compile: the new world

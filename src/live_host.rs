@@ -876,7 +876,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::event::{EventPriority, dispatch_event};
+    use crate::event::{EventPriority, dispatch_event_observe};
     use crate::folia::FoliaTaskTarget;
     use crate::pdc::NamespacedKey;
     use crate::scheduler::TaskSchedule;
@@ -935,7 +935,7 @@ mod tests {
             FoliaOwner::new("demo"),
             Box::new(|ctx| {
                 let mut ping = Ping { count: 0 };
-                let _ = dispatch_event(ctx, &mut ping);
+                let _ = dispatch_event_observe(ctx, &mut ping);
             }),
         )?;
 

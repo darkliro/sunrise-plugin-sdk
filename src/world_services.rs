@@ -70,6 +70,7 @@ impl BoundingBox {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum GameMode {
     Survival,
     Creative,

@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use sunrise_plugin_sdk::event::{EventPriority, dispatch_event};
+use sunrise_plugin_sdk::event::{EventPriority, dispatch_event_observe};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::server::{MAX_DISPATCH_DEPTH, ServerContext};
 
@@ -89,7 +89,8 @@ fn subscribe_and_unsubscribe_race_the_dispatcher() {
     for _ in 0..ROUNDS {
         subscribe_done.wait();
         for _ in 0..BATCH {
-            dispatch_event(&mut host, &mut Ping).expect("notification dispatch must not fail");
+            dispatch_event_observe(&mut host, &mut Ping)
+                .expect("notification dispatch must not fail");
         }
         first_batch_done.wait();
         unsubscribe_done.wait();
@@ -99,7 +100,8 @@ fn subscribe_and_unsubscribe_race_the_dispatcher() {
             "unsubscribe left entries in the table"
         );
         for _ in 0..BATCH {
-            dispatch_event(&mut host, &mut Ping).expect("notification dispatch must not fail");
+            dispatch_event_observe(&mut host, &mut Ping)
+                .expect("notification dispatch must not fail");
         }
         second_batch_done.wait();
     }
@@ -144,7 +146,7 @@ fn registry_churn_keeps_the_table_exact() {
 
     let mut dispatches = 0usize;
     while finished.load(Ordering::SeqCst) != PLUGINS.len() {
-        dispatch_event(&mut host, &mut Ping).expect("notification dispatch must not fail");
+        dispatch_event_observe(&mut host, &mut Ping).expect("notification dispatch must not fail");
         dispatches += 1;
     }
 
@@ -178,11 +180,12 @@ fn dispatch_depth_budget_is_thread_local() {
                         if event.count == MAX_DISPATCH_DEPTH / 2 {
                             rendezvous.wait();
                         }
-                        let _ = dispatch_event(ctx, event);
+                        let _ = dispatch_event_observe(ctx, event);
                     },
                 );
                 let mut event = LoopEvent { count: 0 };
-                dispatch_event(&mut host, &mut event).expect("nesting below the cap must succeed");
+                dispatch_event_observe(&mut host, &mut event)
+                    .expect("nesting below the cap must succeed");
                 (event.count, host.dispatch_depth())
             })
         })

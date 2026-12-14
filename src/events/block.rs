@@ -267,7 +267,7 @@ impl_cancellable!(
 mod tests {
     use super::*;
     use crate::error::SdkResult;
-    use crate::event::{EventPriority, dispatch_event};
+    use crate::event::{EventPriority, dispatch_event, dispatch_event_observe};
     use crate::item::MaterialId;
     use crate::live_host::LiveServerHost;
     use std::sync::Arc;
@@ -299,7 +299,7 @@ mod tests {
             old_current: 0,
             new_current: 4,
         };
-        let _ = dispatch_event(&mut host, &mut redstone);
+        let _ = dispatch_event_observe(&mut host, &mut redstone);
         assert_eq!(redstone.new_current, 15);
 
         let mut sign = SignChangeEvent {

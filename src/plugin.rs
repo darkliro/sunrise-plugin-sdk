@@ -8,6 +8,7 @@ use crate::error::{SdkError, SdkResult};
 /// Declared host-scheduling metadata queried via `PluginManager::threading_mode`; the in-memory `TestFoliaScheduler` stays single-threaded and never spawns OS threads, a host decides whether to honour it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ThreadingMode {
     #[default]
     Serialized,
@@ -74,6 +75,7 @@ impl PluginMeta {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum CommandResult {
     Ok(Option<String>),
     Denied(String),

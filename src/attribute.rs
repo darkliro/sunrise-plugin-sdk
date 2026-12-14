@@ -23,6 +23,7 @@ fn validate_finite(value: f64, label: &str) -> SdkResult<()> {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Attribute {
     MaxHealth,
     FollowRange,
@@ -127,6 +128,7 @@ impl Attribute {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum AttributeOperation {
     AddNumber,
     AddScalar,

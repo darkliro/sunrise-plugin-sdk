@@ -167,7 +167,7 @@ fn real_plugin_1_join_welcome_teleports_titles_and_schedules_folia_task() -> Sdk
         player: player_id,
         join_message: Some(Component::text("Alex joined")),
     };
-    dispatch_event(&mut host, &mut join)?;
+    dispatch_event_observe(&mut host, &mut join)?;
 
     let player = host
         .server()

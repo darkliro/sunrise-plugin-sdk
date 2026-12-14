@@ -115,6 +115,7 @@ impl serde::Serialize for NamespacedKey {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum PdcValue {
     Byte(i8),
     Short(i16),

@@ -347,7 +347,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
         assert_eq!(ev.buyer, "Alice");
         assert_eq!(ev.item, "diamond");
         assert_eq!(ev.amount, 4);
-        dispatch_event(&mut server, &mut ev)?;
+        dispatch_event_observe(&mut server, &mut ev)?;
     }
     assert_eq!(analytics_events.load(Ordering::SeqCst), 1);
     assert_eq!(shop_events.load(Ordering::SeqCst), 1);
@@ -383,7 +383,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
         item: "emerald".to_string(),
         amount: 1,
     };
-    dispatch_event(&mut server, &mut post_disable_event)?;
+    dispatch_event_observe(&mut server, &mut post_disable_event)?;
     assert_eq!(analytics_events.load(Ordering::SeqCst), 1);
     assert_eq!(shop_events.load(Ordering::SeqCst), 1);
 

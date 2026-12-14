@@ -4,6 +4,7 @@ use crate::error::{SdkError, SdkResult};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Environment {
     #[default]
     Normal,
@@ -14,6 +15,7 @@ pub enum Environment {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Difficulty {
     Peaceful,
     Easy,
@@ -24,6 +26,7 @@ pub enum Difficulty {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum GameRuleValue {
     Bool(bool),
     Int(i32),
@@ -33,6 +36,7 @@ pub type GameRuleMap = BTreeMap<String, GameRuleValue>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum WeatherState {
     Clear { duration_ticks: u32 },
     Rain { duration_ticks: u32 },

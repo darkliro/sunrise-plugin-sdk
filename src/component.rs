@@ -2,6 +2,7 @@ use crate::pdc::NamespacedKey;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum NamedColor {
     Black,
     DarkBlue,
@@ -132,6 +133,7 @@ impl NamedColor {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TextColor {
     Named(NamedColor),
     Rgb(u8, u8, u8),
@@ -159,6 +161,7 @@ impl TextColor {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum DecorationState {
     #[default]
     NotSet,
@@ -207,6 +210,7 @@ impl TextDecorations {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ClickEvent {
     RunCommand(String),
     SuggestCommand(String),
@@ -217,6 +221,7 @@ pub enum ClickEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum HoverEvent {
     ShowText(Box<Component>),
     ShowItem {
@@ -233,6 +238,7 @@ pub enum HoverEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ComponentContent {
     Text(String),
     Translatable {

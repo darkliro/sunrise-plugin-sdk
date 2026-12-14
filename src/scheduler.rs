@@ -21,6 +21,7 @@ impl fmt::Display for TaskId {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TaskSchedule {
     Immediate,
     Delayed(u64),

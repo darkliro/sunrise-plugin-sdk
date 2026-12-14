@@ -8,6 +8,7 @@ use crate::plugin::{ServiceOwner, ServiceRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum LogLevel {
     Trace,
     Debug,
@@ -110,6 +111,7 @@ impl PluginLogger for RecordingLogger {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum LifecyclePhase {
     CommandsRegister,
     DatapackDiscover,

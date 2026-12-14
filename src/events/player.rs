@@ -28,6 +28,7 @@ macro_rules! impl_cancellable {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum LoginResult {
     #[default]
     Allowed,
@@ -39,6 +40,7 @@ pub enum LoginResult {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum EventResult {
     Deny,
     #[default]
@@ -50,6 +52,7 @@ pub type ChatRenderer = Arc<dyn Fn(PlayerId, &Component, &Component) -> Componen
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum InteractAction {
     LeftClickBlock,
     RightClickBlock,
@@ -60,6 +63,7 @@ pub enum InteractAction {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TeleportCause {
     Plugin,
     Command,
@@ -470,7 +474,7 @@ impl_cancellable!(
 mod tests {
     use super::*;
     use crate::error::SdkResult;
-    use crate::event::{EventPriority, dispatch_event};
+    use crate::event::{EventPriority, dispatch_event, dispatch_event_observe};
     use crate::item::MaterialId;
     use crate::live_host::LiveServerHost;
     use std::sync::Arc;
@@ -517,7 +521,7 @@ mod tests {
             player: PlayerId(1),
             join_message: None,
         };
-        let _ = dispatch_event(&mut host, &mut join);
+        let _ = dispatch_event_observe(&mut host, &mut join);
         assert_eq!(join.join_message, Some(Component::text("Welcome!")));
 
         let mut chat = AsyncChatEvent {

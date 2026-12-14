@@ -3,6 +3,7 @@ use std::fmt;
 pub type SdkResult<T> = Result<T, SdkError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SdkError {
     InvalidUuid(String),
     InvalidWorldId(String),

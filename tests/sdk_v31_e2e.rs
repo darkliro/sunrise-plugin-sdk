@@ -628,7 +628,7 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     );
 
     let mut ping = CleanupPing { hits: 0 };
-    dispatch_event(&mut host, &mut ping)?;
+    dispatch_event_observe(&mut host, &mut ping)?;
     assert_eq!(ping.hits, 1);
     assert_eq!(counters.events.load(Ordering::SeqCst), 1);
 
@@ -650,7 +650,7 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     assert_eq!(host.commands().command_count(), 0);
 
     let mut ping = CleanupPing { hits: 0 };
-    dispatch_event(&mut host, &mut ping)?;
+    dispatch_event_observe(&mut host, &mut ping)?;
     host.advance_folia(5);
     host.folia_mut().advance_async(Duration::from_millis(50));
 

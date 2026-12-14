@@ -5,6 +5,7 @@ use crate::identity::PlayerId;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ServerLoadType {
     Startup,
     Reload,
@@ -164,7 +165,7 @@ impl Cancellable for BroadcastMessageEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventPriority, dispatch_event};
+    use crate::event::{EventPriority, dispatch_event, dispatch_event_observe};
     use crate::live_host::LiveServerHost;
 
     #[test]
@@ -189,7 +190,7 @@ mod tests {
         assert_eq!(disable.plugin_name, "essentials");
 
         let mut ping = ServerListPingEvent::new("127.0.0.1", Component::text("Default"), 100, 12);
-        let _ = dispatch_event(&mut host, &mut ping);
+        let _ = dispatch_event_observe(&mut host, &mut ping);
         assert_eq!(ping.motd, Component::text("Welcome to Sunrise"));
         assert_eq!(ping.max_players, 200);
         assert_eq!(ping.online_players, 12);

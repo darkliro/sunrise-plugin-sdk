@@ -296,21 +296,6 @@ pub trait World {
         f: &mut dyn FnMut(&mut PersistentDataContainer),
     ) -> bool;
 
-    /// Runs `f` with the container inventory stored at `pos`, returning `false` without calling
-    /// `f` when no container inventory exists there.
-    ///
-    /// Scoped for the same reason as [`World::with_block_entity`]: writes go straight to the live
-    /// container.
-    #[deprecated(
-        since = "3.9.0",
-        note = "World::with_container is a legacy default that always returns false unless a host \
-                overrides it; implement and call `ContainerWorld::with_container` for hosts that \
-                support containers. This method will be removed in v4.0."
-    )]
-    fn with_container(&mut self, _pos: BlockPos, _f: &mut dyn FnMut(&mut Inventory)) -> bool {
-        false
-    }
-
     /// Runs `f` with the live entity `id`, returning `false` without calling `f` if this world
     /// holds no such entity.
     ///
@@ -333,9 +318,8 @@ pub trait World {
 ///
 /// Separate from [`World`] because container access is optional: a host that cannot expose a
 /// live container inventory simply does not implement this trait, so callers can encode the
-/// requirement in a bound instead of probing a `false` return from
-/// [`World::with_container`]. Hosts that do implement it keep their existing [`World`] impl
-/// unchanged.
+/// requirement in a bound. This is the only way to reach a container through a world; there is no
+/// `World` fallback method.
 pub trait ContainerWorld {
     /// Runs `f` with the container inventory stored at `pos`, returning `false` without calling
     /// `f` when no container inventory exists there.
@@ -707,10 +691,6 @@ impl World for MockWorld {
         };
         f(container);
         true
-    }
-
-    fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool {
-        ContainerWorld::with_container(self, pos, f)
     }
 
     fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
@@ -1272,7 +1252,7 @@ mod tests {
         Ok(())
     }
 
-    /// A host that implements only [`World`], so it inherits the legacy `with_container` default.
+    /// A host that implements [`World`] but not [`ContainerWorld`].
     struct ContainerlessWorld(MockWorld);
 
     impl World for ContainerlessWorld {
@@ -1411,26 +1391,6 @@ mod tests {
         fn remove_entity(&mut self, id: EntityId) -> bool {
             self.0.remove_entity(id)
         }
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn world_without_container_world_returns_false_from_the_legacy_method() -> SdkResult<()> {
-        let world_id = WorldId::new("legacy")?;
-        let pos = BlockPos::new(4, 64, 4);
-        let mut mock = MockWorld::new(world_id);
-        mock.set_container(
-            pos,
-            Inventory::new(crate::inventory::InventoryKind::Chest(1)),
-        );
-        let mut host = ContainerlessWorld(mock);
-
-        let mut called = false;
-        assert!(!World::with_container(&mut host, pos, &mut |_inventory| {
-            called = true;
-        }));
-        assert!(!called);
-        Ok(())
     }
 
     #[test]

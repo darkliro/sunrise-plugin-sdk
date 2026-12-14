@@ -5,6 +5,7 @@ use crate::identity::PlayerId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BanType {
     Name,
     Ip,

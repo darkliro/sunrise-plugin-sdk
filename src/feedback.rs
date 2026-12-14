@@ -8,6 +8,7 @@ use crate::spatial::Location;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum SoundCategory {
     Master,
     Music,
@@ -117,6 +118,7 @@ impl Title {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BossBarColor {
     Pink,
     Blue,
@@ -129,6 +131,7 @@ pub enum BossBarColor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BossBarStyle {
     Progress,
     Notched6,
@@ -139,6 +142,7 @@ pub enum BossBarStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BossBarFlag {
     DarkenScreen,
     PlayBossMusic,
@@ -244,6 +248,7 @@ pub trait FeedbackSink {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum FeedbackEvent {
     ActionBar {
         player: PlayerId,

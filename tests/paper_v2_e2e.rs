@@ -32,7 +32,7 @@ fn concrete_paper_events_dispatch_cancel_ignore_and_uncancel() -> SdkResult<()> 
         result: LoginResult::Allowed,
         kick_message: Component::empty(),
     };
-    dispatch_event(&mut host, &mut login)?;
+    dispatch_event_observe(&mut host, &mut login)?;
     assert_eq!(login.result, LoginResult::KickBanned);
     assert_eq!(login.kick_message.to_plain_text(), "You are banned");
 

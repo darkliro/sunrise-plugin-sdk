@@ -122,6 +122,7 @@ impl SpawnChangeEvent {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum PortalCreateReason {
     Fire,
     NetherPair,
@@ -224,6 +225,7 @@ impl Cancellable for ThunderChangeEvent {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum LightningStrikeCause {
     Weather,
     Command,
@@ -273,7 +275,7 @@ impl Cancellable for LightningStrikeEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventPriority, dispatch_event};
+    use crate::event::{EventPriority, dispatch_event, dispatch_event_observe};
     use crate::live_host::LiveServerHost;
 
     fn world(name: &str) -> WorldId {
@@ -297,7 +299,7 @@ mod tests {
         assert_eq!(save.world.as_str(), "overworld");
 
         let mut chunk_load = ChunkLoadEvent::new(world("overworld"), ChunkPos::new(3, -2), true);
-        let _ = dispatch_event(&mut host, &mut chunk_load);
+        let _ = dispatch_event_observe(&mut host, &mut chunk_load);
         assert_eq!(chunk_load.chunk, ChunkPos::new(3, -2));
         assert!(!chunk_load.is_new_chunk);
 

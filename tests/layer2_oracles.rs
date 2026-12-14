@@ -525,7 +525,7 @@ fn oracle_reentrancy_event_bus_nested_dispatch() {
                 log.push("EventA:Lowest".to_string());
             }
             let mut inner = EventB;
-            let _ = dispatch_event(ctx, &mut inner);
+            let _ = dispatch_event_observe(ctx, &mut inner);
         },
     );
     let trace_a_mon = Arc::clone(&trace);
@@ -540,7 +540,7 @@ fn oracle_reentrancy_event_bus_nested_dispatch() {
     );
 
     let mut outer = EventA;
-    let _ = dispatch_event(&mut host, &mut outer);
+    let _ = dispatch_event_observe(&mut host, &mut outer);
 
     let recorded = trace.lock().map(|log| log.clone()).unwrap_or_default();
     assert_eq!(

@@ -107,6 +107,7 @@ impl<'de> serde::Deserialize<'de> for EntityUuid {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum EquipmentSlot {
     Hand,
     OffHand,
@@ -119,6 +120,7 @@ pub enum EquipmentSlot {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum EquipmentSlotGroup {
     Any,
     MainHand,
@@ -159,6 +161,7 @@ impl EquipmentSlotGroup {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum SpawnReason {
     Natural,
     Spawner,

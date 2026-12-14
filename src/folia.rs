@@ -13,6 +13,7 @@ use crate::spatial::ChunkPos;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TaskExecutionState {
     Idle,
     Running,
@@ -102,6 +103,7 @@ pub type AsyncRepeatingTask = Box<dyn FnMut(&mut FoliaTaskHandle, &FoliaSchedule
 
 /// Scheduler a task submitted through [`FoliaSchedulerHandle`] is destined for.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FoliaTaskTarget {
     Global,
     Region { world: WorldId, chunk: ChunkPos },

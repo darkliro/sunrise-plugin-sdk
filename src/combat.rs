@@ -5,6 +5,7 @@ use crate::spatial::Location;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum DamageCause {
     Contact,
     EntityAttack,

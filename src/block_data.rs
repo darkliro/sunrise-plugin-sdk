@@ -18,6 +18,7 @@ use crate::spatial::Location;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BlockFace {
     North,
     East,
@@ -92,6 +93,7 @@ impl BlockFace {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Axis {
     X,
     Y,
@@ -100,6 +102,7 @@ pub enum Axis {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BisectedHalf {
     Top,
     Bottom,
@@ -108,6 +111,7 @@ pub enum BisectedHalf {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum BlockEntityData {
     Sign {
         front_lines: [Component; 4],

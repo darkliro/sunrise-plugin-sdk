@@ -4,6 +4,7 @@ use crate::component::{Component, NamedColor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum DisplaySlot {
     Sidebar,
     PlayerList,
@@ -12,6 +13,7 @@ pub enum DisplaySlot {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ObjectiveRenderType {
     #[default]
     Integer,
@@ -60,6 +62,7 @@ impl Objective {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TeamOption {
     NameTagVisibility,
     DeathMessageVisibility,
@@ -68,6 +71,7 @@ pub enum TeamOption {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum TeamOptionStatus {
     Always,
     Never,

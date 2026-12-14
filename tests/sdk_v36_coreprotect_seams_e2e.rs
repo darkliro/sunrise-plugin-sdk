@@ -12,9 +12,9 @@ fn require<T>(value: Option<T>, what: &str) -> SdkResult<T> {
     value.ok_or_else(|| SdkError::PluginError(format!("missing {what}")))
 }
 
-// The legacy World seam stays supported through v3.9; ContainerWorld has its own coverage.
+// ContainerWorld is the only container seam in v4: it is implemented by the concrete world
+// type, not by the `ServerContext::with_world` view.
 #[test]
-#[allow(deprecated)]
 fn containers_entity_data_and_block_entities_round_trip_on_live_host() -> SdkResult<()> {
     let overworld = WorldId::new("overworld")?;
     let container_pos = BlockPos::new(4, 64, 4);
@@ -32,37 +32,33 @@ fn containers_entity_data_and_block_entities_round_trip_on_live_host() -> SdkRes
     world.set_container(container_pos, chest);
     world.set_block_entity(container_pos, PersistentDataContainer::new());
 
-    let mut host = LiveServerHost::new();
-    let world_id = add_world(&mut host, world);
-    assert_eq!(world_id, overworld);
-
     let gold = ItemStack::new(MaterialId::minecraft("gold_ingot")?, 2)?;
-    let mut container_written = false;
-    ServerContext::with_world(&mut host, &world_id, &mut |world| {
-        container_written = world.with_container(container_pos, &mut |inventory| {
+    let container_written =
+        ContainerWorld::with_container(&mut world, container_pos, &mut |inventory| {
             assert_eq!(inventory.kind(), InventoryKind::Chest(3));
             assert!(inventory.set(1, Some(gold.clone())).is_ok());
         });
-    });
     assert!(container_written);
 
     let mut container_snapshot = None;
-    ServerContext::with_world(&mut host, &world_id, &mut |world| {
-        world.with_container(container_pos, &mut |inventory| {
-            container_snapshot = Some((
-                inventory.get(0).ok().flatten().cloned(),
-                inventory.get(1).ok().flatten().cloned(),
-            ));
-        });
+    ContainerWorld::with_container(&mut world, container_pos, &mut |inventory| {
+        container_snapshot = Some((
+            inventory.get(0).ok().flatten().cloned(),
+            inventory.get(1).ok().flatten().cloned(),
+        ));
     });
     let (slot_zero, slot_one) = require(container_snapshot, "container")?;
     assert_eq!(slot_zero.map(|stack| stack.amount), Some(5));
     assert_eq!(slot_one.map(|stack| stack.amount), Some(2));
-    let mut absent = true;
-    ServerContext::with_world(&mut host, &world_id, &mut |world| {
-        absent = world.with_container(BlockPos::new(0, 0, 0), &mut |_inventory| {});
+    let mut absent = false;
+    ContainerWorld::with_container(&mut world, BlockPos::new(0, 0, 0), &mut |_inventory| {
+        absent = true;
     });
     assert!(!absent);
+
+    let mut host = LiveServerHost::new();
+    let world_id = add_world(&mut host, world);
+    assert_eq!(world_id, overworld);
 
     let payload = vec![7_u8, 8, 9];
     let mut spawn_kind = None;

@@ -1,3 +1,12 @@
+//! Shared core types, traits, text formatting, and service registry for Sunrise plugins.
+//!
+//! # SemVer policy
+//!
+//! New enum variants are additive. Public enums and [`SdkError`](crate::error::SdkError) are
+//! `#[non_exhaustive]`, so downstream matches must include a wildcard arm; a variant added in a
+//! minor release is not a breaking change. Removing or changing an existing variant is a major
+//! change.
+
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod actor;
@@ -74,7 +83,8 @@ pub mod prelude {
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{
         Cancellable, CustomPluginEvent, Event, EventBus, EventOwner, EventPriority, SubEvent,
-        SubscriptionId, dispatch_event, dispatch_event_deny_on_panic, dispatch_sub_event,
+        SubscriptionId, dispatch_event, dispatch_event_observe, dispatch_sub_event,
+        dispatch_sub_event_observe,
     };
     pub use crate::events::{
         AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,
@@ -134,7 +144,9 @@ pub mod prelude {
     };
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
-    pub use crate::world::{BlockState, EntitySnapshot, MockWorld, RayTraceHit, World};
+    pub use crate::world::{
+        BlockState, ContainerWorld, EntitySnapshot, MockWorld, RayTraceHit, World,
+    };
     pub use crate::world_services::{
         BoundingBox, CuboidRegion, EconomyProvider, GameMode, PlaceholderResolver,
     };

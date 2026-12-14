@@ -38,6 +38,7 @@ impl From<CommandParseError> for SdkError {
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum CoordAxis {
     Absolute(f64),
     Relative(f64),
@@ -141,6 +142,7 @@ impl BlockPositionArg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum EntitySelectorKind {
     NearestPlayer,
     AllPlayers,
@@ -168,6 +170,7 @@ impl EntitySelector {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ArgumentType {
     Bool,
     Integer { min: i32, max: i32 },
@@ -187,6 +190,7 @@ pub enum ArgumentType {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ParsedArg {
     Bool(bool),
     Integer(i32),

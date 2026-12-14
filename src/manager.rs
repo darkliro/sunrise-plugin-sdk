@@ -9,6 +9,7 @@ use crate::config::ConfigStore;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{
     Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
+    dispatch_event_observe,
 };
 use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
 use crate::level::LevelContext;
@@ -18,6 +19,7 @@ use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode
 use crate::server::{HOST_OWNER, PluginHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PluginState {
     Registered,
     Loaded,
@@ -170,8 +172,14 @@ impl<'a> PluginContext<'a> {
         )
     }
 
-    pub fn dispatch<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+    /// Dispatches a cancellable event through the fail-closed deny path.
+    pub fn dispatch<E: Cancellable + 'static>(&mut self, event: &mut E) -> SdkResult<()> {
         dispatch_event(self.server, event)
+    }
+
+    /// Dispatches a notification-only event through the containment observe path.
+    pub fn dispatch_observe<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+        dispatch_event_observe(self.server, event)
     }
 
     /// Publishes a custom event stamped with this plugin as its source.
@@ -181,7 +189,7 @@ impl<'a> PluginContext<'a> {
         payload: Vec<u8>,
     ) -> SdkResult<()> {
         let mut event = CustomPluginEvent::new(channel, self.plugin_name, payload);
-        dispatch_event(self.server, &mut event)
+        dispatch_event_observe(self.server, &mut event)
     }
 }
 
@@ -844,7 +852,7 @@ mod tests {
         assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 1);
 
         let mut ev = DemoEvent { hits: 0 };
-        dispatch_event(&mut host, &mut ev)?;
+        dispatch_event_observe(&mut host, &mut ev)?;
         assert_eq!(ev.hits, 1);
         assert_eq!(host.commands().command_count(), 1);
 

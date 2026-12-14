@@ -6,6 +6,7 @@ use crate::pdc::NamespacedKey;
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum RecipeChoice {
     Material(Vec<MaterialId>),
     Exact(Vec<ItemStack>),
@@ -127,6 +128,7 @@ pub struct ShapelessRecipe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum CookingKind {
     Furnace,
     Blasting,
@@ -174,6 +176,7 @@ pub struct SmithingTrimRecipe {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Recipe {
     Shaped(ShapedRecipe),
     Shapeless(ShapelessRecipe),

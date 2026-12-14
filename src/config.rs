@@ -8,6 +8,7 @@ use crate::error::{SdkError, SdkResult};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ConfigFormat {
     Toml,
     Json,

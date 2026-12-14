@@ -224,7 +224,7 @@ mod tests {
             player,
             join_message: None,
         };
-        assert!(dispatch_event(&mut host, &mut event).is_ok());
+        assert!(dispatch_event_observe(&mut host, &mut event).is_ok());
 
         let sent = host
             .server()

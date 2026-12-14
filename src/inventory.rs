@@ -7,6 +7,7 @@ use crate::spatial::BlockPos;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum InventoryKind {
     Chest(u8),
     Hopper,
@@ -59,6 +60,7 @@ impl InventoryKind {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ClickType {
     Left,
     ShiftLeft,
@@ -77,6 +79,7 @@ pub enum ClickType {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum InventoryAction {
     PickupAll,
     PickupSome,
@@ -99,6 +102,7 @@ pub enum InventoryAction {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum InventoryHolder {
     Player(PlayerId),
     Block { world: WorldId, pos: BlockPos },
@@ -108,6 +112,7 @@ pub enum InventoryHolder {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum InventorySection {
     Top,
     Bottom,
