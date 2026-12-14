@@ -4,7 +4,8 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 
 ## [4.1.0] - 2026-12-14
 
-Minor release. Two documented behaviours change, and neither breaks a known consumer. A 4.1 host
+Minor release. Two documented behaviours change. Neither breaks a consumer in its usual form, but
+one of them does change a return type at source level, so read its entry before bumping. A 4.1 host
 still accepts a plugin that declares `ApiVersion::new(4, 0)`: negotiation compares the major and
 refuses only a newer minor, so the `4.x` ecosystem does not have to move again. The crate version
 is `4.1.0` and `CURRENT_API_VERSION` is `{ major: 4, minor: 1 }`.
@@ -22,10 +23,14 @@ is `4.1.0` and `CURRENT_API_VERSION` is `{ major: 4, minor: 1 }`.
 - **`PluginContext::config()` is namespaced per plugin.** The plugin config store now lives under
   `plugins/<name>/`, the same root as `data_dir()`, so two plugins that both read `config.txt`
   can no longer collide or overwrite each other. The host-shared store is still reachable through
-  a separate explicit accessor for the rare legitimate cross-plugin or host-config read; it is no
+  `PluginContext::host_config()` for the rare legitimate cross-plugin or host-config read; it is no
   longer what `config()` returns. A plugin that kept its config in the host-shared store has to
   move that file under `plugins/<name>/` once; the SDK does not migrate it, and the plugin
   otherwise starts from its defaults.
+  Source-level break: `config()` now returns the `ScopedConfigStore` view by value instead of
+  `&dyn ConfigStore`. A call site that relied on the borrow, e.g.
+  `load_or_default_raw(ctx.config(), ...)`, must take it: `&ctx.config()`. `ConfigStore` is
+  implemented for the view, so everything else works unchanged.
 
 ## [4.0.0] - 2026-12-14
 

@@ -199,9 +199,10 @@ pub trait ServerContext {
     /// Resolves `name` among the offline players the host has registered, then among online
     /// players; ASCII case-insensitive. `None` when no known player has that name.
     ///
-    /// v3.8 keeps no persistent name-to-id index, so a player the host neither has online nor has
-    /// registered stays invisible. Persisting that index is a v4 item; until then a plugin can
-    /// record the [`PlayerRef`] from join events and resolve names from its own state.
+    /// The SDK keeps no persistent name-to-id index, so a player the host neither has online nor
+    /// has registered stays invisible. Persisting one is host work: the host loads it at boot and
+    /// registers each entry, which is what the Sunrise host does. A plugin can also record the
+    /// [`PlayerRef`] from join events and resolve names from its own state.
     fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer>;
     fn broadcast(&mut self, msg: &Component);
     /// Sends a raw plugin-channel payload to one online player; hosts without client messaging
