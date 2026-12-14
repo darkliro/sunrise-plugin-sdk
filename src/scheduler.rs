@@ -170,14 +170,6 @@ impl Default for TestScheduler {
 }
 
 impl TestScheduler {
-    /// Token for `plugin`, so a host-side test can drive the scheduler the way a host does.
-    ///
-    /// Not reachable from a plugin: `ServerContext::scheduler_mut` hands out `&mut dyn DynScheduler`,
-    /// never a `TestScheduler`, and a plugin's own token comes from `PluginContext::scheduler_owner`.
-    pub fn owner_for<'a>(&self, plugin: &'a str) -> SchedulerOwner<'a> {
-        SchedulerOwner::new(plugin)
-    }
-
     pub fn new() -> Self {
         Self {
             current_tick: 0,
@@ -571,6 +563,86 @@ mod tests {
         assert!(!sched.is_scheduled(id2));
         assert!(sched.is_scheduled(id3));
         assert_eq!(sched.active_count(), 1);
+    }
+
+    /// The oracle that used to live in `tests/layer2_oracles.rs`: self-cancel, then a sibling
+    /// cancel inside one plugin. It moved in-crate because minting a token is crate-private, which
+    /// is exactly the property that keeps a plugin from forging one.
+    #[test]
+    fn oracle_reentrancy_scheduler_self_cancel_and_sibling_cancel() -> SdkResult<()> {
+        use std::sync::{Arc, Mutex};
+
+        let mut scheduler = TestScheduler::new();
+        let invocations = Arc::new(Mutex::new(0_u32));
+        let invocations_cb = Arc::clone(&invocations);
+        let task_id = scheduler.schedule(
+            SchedulerOwner::new("oracle"),
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 1,
+            },
+            Box::new(move |handle: &mut TaskHandle| {
+                if let Ok(mut count) = invocations_cb.lock() {
+                    *count += 1;
+                    if *count == 2 {
+                        handle.cancel_self();
+                    }
+                }
+            }),
+        )?;
+
+        scheduler.advance(5);
+        assert_eq!(invocations.lock().map(|c| *c).unwrap_or(0), 2);
+        assert!(!scheduler.is_scheduled(task_id));
+
+        let mut sibling_scheduler = TestScheduler::new();
+        let a_count = Arc::new(Mutex::new(0_u32));
+        let b_after_cancel = Arc::new(Mutex::new(0_u32));
+        let b_cancelled = Arc::new(Mutex::new(false));
+
+        let b_after_cb = Arc::clone(&b_after_cancel);
+        let b_cancelled_cb = Arc::clone(&b_cancelled);
+        let task_b = sibling_scheduler.schedule(
+            SchedulerOwner::new("oracle"),
+            TaskSchedule::Repeating {
+                delay: 1,
+                period: 1,
+            },
+            Box::new(move |_handle: &mut TaskHandle| {
+                if b_cancelled_cb.lock().map(|flag| *flag).unwrap_or(false)
+                    && let Ok(mut count) = b_after_cb.lock()
+                {
+                    *count += 1;
+                }
+            }),
+        )?;
+
+        let a_count_cb = Arc::clone(&a_count);
+        let b_cancelled_a = Arc::clone(&b_cancelled);
+        sibling_scheduler.schedule(
+            SchedulerOwner::new("oracle"),
+            TaskSchedule::Repeating {
+                delay: 0,
+                period: 1,
+            },
+            Box::new(move |handle: &mut TaskHandle| {
+                if let Ok(mut count) = a_count_cb.lock() {
+                    *count += 1;
+                    if *count == 1 {
+                        handle.cancel(task_b);
+                        if let Ok(mut flag) = b_cancelled_a.lock() {
+                            *flag = true;
+                        }
+                    }
+                }
+            }),
+        )?;
+
+        sibling_scheduler.advance(3);
+        assert_eq!(a_count.lock().map(|c| *c).unwrap_or(0), 3);
+        assert_eq!(b_after_cancel.lock().map(|c| *c).unwrap_or(99), 0);
+        assert!(!sibling_scheduler.is_scheduled(task_b));
+        Ok(())
     }
 
     #[test]

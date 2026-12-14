@@ -987,6 +987,17 @@ impl ServerContext for LiveServerHost {
     }
 }
 
+/// The thread-safety contract, checked in every build rather than only under `cfg(test)`:
+/// plugins, lifecycle handlers and scheduler callbacks are `Send + Sync`, so the host composes out
+/// of thread-safe parts. Dropping `Sync` from any stored callback fails this compilation.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LiveServerHost>();
+    assert_send_sync::<PluginRuntime>();
+    assert_send_sync::<MockServer>();
+    assert_send_sync::<EventBus>();
+};
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1034,17 +1045,6 @@ mod tests {
                 .push((level, plugin.to_owned(), message.to_owned()));
         }
     }
-
-    /// In v4 plugins, lifecycle handlers and every scheduler callback are `Send + Sync`, which is
-    /// what makes the host shareable across threads instead of merely movable between them. The
-    /// assertion below is the contract: dropping `Sync` from any stored callback fails the build.
-    const _: fn() = || {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<LiveServerHost>();
-        assert_send_sync::<PluginRuntime>();
-        assert_send_sync::<MockServer>();
-        assert_send_sync::<EventBus>();
-    };
 
     #[test]
     fn plugin_context_reaches_containers_through_the_scoped_view() -> SdkResult<()> {
