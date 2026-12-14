@@ -198,6 +198,34 @@ impl Inventory {
         Ok(())
     }
 
+    /// A snapshot of every slot, in slot order.
+    ///
+    /// Same value semantics as [`Inventory::get`]: the returned stacks are clones, so mutating
+    /// them does not touch this inventory. Use [`Inventory::set_contents`] to write them back.
+    pub fn get_contents(&self) -> Vec<Option<ItemStack>> {
+        self.slots.clone()
+    }
+
+    /// Replaces every slot from a snapshot, in slot order.
+    ///
+    /// This is a plain in-memory setter, not a host write-back: it mutates this value exactly
+    /// like a loop of [`Inventory::set`]. The write-back boundary stays
+    /// [`ContainerWorld::with_container`](crate::world::ContainerWorld::with_container), which
+    /// hands out the live inventory; calling `set_contents` inside that callback updates the
+    /// container, calling it on a detached value does not. A length mismatch is an error and
+    /// leaves the inventory unchanged, so a page write cannot silently resize a container.
+    pub fn set_contents(&mut self, contents: Vec<Option<ItemStack>>) -> SdkResult<()> {
+        if contents.len() != self.slots.len() {
+            return Err(SdkError::InvalidArgument(format!(
+                "inventory contents must have {} slots, got {}",
+                self.slots.len(),
+                contents.len()
+            )));
+        }
+        self.slots = contents;
+        Ok(())
+    }
+
     pub fn add_item(&mut self, mut item: ItemStack, max_stack: u8) -> Option<ItemStack> {
         if item.is_empty() {
             return None;
@@ -277,6 +305,14 @@ pub struct InventoryView {
 }
 
 impl InventoryView {
+    /// Replaces the view's title without rebuilding the view or mutating the public field.
+    ///
+    /// A refresh (menu page change, scoreboard title) uses this; `Player::open_inventory` is still
+    /// the place that decides the initial title.
+    pub fn set_title(&mut self, title: Component) {
+        self.title = title;
+    }
+
     pub fn top_size(&self) -> usize {
         self.top.size()
     }
@@ -508,5 +544,64 @@ mod tests {
         assert_eq!(inv.get(0)?.map(|s| s.amount), Some(16));
         assert_eq!(leftover.as_ref().map(|s| s.amount), Some(4));
         Ok(())
+    }
+
+    #[test]
+    fn get_and_set_contents_round_trip_a_page() -> SdkResult<()> {
+        let mut inv = Inventory::new(InventoryKind::Chest(3));
+        let diamond = ItemStack::new(MaterialId::minecraft("diamond")?, 7)?;
+        let stone = ItemStack::new(MaterialId::minecraft("stone")?, 64)?;
+        inv.set(0, Some(diamond.clone()))?;
+        inv.set(26, Some(stone.clone()))?;
+
+        let contents = inv.get_contents();
+        assert_eq!(contents.len(), 27);
+        assert_eq!(contents[0], Some(diamond.clone()));
+        assert_eq!(contents[26], Some(stone.clone()));
+        assert_eq!(contents[1], None);
+
+        // Snapshot semantics: mutating the copy does not touch the inventory.
+        let mut copy = contents.clone();
+        copy[0] = None;
+        assert_eq!(inv.get(0)?, Some(&diamond));
+
+        let mut fresh = Inventory::new(InventoryKind::Chest(3));
+        fresh.set_contents(contents)?;
+        assert_eq!(fresh.size(), 27);
+        assert_eq!(fresh.get(0)?, Some(&diamond));
+        assert_eq!(fresh.get(26)?, Some(&stone));
+        Ok(())
+    }
+
+    #[test]
+    fn set_contents_rejects_a_resize_and_leaves_the_inventory_alone() -> SdkResult<()> {
+        let mut inv = Inventory::new(InventoryKind::Chest(1));
+        let stone = ItemStack::new(MaterialId::minecraft("stone")?, 1)?;
+        inv.set(0, Some(stone.clone()))?;
+
+        let before = inv.get_contents();
+        let err = inv.set_contents(vec![None; 27]);
+        assert!(matches!(err, Err(SdkError::InvalidArgument(_))));
+        assert_eq!(inv.get_contents(), before);
+        assert_eq!(inv.size(), 9);
+
+        let mut nine = vec![None; 9];
+        nine[0] = Some(stone);
+        inv.set_contents(nine)?;
+        assert_eq!(inv.get_contents().len(), 9);
+        assert_eq!(inv.get(0)?.map(|stack| stack.amount), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_view_set_title_refreshes_in_place() {
+        let mut view = InventoryView {
+            viewer: PlayerId(1),
+            top: Inventory::new(InventoryKind::Chest(1)),
+            bottom_kind: InventoryKind::Player,
+            title: Component::text("Page 1"),
+        };
+        view.set_title(Component::text("Page 2"));
+        assert_eq!(view.title, Component::text("Page 2"));
     }
 }

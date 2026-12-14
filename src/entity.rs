@@ -309,6 +309,9 @@ impl Equipment {
 /// type system. `with_equipment` is scoped for the same reason as
 /// [`World::with_block_entity`](crate::world::World::with_block_entity): a live
 /// adapter cannot hand out a borrowed slot from `&self`.
+///
+/// The callback is `&mut dyn FnMut`, so it cannot move an owned value out of its
+/// captures; use `Option::take` or clone (see `docs/STRUCTURAL_LIMITS.md`).
 pub trait EquipmentHolder: Entity {
     /// Runs `f` with the item in `slot` (`None` when empty), returning `false`
     /// without calling `f` when the entity has no such slot.

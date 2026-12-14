@@ -174,6 +174,194 @@ entry; no runtime replacement. That is a bound cost, not a per-block one.
 
 ---
 
+## 3. `CommandDispatch` — console commands from a plugin
+
+DeluxeMenus' `console:` action has no expression today. `CommandHost::commands_mut`
+is host-only; `ServerContext` has no dispatch; `Player::perform_command` runs as
+the player, not the console. `Bukkit#dispatchCommand` is marked `adapted` in
+`mapping.toml` but its note cites `CommandDispatcher::dispatch`, which plugins
+cannot reach: the rule is false today and must stay `missing` until this lands.
+
+### Shape
+
+```rust
+// src/command.rs
+pub trait CommandDispatch {
+    /// Parses and runs `command` as the console sender, attributed to `owner`.
+    ///
+    /// Parsing goes through the same dispatcher as a host-typed command, so
+    /// aliases and each command's own permission node apply. Recursion is
+    /// bounded by `MAX_DISPATCH_DEPTH`.
+    fn dispatch_console(
+        &mut self,
+        owner: CommandOwner<'_>,
+        command: &str,
+    ) -> SdkResult<CommandResult>;
+}
+
+impl ServerContext {
+    /// `None` when the host forbids plugins dispatching console commands.
+    ///
+    /// Required accessor, no default. `None` is a policy declaration, not an
+    /// inherited "off": a host that wants the capability implements
+    /// `CommandDispatch` and returns it.
+    fn command_dispatch_mut(&mut self) -> Option<&mut dyn CommandDispatch>;
+}
+```
+
+### Security semantics
+
+* `owner` is minted by `PluginContext`, so the call is attributed to one plugin;
+  the dispatcher records the name. A plugin cannot dispatch "as" another plugin.
+* The actor is `CommandActor::Console`, which is implicitly permitted every
+  node. That is the privilege escalation: this capability is **opt-in at the
+  host**, never on by default. A host that returns `Some` accepts that plugins
+  can run its console commands.
+* Recommended host policy, stated in the capability note: a host config
+  allowlist (`[console] plugins = ["deluxemenus"]` or a per-command list) or a
+  permission node checked against the plugin name. The SDK must not invent a
+  `sunrise.console` node itself; permission storage is the host's.
+* A host that returns `None` refuses the call; a plugin must handle `None`
+  explicitly, not assume success.
+* Recursion uses the existing dispatch-depth budget (`enter_dispatch`); a
+  dispatch at the limit is an error, not a queued call.
+
+### Mapping rules this flips
+
+`org/bukkit/Bukkit#dispatchCommand` (`command-actors`, currently falsely
+`adapted`) becomes genuinely `adapted` with the symbol
+`src/command.rs#CommandDispatch::dispatch_console`. `Player#performCommand`
+stays `adapted` on `Player::perform_command`.
+
+---
+
+## 4. Typed block-entity access (`Sign` etc.)
+
+The only path today is `World::with_block_entity` + `BlockEntityData::decode_from`.
+`decode_from` returns `Option` and `None` conflates three states: no block
+entity, a block entity the host did not populate, and a payload that does not
+decode. A host that never writes `sunrise:block_entity_data` makes every sign
+read silently empty - the silent-no-op class v3.9 removed elsewhere.
+
+### Shape
+
+```rust
+// src/world.rs
+#[non_exhaustive]
+pub enum BlockEntityView {
+    /// No block entity exists at this position.
+    Absent,
+    /// A block entity exists and decodes to a typed snapshot.
+    Typed(BlockEntityData),
+    /// A block entity exists, but this SDK has no typed variant for it (banner,
+    /// bed, skull, ...). The raw PDC is still reachable through
+    /// `with_block_entity`.
+    Unrepresentable,
+}
+
+impl World {
+    /// Reads the typed block entity at `pos`.
+    ///
+    /// Required: a host must distinguish the three states. It must not answer
+    /// `Absent` for a block entity it cannot decode, and it must not answer
+    /// `Typed` from an empty PDC.
+    fn block_entity(&self, pos: BlockPos) -> BlockEntityView;
+}
+```
+
+* `Absent` is the false-without-calling analogue for a read: there is nothing
+  there.
+* `Unrepresentable` is the honest third state; the plugin can fall back to
+  `with_block_entity` for raw data or skip. No silent empty sign.
+* `with_block_entity` stays for raw writes; `encode_into`/`decode_from` stay as
+  the codec, not as the plugin-facing read path.
+* Hosts must populate the typed view for the variants they support (Sign,
+  Chest, Spawner, Beacon today). A host that only stores raw PDC returns
+  `Unrepresentable`.
+* Cost: one required `World` method (a 6.0 break); no per-block event or
+  allocation beyond the typed value.
+
+### Mapping rules this flips
+
+The `org/bukkit/block/Sign` rules (`block-entity-data`, 128 call sites) keep
+`adapted` but gain the real symbol `src/world.rs#World::block_entity` +
+`BlockEntityView::Typed`; the note must say that a host which returns
+`Unrepresentable` is a visible limitation, not an empty sign. `Block#getState`
+and `getBlockData` can cite the same symbol instead of "with_block_entity +
+BlockEntityData".
+
+---
+
+## 5. Typed config access (the 188-line cost)
+
+DeluxeMenus needed 188 lines of tree walking and scalar coercion that Bukkit
+gives free, and `#[serde(untagged)]` turns a wrong scalar into `None` instead of
+a typed error with a path. The zero-dependency policy makes a TOML/YAML parser a
+scope trap, but it does not require the SDK to have no typed accessor at all.
+
+### Shape (additive; does not parse a format)
+
+```rust
+// src/config.rs
+#[non_exhaustive]
+pub enum ConfigValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    List(Vec<ConfigValue>),
+    Table(BTreeMap<String, ConfigValue>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    /// Dot-separated path, e.g. `"shops.default.buy-price"`.
+    pub path: String,
+    pub expected: &'static str,
+    /// `None` when the path is absent; `Some("string")` when the type is wrong.
+    pub found: Option<&'static str>,
+}
+
+pub trait TypedConfig {
+    /// `Ok(None)` when the path is absent; `Err` when it is present with the wrong kind.
+    fn get(&self, path: &str) -> Result<Option<ConfigValue>, ConfigError>;
+    fn get_bool(&self, path: &str) -> Result<Option<bool>, ConfigError>;
+    fn get_i64(&self, path: &str) -> Result<Option<i64>, ConfigError>;
+    fn get_f64(&self, path: &str) -> Result<Option<f64>, ConfigError>;
+    fn get_string(&self, path: &str) -> Result<Option<String>, ConfigError>;
+    fn get_list(&self, path: &str) -> Result<Option<Vec<ConfigValue>>, ConfigError>;
+    fn get_table(&self, path: &str) -> Result<Option<BTreeMap<String, ConfigValue>>, ConfigError>;
+    fn keys(&self, path: &str) -> Result<Option<Vec<String>>, ConfigError>;
+}
+```
+
+The plugin still parses its own format once (serde, or a tiny parser) into
+`ConfigValue`; the SDK owns typed navigation and the error, not the format. That
+removes the 188 lines of coercion and makes a wrong scalar a
+`ConfigError { path, expected, found }` instead of a silent `None`.
+
+Semantics:
+* missing path → `Ok(None)`;
+* present wrong kind → `Err(ConfigError { found: Some(..) })`;
+* `Int` is accepted where `Float` is requested (lossless widening) and `Float`
+  is not accepted where `Int` is requested;
+* no `untagged` fallback: an explicit `get::<T>` is a claim, and a mismatch is
+  an error;
+* `keys` is the `getKeys` path; without it a plugin cannot enumerate a section.
+
+### Mapping rules this flips (`missing` → `adapted`)
+
+`Configuration#getInt`, `getString`, `getBoolean`, `getDouble`,
+`getConfigurationSection`, `getStringList` and `getKeys` (`config-scoped-and-host`,
+all cost 2) cite `TypedConfig::get_*` / `keys`. `getKeys` needs the `keys` method;
+the rest map one-to-one.
+
+If DE1/DE7 reject the additive value tree, record the 188 lines and the silent
+`None` as the accepted price, and keep every configuration rule `missing`; do
+not mark it `adapted` on `ConfigStore::load_raw`.
+
+---
+
 ## Not proposed here
 
 * `Bukkit#getTPS` / `ServerStatus` accessor: exists as a value

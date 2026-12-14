@@ -264,6 +264,13 @@ impl RayTraceHit {
 /// A standalone [`MockWorld`] allocates its own ids, so attaching it to a server renumbers the
 /// entities it already holds. Attach worlds before spawning if you need ids that stay stable.
 ///
+/// # Structural limit: scoped callbacks are `&mut dyn FnMut`
+///
+/// Every scoped method here takes `&mut dyn FnMut(..)`, so a closure cannot move an owned value
+/// out of its captures (`E0507`) even though the host calls it once. Use `Option::take` or clone.
+/// `FnMut` keeps the trait object-safe; changing to `FnOnce` would remove `dyn World`. See
+/// `docs/STRUCTURAL_LIMITS.md`.
+///
 /// v3.2.0 migration: replace `entity`/`entity_mut`/`living_entity_mut` with
 /// [`World::with_entity`]/[`World::with_living_entity`], and `block_entity`/`block_entity_mut`
 /// with [`World::with_block_entity`].
@@ -342,8 +349,12 @@ pub trait World {
     /// cannot see entities must not silently return the block behind them, so
     /// `ray_trace` is required and [`World::ray_trace_blocks`] stays available
     /// when a caller really wants to ignore entities.
-    fn ray_trace(&self, start: Location, direction: Vec3, max_distance: f64)
-    -> Option<RayTraceHit>;
+    fn ray_trace(
+        &self,
+        start: Location,
+        direction: Vec3,
+        max_distance: f64,
+    ) -> Option<RayTraceHit>;
 
     /// Traces a ray against blocks only. Entities never appear in the result.
     fn ray_trace_blocks(
@@ -378,7 +389,11 @@ pub trait World {
     /// runtime [`EntityId`]; the adapter resolves it at this boundary. Required,
     /// not defaulted to `false`, so a host that cannot address players as
     /// entities is visible instead of silently treating the player as absent.
-    fn with_player_entity(&mut self, player: PlayerId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool;
+    fn with_player_entity(
+        &mut self,
+        player: PlayerId,
+        f: &mut dyn FnMut(&mut dyn Entity),
+    ) -> bool;
 
     /// Runs `f` with the entity named by [`EntityRef`].
     ///
@@ -566,10 +581,7 @@ impl MockWorld {
         if !include_entities {
             return block_hit.map(|(_, hit)| hit);
         }
-        match (
-            block_hit,
-            self.trace_entities(&start, direction, max_distance),
-        ) {
+        match (block_hit, self.trace_entities(&start, direction, max_distance)) {
             (Some((block_distance, block)), Some((entity_distance, entity))) => {
                 if block_distance <= entity_distance {
                     Some(block)
@@ -606,7 +618,8 @@ impl MockWorld {
                 let block = self.get_block(pos);
                 if block != air {
                     let face = previous.map_or(BlockFace::Self_, |prev| entered_face(prev, pos));
-                    let location = Location::at(start.world.clone(), point.x, point.y, point.z);
+                    let location =
+                        Location::at(start.world.clone(), point.x, point.y, point.z);
                     return Some((clamped, RayTraceHit::block(pos, location, face, block)));
                 }
                 previous = Some(pos);
@@ -891,7 +904,11 @@ impl World for MockWorld {
         true
     }
 
-    fn with_player_entity(&mut self, player: PlayerId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
+    fn with_player_entity(
+        &mut self,
+        player: PlayerId,
+        f: &mut dyn FnMut(&mut dyn Entity),
+    ) -> bool {
         let uuid = EntityUuid::new(player.as_u128());
         let Some(entity) = self.entities.iter_mut().find(|entity| entity.uuid == uuid) else {
             return false;
@@ -1215,8 +1232,7 @@ mod tests {
         let mut world = MockWorld::new(world_id.clone());
         let player = PlayerId::new(0x550e_8400_e29b_41d4_a716_4466_5544_0000);
         let spawn = Location::at(world_id.clone(), 5.0, 64.0, 0.5);
-        let zombie =
-            world.spawn_player_entity(player, NamespacedKey::minecraft("zombie")?, spawn)?;
+        let zombie = world.spawn_player_entity(player, NamespacedKey::minecraft("zombie")?, spawn)?;
 
         let start = Location::at(world_id.clone(), 0.5, 64.9, 0.5);
         let direction = Vec3::new(1.0, 0.0, 0.0);
@@ -1284,19 +1300,15 @@ mod tests {
         assert_eq!(seen, Some(runtime));
 
         let mut seen = None;
-        assert!(
-            world.with_entity_ref(EntityRef::Player(player), &mut |entity| {
-                seen = Some(entity.entity_uuid());
-            })
-        );
+        assert!(world.with_entity_ref(EntityRef::Player(player), &mut |entity| {
+            seen = Some(entity.entity_uuid());
+        }));
         assert_eq!(seen, Some(EntityUuid::new(player.as_u128())));
 
         let mut seen = None;
-        assert!(
-            world.with_entity_ref(EntityRef::Entity(runtime), &mut |entity| {
-                seen = Some(entity.entity_id());
-            })
-        );
+        assert!(world.with_entity_ref(EntityRef::Entity(runtime), &mut |entity| {
+            seen = Some(entity.entity_id());
+        }));
         assert_eq!(seen, Some(runtime));
 
         // The upper 64 bits are part of the identity: a truncated lookup fails.

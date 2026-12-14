@@ -132,7 +132,15 @@ impl TaskHandle {
 /// like [`FoliaHost::cancel_plugin`](crate::folia::FoliaHost::cancel_plugin), and lives on
 /// [`PluginHost::cancel_plugin_tasks`](crate::server::PluginHost::cancel_plugin_tasks).
 pub trait Scheduler {
-    fn schedule(
+    /// Schedules work whose callback receives **no** [`ServerContext`](crate::server::ServerContext).
+    ///
+    /// The name says what the signature cannot: the callback gets only a [`TaskHandle`], so it
+    /// cannot touch a world, a player, or the event bus. Use the Folia entity/region schedulers
+    /// when a repeating task must reach the server
+    /// ([`EntityScheduler::run_at_fixed_rate`](crate::folia::EntityScheduler::run_at_fixed_rate)
+    /// passes `&mut dyn ServerContext` on every run). Passing the server from this scheduler
+    /// would be a real API change, not a rename, and is deferred.
+    fn schedule_without_server(
         &mut self,
         owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
@@ -248,7 +256,7 @@ impl TestScheduler {
 }
 
 impl Scheduler for TestScheduler {
-    fn schedule(
+    fn schedule_without_server(
         &mut self,
         owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
@@ -324,13 +332,13 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
 
         let log1 = Arc::clone(&log);
-        let id1 = sched.schedule(
+        let id1 = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(move |_| push_log(&log1, "first")),
         );
         let log2 = Arc::clone(&log);
-        let id2 = sched.schedule(
+        let id2 = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(move |_| push_log(&log2, "second")),
@@ -362,7 +370,7 @@ mod tests {
         let count = Arc::new(Mutex::new(0u32));
 
         let c = Arc::clone(&count);
-        let Ok(id) = sched.schedule(
+        let Ok(id) = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Delayed(4),
             Box::new(move |_| {
@@ -394,7 +402,7 @@ mod tests {
         let runs = Arc::new(Mutex::new(0u32));
 
         let r = Arc::clone(&runs);
-        let Ok(id) = sched.schedule(
+        let Ok(id) = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 2,
@@ -423,7 +431,7 @@ mod tests {
     #[test]
     fn repeating_period_zero_is_rejected() {
         let mut sched = TestScheduler::new();
-        let res = sched.schedule(
+        let res = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
@@ -441,7 +449,7 @@ mod tests {
         let invocations = Arc::new(Mutex::new(0u32));
 
         let inv = Arc::clone(&invocations);
-        let Ok(id) = sched.schedule(
+        let Ok(id) = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
@@ -475,7 +483,7 @@ mod tests {
 
         let a_runs_c = Arc::clone(&a_runs);
         let b_slot_c = Arc::clone(&b_slot);
-        let Ok(id_a) = sched.schedule(
+        let Ok(id_a) = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
@@ -497,7 +505,7 @@ mod tests {
         };
 
         let b_runs_c = Arc::clone(&b_runs);
-        let Ok(id_b) = sched.schedule(
+        let Ok(id_b) = sched.schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
@@ -527,21 +535,21 @@ mod tests {
     fn cancel_and_host_teardown() {
         let mut sched = TestScheduler::new();
 
-        let Ok(id1) = sched.schedule(
+        let Ok(id1) = sched.schedule_without_server(
             SchedulerOwner::new("alpha"),
             TaskSchedule::Delayed(10),
             Box::new(|_| {}),
         ) else {
             panic!("expected schedule ok");
         };
-        let Ok(id2) = sched.schedule(
+        let Ok(id2) = sched.schedule_without_server(
             SchedulerOwner::new("alpha"),
             TaskSchedule::Delayed(10),
             Box::new(|_| {}),
         ) else {
             panic!("expected schedule ok");
         };
-        let Ok(id3) = sched.schedule(
+        let Ok(id3) = sched.schedule_without_server(
             SchedulerOwner::new("beta"),
             TaskSchedule::Delayed(10),
             Box::new(|_| {}),
@@ -575,7 +583,7 @@ mod tests {
         let mut scheduler = TestScheduler::new();
         let invocations = Arc::new(Mutex::new(0_u32));
         let invocations_cb = Arc::clone(&invocations);
-        let task_id = scheduler.schedule(
+        let task_id = scheduler.schedule_without_server(
             SchedulerOwner::new("oracle"),
             TaskSchedule::Repeating {
                 delay: 0,
@@ -602,7 +610,7 @@ mod tests {
 
         let b_after_cb = Arc::clone(&b_after_cancel);
         let b_cancelled_cb = Arc::clone(&b_cancelled);
-        let task_b = sibling_scheduler.schedule(
+        let task_b = sibling_scheduler.schedule_without_server(
             SchedulerOwner::new("oracle"),
             TaskSchedule::Repeating {
                 delay: 1,
@@ -619,7 +627,7 @@ mod tests {
 
         let a_count_cb = Arc::clone(&a_count);
         let b_cancelled_a = Arc::clone(&b_cancelled);
-        sibling_scheduler.schedule(
+        sibling_scheduler.schedule_without_server(
             SchedulerOwner::new("oracle"),
             TaskSchedule::Repeating {
                 delay: 0,
@@ -648,7 +656,7 @@ mod tests {
     #[test]
     fn a_callback_cannot_cancel_another_plugins_task() -> SdkResult<()> {
         let mut scheduler = TestScheduler::new();
-        let victim = scheduler.schedule(
+        let victim = scheduler.schedule_without_server(
             SchedulerOwner::new("beta"),
             TaskSchedule::Repeating {
                 delay: 1,
@@ -657,7 +665,7 @@ mod tests {
             Box::new(|_handle: &mut TaskHandle| {}),
         )?;
 
-        scheduler.schedule(
+        scheduler.schedule_without_server(
             SchedulerOwner::new("alpha"),
             TaskSchedule::Immediate,
             Box::new(move |handle: &mut TaskHandle| handle.cancel(victim)),
@@ -677,7 +685,7 @@ mod tests {
         let alpha = SchedulerOwner::new("alpha");
         let rogue = SchedulerOwner::new("rogue");
 
-        let Ok(victim) = sched.schedule(alpha, TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+        let Ok(victim) = sched.schedule_without_server(alpha, TaskSchedule::Delayed(10), Box::new(|_| {})) else {
             panic!("expected schedule ok");
         };
         assert_eq!(alpha.plugin_name(), "alpha");

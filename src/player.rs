@@ -168,6 +168,11 @@ pub trait Player {
     fn locale(&self) -> &str;
     fn send_resource_pack(&mut self, req: ResourcePackRequest);
 
+    /// Opens `inventory` and stores the live view.
+    ///
+    /// A title set on the inventory with [`Inventory::with_title`] wins; `title` is the fallback
+    /// used when the inventory carries none. Refresh an open view through
+    /// [`InventoryView::set_title`] instead of rebuilding it.
     fn open_inventory(&mut self, inventory: Inventory, title: Component) -> SdkResult<InventoryId>;
     fn close_inventory(&mut self);
     fn open_view(&self) -> Option<&InventoryView>;
@@ -583,6 +588,8 @@ impl Player for MockPlayer {
                 "cannot open inventory for an offline player".to_owned(),
             ));
         }
+        // The inventory's own title is the specific one; the argument is the fallback.
+        let title = inventory.title().cloned().unwrap_or(title);
         let (id, top) = if inventory.id() == InventoryId(0) {
             self.next_inventory_id = self.next_inventory_id.saturating_add(1);
             let assigned = InventoryId::new(self.next_inventory_id);
@@ -836,6 +843,39 @@ mod tests {
         // The trait reads the same f64 as the inherent player view: one type
         // across `Player` and `LivingEntity`.
         assert_eq!(player.health(), value);
+        Ok(())
+    }
+
+    #[test]
+    fn open_inventory_title_precedence_and_refresh() -> SdkResult<()> {
+        let world = WorldId::new("overworld")?;
+        let mut player = MockPlayer::new(
+            PlayerId::new(24),
+            "Titler",
+            Location::at(world, 0.0, 64.0, 0.0),
+        );
+
+        let titled = Inventory::new(InventoryKind::Chest(1)).with_title(Component::text("Own"));
+        player.open_inventory(titled, Component::text("Fallback"))?;
+        let view = player
+            .open_view()
+            .ok_or_else(|| SdkError::InvalidArgument("expected open view".to_owned()))?;
+        assert_eq!(view.title, Component::text("Own"));
+
+        if let Some(view) = player.open_view_mut() {
+            view.set_title(Component::text("Refreshed"));
+        }
+        assert_eq!(
+            player.open_view().map(|view| view.title.clone()),
+            Some(Component::text("Refreshed"))
+        );
+
+        let untitled = Inventory::new(InventoryKind::Chest(1));
+        player.open_inventory(untitled, Component::text("Fallback"))?;
+        assert_eq!(
+            player.open_view().map(|view| view.title.clone()),
+            Some(Component::text("Fallback"))
+        );
         Ok(())
     }
 
