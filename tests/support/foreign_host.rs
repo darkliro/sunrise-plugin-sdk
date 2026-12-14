@@ -618,4 +618,16 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
+
+    /// `with_container_world` is defaulted, so a host written before 4.0.0 keeps compiling and
+    /// reports "no container support" instead of gaining a required method.
+    #[test]
+    fn foreign_host_reports_no_container_capability() -> SdkResult<()> {
+        let mut host = ForeignHost::new();
+        let world = WorldId::new("overworld")?;
+        let mut called = false;
+        assert!(!host.with_container_world(&world, &mut |_view| called = true));
+        assert!(!called);
+        Ok(())
+    }
 }

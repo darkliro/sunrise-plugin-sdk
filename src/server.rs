@@ -23,7 +23,7 @@ use crate::plugin::{ServiceOwner, ServiceRegistry};
 use crate::recipe::RecipeRegistry;
 use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
 use crate::scoreboard::Scoreboard;
-use crate::world::{MockWorld, World};
+use crate::world::{ContainerWorld, MockWorld, World};
 
 pub const MAX_DISPATCH_DEPTH: usize = 16;
 
@@ -81,6 +81,24 @@ pub trait Server {
     /// Scoped and non-reentrant: the world view is authoritative, and the server stays mutably
     /// borrowed for the call, so `with_world` cannot be nested.
     fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool;
+
+    /// Runs `f` with container access for `id`, returning `false` without calling `f` when the
+    /// server has no such world or its worlds cannot reach containers.
+    ///
+    /// Container access is its own capability ([`ContainerWorld`]), not a [`World`] method, so it
+    /// is handed out as its own scoped view. A host that cannot reach containers keeps this
+    /// default, which is what plugins see as "this host has no container support".
+    ///
+    /// Scoped and non-reentrant for the same reason as [`ServerContext::with_world`].
+    fn with_container_world(
+        &mut self,
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
+    ) -> bool {
+        let _ = (id, f);
+        false
+    }
+
     fn world_ids(&self) -> Vec<WorldId>;
     /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
     /// live adapters may return join order.
@@ -128,6 +146,24 @@ pub trait ServerContext {
     /// });
     /// ```
     fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool;
+
+    /// Runs `f` with container access for `id`, returning `false` without calling `f` when the
+    /// server has no such world or its worlds cannot reach containers.
+    ///
+    /// Container access is its own capability ([`ContainerWorld`]), not a [`World`] method, so it
+    /// is handed out as its own scoped view. A host that cannot reach containers keeps this
+    /// default, which is what plugins see as "this host has no container support".
+    ///
+    /// Scoped and non-reentrant for the same reason as [`ServerContext::with_world`].
+    fn with_container_world(
+        &mut self,
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
+    ) -> bool {
+        let _ = (id, f);
+        false
+    }
+
     fn world_ids(&self) -> Vec<WorldId>;
     /// Loads an empty world; hosts without a world map return `SdkError::Unsupported`.
     fn create_world(&mut self, world_id: &WorldId) -> SdkResult<()> {
@@ -560,6 +596,18 @@ impl Server for MockServer {
         true
     }
 
+    fn with_container_world(
+        &mut self,
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
+    ) -> bool {
+        let Some(world) = self.worlds.get_mut(id) else {
+            return false;
+        };
+        f(world as &mut dyn ContainerWorld);
+        true
+    }
+
     fn world_ids(&self) -> Vec<WorldId> {
         self.worlds.keys().cloned().collect()
     }
@@ -615,6 +663,7 @@ mod tests {
 
     use super::*;
     use crate::actor::{CommandActor, VecMessageSink};
+    use crate::inventory::{Inventory, InventoryKind};
     use crate::item::MaterialId;
     use crate::live_host::LiveServerHost;
     use crate::plugin::CommandResult;
@@ -913,6 +962,36 @@ mod tests {
         assert_eq!(server.data_dir(), Path::new("srv/plugins"));
         assert!(server.logger().entries().is_empty());
         assert!(server.folia_handle().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn with_container_world_hands_out_the_container_capability() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let pos = BlockPos::new(4, 64, 4);
+        let mut world = MockWorld::new(world_id.clone());
+        world.set_container(pos, Inventory::new(InventoryKind::Chest(3)));
+        let mut server = MockServer::new();
+        server.add_world(world);
+
+        let mut reached = false;
+        assert!(server.with_container_world(&world_id, &mut |view| {
+            reached = view.with_container(pos, &mut |inventory| {
+                assert_eq!(inventory.kind(), InventoryKind::Chest(3));
+            });
+        }));
+        assert!(
+            reached,
+            "the container capability must reach the stored chest"
+        );
+
+        let mut absent_called = false;
+        assert!(
+            !server.with_container_world(&WorldId::new("nowhere")?, &mut |_view| {
+                absent_called = true;
+            })
+        );
+        assert!(!absent_called, "an unknown world must not run the closure");
         Ok(())
     }
 }

@@ -27,7 +27,7 @@ use crate::recipe::RecipeRegistry;
 use crate::scoreboard::Scoreboard;
 use crate::server::{CommandHost, DynScheduler, MockServer, PluginHost, Server, ServerContext};
 use crate::spatial::{ChunkPos, Location};
-use crate::world::World;
+use crate::world::{ContainerWorld, World};
 
 pub trait LiveServerBackend:
     Server + FeedbackSink + GlobalRegionScheduler + RegionScheduler + EntityScheduler + AsyncScheduler
@@ -690,6 +690,14 @@ impl ServerContext for LiveServerHost {
         self.server.with_world(id, f)
     }
 
+    fn with_container_world(
+        &mut self,
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
+    ) -> bool {
+        Server::with_container_world(&mut self.server, id, f)
+    }
+
     fn world_ids(&self) -> Vec<WorldId> {
         self.server.world_ids()
     }
@@ -880,6 +888,7 @@ mod tests {
     use crate::folia::FoliaTaskTarget;
     use crate::pdc::NamespacedKey;
     use crate::scheduler::TaskSchedule;
+    use crate::spatial::BlockPos;
     use crate::world::MockWorld;
 
     /// In v4 plugins, lifecycle handlers and every scheduler callback are `Send + Sync`, which is
@@ -892,6 +901,32 @@ mod tests {
         assert_send_sync::<MockServer>();
         assert_send_sync::<EventBus>();
     };
+
+    #[test]
+    fn plugin_context_reaches_containers_through_the_scoped_view() -> SdkResult<()> {
+        use crate::inventory::{Inventory, InventoryKind};
+
+        let mut host = LiveServerHost::new();
+        let world = WorldId::new("overworld")?;
+        let pos = BlockPos::new(2, 3, 4);
+        let mut world_view = MockWorld::new(world.clone());
+        world_view.set_container(pos, Inventory::new(InventoryKind::Chest(1)));
+        host.server_mut().add_world(world_view);
+
+        // The path a plugin actually has: one `&mut dyn ServerContext`.
+        let ctx: &mut dyn ServerContext = &mut host;
+        let mut reached = false;
+        assert!(ctx.with_container_world(&world, &mut |view| {
+            reached = view.with_container(pos, &mut |inventory| {
+                assert_eq!(inventory.kind(), InventoryKind::Chest(1));
+            });
+        }));
+        assert!(
+            reached,
+            "a plugin must reach the container through ServerContext"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_host_reference_can_be_shared_across_threads() {

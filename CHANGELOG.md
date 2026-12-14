@@ -36,6 +36,11 @@ callbacks are `Send + Sync`.
 
 ### Added
 
+- `ServerContext::with_container_world` (and `Server::with_container_world`) hands out the
+  `ContainerWorld` capability for one world as a scoped view. Making container access
+  `ContainerWorld`-only had left plugins without a way to reach the trait: `with_world` yields
+  `&mut dyn World`, which cannot be downcast to a capability trait. The method is defaulted to
+  `false`, so a host written before 4.0.0 keeps compiling and reports no container support.
 - `dispatch_event_observe`, `dispatch_sub_event_observe`, and `PluginContext::dispatch_observe`.
 
 ## [3.9.0] - 2026-12-13

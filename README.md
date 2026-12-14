@@ -198,9 +198,11 @@ Command registration is owner-checked across both primary names and aliases:
 
 `PluginHost: ServerContext + CommandHost + FoliaHost` is what `PluginManager` drives:
 
-- `ServerContext` — object-safe, scoped server view handed to plugins, events, and tasks: `with_world`, `with_player`, `online_players`, feedback, permissions, config, logger, scoreboard, recipes, admin lists, and scheduler access.
+- `ServerContext` — object-safe, scoped server view handed to plugins, events, and tasks: `with_world`, `with_container_world`, `with_player`, `online_players`, feedback, permissions, config, logger, scoreboard, recipes, admin lists, and scheduler access.
 - `CommandHost` — host-only `commands_mut()` for shutdown cleanup; deliberately not reachable from `ServerContext`.
 - `FoliaHost` — host-only `cancel_plugin(name)` used by rollback and disable.
+
+`with_container_world` is how a plugin reaches containers: `with_world` yields `&mut dyn World`, which cannot be upcast to a capability trait, so the `ContainerWorld` view is handed out on its own. Hosts that cannot reach containers keep the default and report `false`.
 
 `Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in `sunrise-main`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
 
