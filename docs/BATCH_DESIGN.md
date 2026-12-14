@@ -43,8 +43,12 @@ event diff — is **DE4's**. `take_blocks` is the landed host plumbing in the tr
 page owns the semantics of both; it does not prescribe field layouts.
 
 ```rust
-/// Borrowed owner token, minted only by PluginContext (crate-private constructor).
-pub struct BatchOwner<'a> { /* DE1's field */ }
+/// Owned owner token: 'static + Clone. Minted only by PluginContext::batch_owner()
+/// (crate-private constructor). Passed by reference so a stored token can open the
+/// next batch.
+#[derive(Clone, Debug)]
+pub struct BatchOwner { /* plugin: Arc<str> */ }
+impl BatchOwner { pub fn plugin_name(&self) -> &str; }
 
 /// Inclusive, single-world box.
 pub struct BatchRegion { /* DE1's layout */ }
@@ -98,7 +102,7 @@ pub struct BatchReport {
 pub trait BatchHost {
     fn open_batch(
         &mut self,
-        owner: BatchOwner<'_>,
+        owner: &BatchOwner,
         region: BatchRegion,
         options: BatchOptions,
     ) -> SdkResult<Box<dyn BatchHandle>>;
@@ -110,23 +114,25 @@ pub trait BatchHost {
     /// and the host enforces region and options.
     fn flush_batch(
         &mut self,
-        owner: BatchOwner<'_>,
+        owner: &BatchOwner,
         batch: Box<dyn BatchHandle>,
     ) -> SdkResult<BatchReport>;
 
     /// Host teardown: releases every batch `owner` has open and marks handles stale.
-    fn revoke_batches(&mut self, owner: BatchOwner<'_>) -> usize;
+    fn revoke_batches(&mut self, owner: &BatchOwner) -> usize;
 }
 
 /// Required on ServerContext, no default. None is an explicit declaration.
 fn batch_host(&mut self) -> Option<&mut dyn BatchHost>;
 ```
 
-**Signature delta recorded.** The landed `flush_batch(owner: BatchOwner<'_>, batch: Box<dyn
+**Signature delta recorded.** The landed `flush_batch(owner: &BatchOwner, batch: Box<dyn
 BatchHandle>)` is the page's contract; there is **no `flush_batch(payload)`**. The reason is sound:
 while `BatchHandle` is a trait, a plugin can implement it, so a concrete unforgeable payload cannot
 exist. The owner token plus the host-side lease registry is the authority: a forged handle can only
-refer to the owner's own lease, and the host enforces the region and options it opened.
+refer to the owner's own lease, and the host enforces the region and options it opened. The token is
+**owned** (`'static + Clone`) and passed by reference, so a plugin can store it at enable and reuse it
+for the next batch.
 
 **The page's one required option addition.** The landed options are
 `{ replace_block_entities, max_entries }`. The page requires one more semantic in the same set:
@@ -151,7 +157,8 @@ caller needs (for example vetoed positions and total). The page does not declare
 
 `PluginContext::batch_owner()` (`src/manager.rs:123`) is the only mint, exactly like
 `scheduler_owner()` (`src/manager.rs:117`). The token is presented again at flush; `BatchHost`
-compares it with the lease it recorded at open.
+compares it with the lease it recorded at open. `BatchHandle::region()` is informational: the host
+re-checks every staged entry against the region it recorded at `open_batch`, never the handle's.
 
 **Consequences of the landed shape that the page records (and does not hide).**
 
@@ -162,9 +169,11 @@ compares it with the lease it recorded at open.
   allocation the 105 ns/block scoped API already makes; at 1 M it is the exact cost the budget
   forbids. The host should use its own lease registry to reach the concrete buffer and treat
   `take_blocks` as the fallback (§12.12). DE4 must not let `take_blocks` dominate the flush.
-- `BatchOwner<'_>` is borrowed from `PluginContext`. A batch spans ticks, but a flush from a bare
-  scheduled task cannot name a `PluginContext` to mint the token. The page records this as a seam
-  gap for the operator anchor (§12.13); it does not pretend a stored token exists.
+- `BatchOwner` is owned, `'static`, and `Clone`, and the seam takes it by reference. A plugin stores
+  its token at enable; a scheduled task or a command handler can then open and flush. `SchedulerOwner`
+  and `FoliaOwner` remain borrowed, so **command-initiated scheduling is still deferred**; the release
+  claim is the pair "bulk mutation is usable from any slot (command handler or task callback);
+  command-initiated scheduling is deferred". §12.13 records the resolution and the anchor uses it.
 
 ### 1.1 Scope decision (ChestShop probe): a batch is a block write, not a transaction
 
@@ -270,6 +279,7 @@ impl BatchEvent {
     pub fn region(&self) -> &BatchRegion;
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
+    /// Lazy: materialises the change list on first call.
     pub fn iter(&self) -> BatchChanges<'_>;          // (pos, old, new), see §7
     /// Marks one changed position. Returns Err(InvalidArgument) for a position the
     /// batch does not change. Any veto aborts the whole batch.
@@ -299,6 +309,11 @@ impl EventBus {
 
 Rules, all normative:
 
+- **The diff is lazy.** `BatchEvent::iter()` materialises the change list on first call; a flush
+  with no listener builds no diff (§7). This removes the **false-positive region veto** (a protection
+  listener rejecting a whole box without looking at the actual changes). It does not remove
+  **over-veto**: if one position in the batch is protected, the atomic rule still rejects the whole
+  1 M batch. The lazy view changes what the listener inspects, not how far one veto reaches.
 - **One event per non-empty commit.** An empty or all-`unchanged` batch returns `Ok` and dispatches
   nothing. There is never a per-block event storm by default: with no subscriber the per-block path
   costs one armed check.
@@ -307,8 +322,8 @@ Rules, all normative:
   an error DE4 documents carrying up to `MAX_VETO_REPORT = 64` vetoed positions and the real total, and the world is unchanged. A single veto does not filter
   one block out of a million; partial application would be a silent ordering decision (§5) and would
   let a protection plugin's ledger disagree with the world.
-- **No un-cancel.** `set_cancelled(false)` after a veto is ignored. Otherwise a later listener can
-  clear a protection veto, which is the one failure a veto exists to prevent.
+- **No un-cancel (sticky whole-batch veto).** `set_cancelled(false)` after a veto is ignored. Otherwise
+a later listener can clear a protection veto, which is the one failure a veto exists to prevent.
 - **Monitor is observe-only.** Handlers run in priority order, `Monitor` last (the registry inserts by
   priority). A cancel or veto from a `Monitor` handler is discarded and recorded in the bus fault ring
   as a deny-path conformance fault (`EventBus::faults`). A rollback plugin therefore subscribes at
@@ -344,9 +359,8 @@ the cost explicit instead of hidden.
 
 ## 4. Decision 3 — Ownership: an unforgeable owner token plus a bounded region
 
-**Decision.** `open_batch` takes a `BatchOwner` and a `BatchRegion`; the host records both in the
-lease. The
-token is minted only by `PluginContext`, absent from the prelude, `pub(crate)`-constructed, and
+**Decision.** `open_batch` takes an `&BatchOwner` and a `BatchRegion`; the host records both in the
+lease. The token is minted only by `PluginContext`, absent from the prelude, `pub(crate)`-constructed, and
 covered by the same three `compile_fail` doctests as `SchedulerOwner` (`src/scheduler.rs:40-63`).
 Ownership is by possession, like every other token in the SDK: publishing a handle delegates control
 of that batch, and rustdoc says so rather than pretending to track identity. `flush_batch` compares
@@ -366,8 +380,9 @@ packed-position math, not the staged count; the staged count is bounded separate
 - A `set_block` outside the region is refused at the call, before the buffer is touched: DE4's
   out-of-region error, naming the position. Earlier staged entries remain staged; the failing call
   has no effect.
-- A flush re-checks every entry against the region in release builds too. A violation is an internal
-  bug surfaced as DE4's out-of-region error with the world unchanged, never a clamp.
+- A flush re-checks every staged entry against the **region it recorded at `open_batch`**, in release
+  builds too; it never trusts `handle.region()`. A violation is an internal bug surfaced as DE4's
+  out-of-region error with the world unchanged, never a clamp.
 - A batch changes block states only. It does not spawn, move, damage, or remove entities; does not
   set time, weather, border, difficulty, or game rules; does not schedule tasks or register anything;
   does not dispatch any event except the two in §3. A position holding a block entity is refused with
@@ -431,21 +446,21 @@ ownership" is not "isolation".
 **Decision.** `open_batch(&mut self, ...)` borrows the context only for the call; what it returns is
 an owned `Box<dyn BatchHandle>` that is `'static`, `Send + Sync`, and not `Clone`. It owns its buffer
 and does not borrow `ServerContext`, `PluginContext`, the world, or the plugin name. The owner token
-is **not** stored in the handle: the landed seam carries it alongside at flush. That split is what
-lets the handle span ticks, but it also means the flush slot must still be able to mint the token
-(§12.13).
+is separate, **owned**, `'static + Clone`, and the seam takes it by reference. A plugin stores the
+token at enable, so a scheduled task or a command handler can open or flush later; this is what makes
+the cross-tick batch usable.
 
 Consequences, all required:
 
 - A plugin stores the handle in its own state and stages across ticks, exactly as an edit session
-  does. It calls `ctx.batch_host()?.flush_batch(owner, batch)` when the edit is complete. `flush_batch`
+  does. It calls `ctx.batch_host()?.flush_batch(&owner, batch)` when the edit is complete. `flush_batch`
   **consumes** the handle; on success or any error the batch is closed and the region released, and
   the staging is gone. There is no retry with the same staging and no per-batch abort; dropping an
   unflushed handle discards the staging and frees the region.
 - A handle can be moved into a scheduler or Folia task, or held by an async callback; staging only
   needs `&mut self`. **Flush is not callable from an async callback, by signature**: async tasks
   receive a `FoliaSchedulerHandle` (`AsyncOnceTask`, `src/folia.rs:100`), not a
-  `&mut dyn ServerContext`, and `flush_batch` needs both the context and a `BatchOwner`. An async
+  `&mut dyn ServerContext`, and `flush_batch` needs both the context and a `&BatchOwner`. An async
   callback that owns a handle hands it to the server by submitting a `OnceTask` through
   `FoliaSchedulerHandle`; that task runs in `tick_folia`/the scheduler queue with a real context.
   There is **no async flush and no budget-aware flush**: it runs whole in the caller's server slot
@@ -586,13 +601,11 @@ file and the host impl in §12.9 are two fork paths the board must name before D
   cycling on `(x ^ z ^ (y * 3)) & 7`. Eight states force real palette work; one state would take the
   uniform-section fast path and measure nothing. The 16³ target sections are therefore non-uniform
   and each is fully rewritten — the WorldEdit terrain shape, not a sparse/mostly-unchanged box.
-- **Driver.** A test plugin opens one batch before the loop. Under the landed `BatchOwner<'_>` the
-  owner proof cannot be moved into a scheduled task (§12.13), so the 16-tick driver and the flush
-  slot are provisional: the flush must run where the token can be minted, and the anchor is not
-  runnable as specified until that seam gap is settled. Once it is, each of 16 ticks stages 65 536
-  `set_block` calls with reused palette states; the 16th tick calls `flush_batch` and then lets the
-  deferred section queues drain. The flush runs inside `plugin_tick` (`levels.rs:1684`), inside the
-  measured tick.
+- **Driver.** The test plugin's `on_enable` opens the batch, stores/clones the owned `BatchOwner`,
+  and schedules a repeating task that captures the token clone and the handle. No command-initiated
+  scheduling is needed. The task runs inside `plugin_tick` (`levels.rs:1684`), inside the measured
+  tick; each of 16 ticks stages 65 536 `set_block` calls, and the 16th calls
+  `ctx.batch_host()?.flush_batch(&owner, handle)` and lets the deferred section queues drain.
 - **Measured.** Every `ServerGame::tick_server_spans` duration (`levels.rs:1937`) from the first
   staging tick to the tick that drains the last queue entry: max and p99. Wall time over the same
   window. Stage time (`stage_ns`), commit time from `BatchReport::elapsed` (Capture + Build + Install +
@@ -662,7 +675,7 @@ flushes there.
   a listener cannot trigger a second flush. `MAX_DISPATCH_DEPTH` (`src/server.rs:31`) still bounds the
   ordinary event path.
 - **Async is excluded by type, not by a runtime check.** `flush_batch` needs `&mut dyn ServerContext`
-  and a `BatchOwner`; `AsyncOnceTask`/`AsyncRepeatingTask` (`src/folia.rs:100-102`) receive only a
+  and a `&BatchOwner`; `AsyncOnceTask`/`AsyncRepeatingTask` (`src/folia.rs:100-102`) receive only a
   `FoliaSchedulerHandle`, so a flush from an async callback does not compile. Staging there is legal
   but must be sliced; `advance_async` is greedy and inline, and a 1 M `set_block` loop is the Chunky
   5× dilation bug. The batch adds no async flush and no budget parameter.
@@ -803,7 +816,7 @@ DE1's field layouts or its error enum; it requires only:
 1. `open_batch(owner, region, options)`, with the page's required `per_block_veto` addition to the
    landed option set.
 2. `BatchRegion::new` is **fallible**; an invalid region is refused there.
-3. The flush call is `flush_batch(owner: BatchOwner<'_>, batch: Box<dyn BatchHandle>)`; the owner
+3. The flush call is `flush_batch(owner: &BatchOwner, batch: Box<dyn BatchHandle>)`; the owned token
    travels alongside the trait-object handle, not inside a payload.
 4. `revoke_batches(owner)` for host teardown.
 5. `BatchReport { applied, unchanged, block_entities_replaced, elapsed }`; `elapsed` is what the
@@ -833,7 +846,7 @@ useful template for that node, but it is not that node.
 **12.11 The async submission cap is stringly, and the batch must not inherit it.** The Chunky probe
 found the 128-pending cap rejects with `SdkError::PluginError(String)`, and asks for a typed
 `try_submit -> Err(Full)`. That is a Folia/taxonomy defect (a DE5 item), not a batch decision — but the
-batch is a consumer: its commit must not depend on async submission for correctness, because a
+batch is a consumer: its flush must not depend on async submission for correctness, because a
 stringly cap can reject queueing and cannot be matched by a caller. The batch's own refusals are
 DE4's typed errors, and `BatchHost` must not grow a second stringly path. If the plan wants typed
 `Full` in 6.0, that is a DE5 deliverable, not a DE3/DE4 one.
@@ -849,13 +862,13 @@ If either per-entry cost is unavoidable, the 47.7 ns/block flush target is at ri
 finding for DE1, not something DE4 can fix behind the trait. A borrowed-state or state-token
 accessor would remove it.
 
-**12.13 The borrowed owner token blocks a flush from a bare task, including the anchor's 16th tick.**
-`BatchOwner<'_>` is minted by `PluginContext` and borrows it; a scheduled task receives only a
-`ServerContext`. A cross-tick batch can be staged, but it cannot be flushed from the task that
-finishes the edit. The page records this as a seam gap, not as a solved lifetime: either the anchor
-flushes from a lifecycle slot that can mint the token, or the seam needs an owned/re-mintable
-owner proof. DE4 must not fake a token; the 1 M anchor is not runnable as specified until this is
-settled.
+**12.13 The owned token resolves the scheduled-task flush; the borrowed tokens stay borrowed.**
+`BatchOwner` is owned, `'static`, `Clone`, and taken by reference. A plugin stores its token at
+enable, and a scheduled task or a command handler can open or flush with it; that is why the anchor
+schedules from `on_enable` with a captured token and needs no command path. `SchedulerOwner` and
+`FoliaOwner` remain borrowed, so command-initiated scheduling is still deferred. The release claim
+pair is exact: **bulk mutation is usable from any slot (command handler or task callback);
+command-initiated scheduling is deferred.** No token seam gap remains.
 
 ---
 
