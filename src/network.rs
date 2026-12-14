@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::capabilities::HostTeardownToken;
 use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::identity::PlayerId;
 use crate::plugin::owner_generation_ceiling;
@@ -48,7 +49,7 @@ pub trait NetworkHost {
         host: &str,
     ) -> SdkResult<()>;
 
-    fn unregister_plugin_channels(&mut self, plugin: &str) -> usize;
+    fn unregister_plugin_channels(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize;
 }
 
 /// One outbound plugin message recorded by [`NetworkEngine`].
@@ -227,7 +228,7 @@ impl NetworkHost for NetworkEngine {
         Ok(())
     }
 
-    fn unregister_plugin_channels(&mut self, plugin: &str) -> usize {
+    fn unregister_plugin_channels(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
         let channels: Vec<String> = self
@@ -345,8 +346,8 @@ mod tests {
         engine.register_channel(&owner, "alpha:one")?;
         engine.register_channel(&owner, "alpha:two")?;
         engine.register_channel(&other, "beta:one")?;
-        assert_eq!(engine.unregister_plugin_channels("alpha"), 2);
-        assert_eq!(engine.unregister_plugin_channels("alpha"), 0);
+        assert_eq!(engine.unregister_plugin_channels(&HostTeardownToken::new(), "alpha"), 2);
+        assert_eq!(engine.unregister_plugin_channels(&HostTeardownToken::new(), "alpha"), 0);
         assert!(!engine.is_channel_registered("alpha:one"));
         assert!(!engine.is_channel_registered("alpha:two"));
         assert!(engine.is_channel_registered("beta:one"));

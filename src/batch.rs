@@ -38,6 +38,7 @@ use std::time::Instant;
 
 use crate::capabilities::{
     BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport,
+    HostTeardownToken,
 };
 use crate::error::{SdkError, SdkResult};
 use crate::event::{BatchDiff, BatchEvent, dispatch_batch};
@@ -912,7 +913,7 @@ impl BatchHost for ReferenceBatchHost {
         self.engine.revoke(owner)
     }
 
-    fn revoke_plugin_batches(&mut self, plugin: &str) -> usize {
+    fn revoke_plugin_batches(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.engine.revoke_by_plugin(plugin)
     }
 }
@@ -2012,7 +2013,7 @@ mod tests {
                 BatchOptions::default(),
             )
             .expect("opens");
-        assert_eq!(host.revoke_plugin_batches("worldedit"), 2);
+        assert_eq!(host.revoke_plugin_batches(&HostTeardownToken::new(), "worldedit"), 2);
         let mut old_batch = old_batch;
         let mut new_batch = new_batch;
         assert!(old_batch.set_block(BlockPos::new(0, 64, 0), stone()).is_err());
@@ -2025,7 +2026,7 @@ mod tests {
             host.flush_batch(&new, new_batch),
             Err(SdkError::PluginError(_))
         ));
-        assert_eq!(host.revoke_plugin_batches("worldedit"), 0);
+        assert_eq!(host.revoke_plugin_batches(&HostTeardownToken::new(), "worldedit"), 0);
         Ok(())
     }
 

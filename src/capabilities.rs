@@ -77,6 +77,30 @@ crate::plugin::define_owned_owner!(
     BatchOwner
 );
 
+/// Host-only token that gates plugin teardown methods on the capability traits.
+///
+/// Only crate-internal host teardown code constructs one, so external plugins cannot call any
+/// teardown method through the shared `ServerContext`.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::capabilities::HostTeardownToken;
+/// let _ = HostTeardownToken::new();
+/// ```
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::capabilities::HostTeardownToken;
+/// let _ = HostTeardownToken { _private: () };
+/// ```
+pub struct HostTeardownToken {
+    _private: (),
+}
+
+impl HostTeardownToken {
+    pub(crate) fn new() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// The block extent one batch may touch, in one world.
 ///
 /// Bounds are inclusive. [`new`](BatchRegion::new) refuses inverted corners instead of normalising them,
@@ -238,7 +262,7 @@ pub trait BatchHost {
 
     /// Host-side teardown: releases every batch held by any generation of `plugin`, marks their
     /// handles stale, and returns how many were revoked.
-    fn revoke_plugin_batches(&mut self, plugin: &str) -> usize;
+    fn revoke_plugin_batches(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize;
 }
 
 /// Names of the optional capabilities `host` answers, derived by probing the typed accessors.
@@ -310,7 +334,8 @@ mod tests {
     use crate::world::{BlockState, World};
 
     use super::{
-        BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport, capabilities,
+        BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport,
+        HostTeardownToken, capabilities,
     };
 
     /// A host that answers `batch_host` from a field, so the diagnostics view can be flipped.
@@ -409,7 +434,7 @@ mod tests {
         ) -> Option<crate::chunk_world::PregenStatus> {
             None
         }
-        fn cleanup_plugin(&mut self, _: &str) -> usize {
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
             0
         }
     }
@@ -478,10 +503,10 @@ mod tests {
         fn show_boss_bar(&mut self, _: PlayerId, _: &crate::feedback::BossBar) -> SdkResult<()> {
             unimplemented!()
         }
-        fn cleanup_plugin(&mut self, _: &str) -> usize {
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
             0
         }
-        fn cleanup_player(&mut self, _: PlayerId) -> usize {
+        fn cleanup_player(&mut self, _: &HostTeardownToken, _: PlayerId) -> usize {
             0
         }
     }
@@ -497,10 +522,10 @@ mod tests {
         fn transaction_count(&self, _: &crate::inventory_tx::InventoryTxOwner) -> usize {
             0
         }
-        fn abort_plugin_transactions(&mut self, _: &str) -> usize {
+        fn abort_plugin_transactions(&mut self, _: &HostTeardownToken, _: &str) -> usize {
             0
         }
-        fn on_player_disconnect(&mut self, _: PlayerId) -> usize {
+        fn on_player_disconnect(&mut self, _: &HostTeardownToken, _: PlayerId) -> usize {
             0
         }
     }
@@ -533,7 +558,7 @@ mod tests {
         ) -> SdkResult<()> {
             unimplemented!()
         }
-        fn unregister_plugin_channels(&mut self, _: &str) -> usize {
+        fn unregister_plugin_channels(&mut self, _: &HostTeardownToken, _: &str) -> usize {
             0
         }
     }
@@ -562,7 +587,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn revoke_plugin_batches(&mut self, _plugin: &str) -> usize {
+        fn revoke_plugin_batches(&mut self, _token: &HostTeardownToken, _plugin: &str) -> usize {
             unimplemented!()
         }
     }
@@ -825,7 +850,7 @@ mod tests {
             0
         }
 
-        fn revoke_plugin_batches(&mut self, plugin: &str) -> usize {
+        fn revoke_plugin_batches(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
             self.seen.push(plugin.to_owned());
             0
         }

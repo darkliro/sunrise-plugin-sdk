@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::capabilities::BatchOwner;
+use crate::capabilities::{BatchOwner, HostTeardownToken};
 use crate::chunk_world::ChunkTicketOwner;
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::{ConfigStore, ScopedConfigStore};
@@ -674,23 +674,23 @@ impl PluginManager {
         FoliaHost::cancel_plugin(server, name);
         // 4. open batches
         if let Some(batches) = server.batch_host() {
-            let _ = batches.revoke_plugin_batches(name);
+            let _ = batches.revoke_plugin_batches(&HostTeardownToken::new(), name);
         }
         // 5. chunk tickets and pregen jobs
         if let Some(chunks) = server.chunk_world_host() {
-            let _ = chunks.cleanup_plugin(name);
+            let _ = chunks.cleanup_plugin(&HostTeardownToken::new(), name);
         }
         // 6. display objects
         if let Some(display) = server.display_host() {
-            let _ = display.cleanup_plugin(name);
+            let _ = display.cleanup_plugin(&HostTeardownToken::new(), name);
         }
         // 7. open inventory transactions
         if let Some(txs) = server.inventory_tx_host() {
-            let _ = txs.abort_plugin_transactions(name);
+            let _ = txs.abort_plugin_transactions(&HostTeardownToken::new(), name);
         }
         // 8. plugin network channels and commands
         if let Some(network) = server.network_host() {
-            let _ = network.unregister_plugin_channels(name);
+            let _ = network.unregister_plugin_channels(&HostTeardownToken::new(), name);
         }
         server.commands_mut().unregister_plugin(name);
         server.revoke_plugin_generations(name);

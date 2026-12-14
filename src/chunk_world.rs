@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::capabilities::HostTeardownToken;
 use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::identity::{PlayerId, WorldId};
 use crate::plugin::owner_generation_ceiling;
@@ -185,7 +186,7 @@ pub trait ChunkWorldHost {
 
     fn pregen_status(&self, job: PregenJobId) -> Option<PregenStatus>;
 
-    fn cleanup_plugin(&mut self, plugin: &str) -> usize;
+    fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize;
 }
 
 #[derive(Clone, Debug)]
@@ -971,7 +972,7 @@ impl ChunkWorldHost for ChunkWorldEngine {
         self.pregen_jobs.get(&job).map(|job| job.status.clone())
     }
 
-    fn cleanup_plugin(&mut self, plugin: &str) -> usize {
+    fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         let tickets = self.revoke_tickets(plugin);
         let job_ids: Vec<PregenJobId> = self
             .pregen_jobs
@@ -1327,7 +1328,7 @@ mod tests {
             PregenRequest::new(overworld.clone(), ChunkPos::new(0, 0), ChunkPos::new(1, 0))?,
         )?;
         engine.add_chunk_ticket(&alpha_new, &overworld, ChunkPos::new(3, 0))?;
-        assert_eq!(engine.cleanup_plugin("alpha"), 2);
+        assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "alpha"), 2);
         assert_eq!(engine.pregen_status(job), None);
         assert_eq!(engine.ticket_count(&alpha_new), 0);
         assert_eq!(engine.ticket_count(&beta), 1);
@@ -1342,8 +1343,8 @@ mod tests {
         ));
         let fresh = token("alpha");
         engine.add_chunk_ticket(&fresh, &overworld, ChunkPos::new(4, 0))?;
-        assert_eq!(engine.cleanup_plugin("alpha"), 1);
-        assert_eq!(engine.cleanup_plugin("alpha"), 0);
+        assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "alpha"), 1);
+        assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "alpha"), 0);
         Ok(())
     }
 
@@ -1610,7 +1611,7 @@ mod tests {
             &alpha_b,
             PregenRequest::new(overworld.clone(), ChunkPos::new(1, 0), ChunkPos::new(1, 0))?,
         )?;
-        assert_eq!(engine.cleanup_plugin("alpha"), 3);
+        assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "alpha"), 3);
         assert_eq!(engine.pregen_status(job_a), None);
         assert_eq!(engine.pregen_status(job_b), None);
         assert!(engine.loaded_chunks(&overworld).is_empty());

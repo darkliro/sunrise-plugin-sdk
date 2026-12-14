@@ -6,6 +6,7 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::capabilities::HostTeardownToken;
 use crate::entity::EntityId;
 use crate::identity::PlayerId;
 use crate::inventory::Inventory;
@@ -147,9 +148,9 @@ pub trait InventoryTxHost {
 
     fn transaction_count(&self, owner: &InventoryTxOwner) -> usize;
 
-    fn abort_plugin_transactions(&mut self, plugin: &str) -> usize;
+    fn abort_plugin_transactions(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize;
 
-    fn on_player_disconnect(&mut self, player: PlayerId) -> usize;
+    fn on_player_disconnect(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize;
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -919,14 +920,14 @@ impl InventoryTxHost for InventoryTxEngine {
             .count()
     }
 
-    fn abort_plugin_transactions(&mut self, plugin: &str) -> usize {
+    fn abort_plugin_transactions(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         let mut state = self.lock();
         let cutoff = owner_generation_ceiling();
         state.revoked_before.insert(plugin.to_owned(), cutoff);
         state.abort_matching(|tx| tx.plugin == plugin, TxStatus::Revoked)
     }
 
-    fn on_player_disconnect(&mut self, player: PlayerId) -> usize {
+    fn on_player_disconnect(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize {
         self.invalidate(InventoryRef::Player(player))
     }
 }
@@ -1176,7 +1177,7 @@ mod tests {
             }
         }
 
-        fn abort_plugin_transactions(&mut self, plugin: &str) -> usize {
+        fn abort_plugin_transactions(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let cutoff = owner_generation_ceiling();
             let before = state.open;
@@ -1186,7 +1187,7 @@ mod tests {
             before
         }
 
-        fn on_player_disconnect(&mut self, player: PlayerId) -> usize {
+        fn on_player_disconnect(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stale_players.insert(player);
             let before = state.open;
@@ -1257,7 +1258,7 @@ mod tests {
         let mut tx = host.begin_transaction(&owner).expect("begin");
         tx.reserve(&[from, to]).expect("reserve");
         tx.transfer(from, to, 6).expect("stage");
-        host.on_player_disconnect(alice);
+        host.on_player_disconnect(&HostTeardownToken::new(), alice);
         assert_eq!(tx.commit(), Err(TxError::StaleInventory));
         assert_eq!(host.amount(&from), 6);
         assert_eq!(host.amount(&to), 0);
@@ -1268,7 +1269,7 @@ mod tests {
     fn revoked_generation_rejects_begin_and_fresh_generation_is_accepted() {
         let mut host = MockTxHost::new();
         let old = InventoryTxOwner::with_generation("shop", next_owner_generation());
-        host.abort_plugin_transactions("shop");
+        host.abort_plugin_transactions(&HostTeardownToken::new(), "shop");
         assert!(matches!(
             host.begin_transaction(&old),
             Err(TxError::OwnerRevoked)
@@ -1392,7 +1393,7 @@ mod tests {
         // Still reserved, no escrow: the source stack has not moved yet.
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(8));
         assert_eq!(engine.get_item(&to), None);
-        assert_eq!(engine.on_player_disconnect(alice), 1);
+        assert_eq!(engine.on_player_disconnect(&HostTeardownToken::new(), alice), 1);
         assert_eq!(tx.commit(), Err(TxError::StaleInventory));
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(8));
         assert_eq!(engine.get_item(&to), None);
@@ -1623,7 +1624,7 @@ mod tests {
         let mut tx = engine.begin_transaction(&old).expect("begin");
         tx.reserve(&[from, to]).expect("reserve");
         tx.transfer(from, to, 2).expect("stage");
-        assert_eq!(engine.abort_plugin_transactions("shop"), 1);
+        assert_eq!(engine.abort_plugin_transactions(&HostTeardownToken::new(), "shop"), 1);
         assert_eq!(tx.commit(), Err(TxError::OwnerRevoked));
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(4));
         assert_eq!(engine.get_item(&to), None);

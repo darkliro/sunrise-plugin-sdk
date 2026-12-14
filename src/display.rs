@@ -1,7 +1,8 @@
 //! Host-rendered per-player display surface and packet budget.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::capabilities::HostTeardownToken;
 use crate::component::{Component, NamedColor};
 use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::feedback::BossBar;
@@ -144,9 +145,9 @@ pub trait DisplayHost {
     /// display surface; takes precedence over the server-global scoreboard.
     fn show_boss_bar(&mut self, player: PlayerId, bar: &BossBar) -> SdkResult<()>;
 
-    fn cleanup_plugin(&mut self, plugin: &str) -> usize;
+    fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize;
 
-    fn cleanup_player(&mut self, player: PlayerId) -> usize;
+    fn cleanup_player(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize;
 }
 
 pub const TICKS_PER_SECOND: u32 = 20;
@@ -263,6 +264,7 @@ pub struct DisplayEngine {
     dirty: BTreeSet<DirtyKey>,
     last_emit_tick: BTreeMap<DirtyKey, u64>,
     packets: Vec<DisplayPacket>,
+    pending_removals: VecDeque<DisplayPacket>,
     revoked_before: BTreeMap<String, u64>,
 }
 
@@ -297,6 +299,7 @@ impl DisplayEngine {
             dirty: BTreeSet::new(),
             last_emit_tick: BTreeMap::new(),
             packets: Vec::new(),
+            pending_removals: VecDeque::new(),
             revoked_before: BTreeMap::new(),
         }
     }
@@ -361,6 +364,7 @@ impl DisplayEngine {
     pub fn tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
         self.sync_window();
+        self.drain_pending_removals();
         self.pump(false);
     }
 
@@ -373,6 +377,7 @@ impl DisplayEngine {
 
     /// Emits every pending update regardless of coalescing delay, as far as the byte cap allows.
     pub fn flush(&mut self) {
+        self.drain_pending_removals();
         self.pump(true);
     }
 
@@ -438,13 +443,42 @@ impl DisplayEngine {
 
     fn try_emit(&mut self, packet: DisplayPacket, force: bool) -> bool {
         let size = packet_bytes(&packet);
-        let cap = self.budget.bytes_per_second;
-        if !force && self.used_bytes.saturating_add(size) > cap {
+        if !force && !self.try_reserve(size) {
+            return false;
+        }
+        if force {
+            self.used_bytes = self.used_bytes.saturating_add(size);
+        }
+        self.packets.push(packet);
+        true
+    }
+
+    fn try_reserve(&mut self, size: usize) -> bool {
+        if self.used_bytes.saturating_add(size) > self.budget.bytes_per_second {
             return false;
         }
         self.used_bytes = self.used_bytes.saturating_add(size);
-        self.packets.push(packet);
         true
+    }
+
+    fn emit_removal(&mut self, packet: DisplayPacket) {
+        let size = packet_bytes(&packet);
+        if !self.try_reserve(size) {
+            self.pending_removals.push_back(packet);
+            return;
+        }
+        self.packets.push(packet);
+    }
+
+    fn drain_pending_removals(&mut self) {
+        while let Some(packet) = self.pending_removals.pop_front() {
+            let size = packet_bytes(&packet);
+            if !self.try_reserve(size) {
+                self.pending_removals.push_front(packet);
+                break;
+            }
+            self.packets.push(packet);
+        }
     }
 
     fn emit_key(&mut self, key: &DirtyKey) -> bool {
@@ -687,7 +721,7 @@ impl DisplayHost for DisplayEngine {
             self.active_sidebar.remove(&player);
         }
         self.clear_sidebar_player(player);
-        self.try_emit(DisplayPacket::ResetSidebar { player }, false);
+        self.emit_removal(DisplayPacket::ResetSidebar { player });
         Ok(())
     }
 
@@ -751,12 +785,9 @@ impl DisplayHost for DisplayEngine {
         }
         self.teams.remove(name);
         self.clear_team(name);
-        self.try_emit(
-            DisplayPacket::RemoveTeam {
-                name: name.to_owned(),
-            },
-            false,
-        );
+        self.emit_removal(DisplayPacket::RemoveTeam {
+            name: name.to_owned(),
+        });
         Ok(())
     }
 
@@ -813,7 +844,7 @@ impl DisplayHost for DisplayEngine {
         }
         self.boss_bars.remove(&handle);
         self.clear_boss_bar(handle);
-        self.try_emit(DisplayPacket::RemoveBossBar { handle }, false);
+        self.emit_removal(DisplayPacket::RemoveBossBar { handle });
         Ok(())
     }
 
@@ -826,7 +857,7 @@ impl DisplayHost for DisplayEngine {
         Ok(())
     }
 
-    fn cleanup_plugin(&mut self, plugin: &str) -> usize {
+    fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
         let mut removed = 0;
@@ -872,7 +903,7 @@ impl DisplayHost for DisplayEngine {
         removed
     }
 
-    fn cleanup_player(&mut self, player: PlayerId) -> usize {
+    fn cleanup_player(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize {
         let mut removed = 0;
         if let Some(handle) = self.active_sidebar.remove(&player) {
             self.sidebars.remove(&handle);
@@ -1067,7 +1098,7 @@ mod tests {
         engine.set_sidebar(&other, p3, &text("other"), &[text("x")])?;
         engine.set_team(&other, TeamSpec::new("team-b"))?;
         engine.take_packets();
-        let removed = engine.cleanup_plugin("plugin-a");
+        let removed = engine.cleanup_plugin(&HostTeardownToken::new(), "plugin-a");
         assert_eq!(removed, 4);
         let packets = engine.take_packets();
         assert_eq!(
@@ -1086,7 +1117,10 @@ mod tests {
         assert!(engine.team("team-a").is_none());
         assert!(engine.team("team-b").is_some());
         assert!(engine.boss_bar(handle).is_none());
-        assert_eq!(engine.cleanup_plugin("plugin-a"), 0);
+        assert_eq!(
+            engine.cleanup_plugin(&HostTeardownToken::new(), "plugin-a"),
+            0
+        );
         assert!(matches!(
             engine.set_team(&owner, TeamSpec::new("late")),
             Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
@@ -1104,7 +1138,7 @@ mod tests {
         engine.set_sidebar(&owner, p, &text("t"), &[text("line")])?;
         engine.show_boss_bar(p, &bar("shim"))?;
         engine.take_packets();
-        assert_eq!(engine.cleanup_player(p), 2);
+        assert_eq!(engine.cleanup_player(&HostTeardownToken::new(), p), 2);
         let packets = engine.take_packets();
         assert_eq!(
             packets,
@@ -1116,7 +1150,7 @@ mod tests {
         assert!(engine.active_sidebar(p).is_none());
         assert!(engine.player_boss_bar(p).is_none());
         engine.take_packets();
-        assert_eq!(engine.cleanup_player(p), 0);
+        assert_eq!(engine.cleanup_player(&HostTeardownToken::new(), p), 0);
         assert!(engine.packets().is_empty());
         Ok(())
     }
@@ -1215,7 +1249,7 @@ mod tests {
             Some(&DisplayPacket::ResetSidebar { player: p })
         );
         assert!(engine.active_sidebar(p).is_none());
-        assert_eq!(engine.cleanup_player(p), 0);
+        assert_eq!(engine.cleanup_player(&HostTeardownToken::new(), p), 0);
         Ok(())
     }
 
@@ -1239,6 +1273,12 @@ mod tests {
             engine.remove_sidebar(&owner, sidebar),
             Err(SdkError::InvalidArgument(_))
         ));
+        engine.advance_ticks(TICKS_PER_SECOND);
+        assert_eq!(engine.packets().len(), 2);
+        assert_eq!(
+            engine.packets().last(),
+            Some(&DisplayPacket::ResetSidebar { player: p })
+        );
 
         let mut engine = DisplayEngine::with_budget(budget.clone());
         let owner = DisplayOwner::new("plugin-b");
@@ -1248,6 +1288,14 @@ mod tests {
         engine.remove_team(&owner, "t")?;
         assert_eq!(engine.packets().len(), 1);
         assert_eq!(engine.bytes_used_in_window(), used);
+        engine.advance_ticks(TICKS_PER_SECOND);
+        assert_eq!(engine.packets().len(), 2);
+        assert_eq!(
+            engine.packets().last(),
+            Some(&DisplayPacket::RemoveTeam {
+                name: "t".to_owned()
+            })
+        );
 
         let boss_budget = PacketBudget {
             bytes_per_second: 24,
@@ -1262,6 +1310,12 @@ mod tests {
         engine.remove_boss_bar(&owner, handle)?;
         assert_eq!(engine.packets().len(), 1);
         assert_eq!(engine.bytes_used_in_window(), used);
+        engine.advance_ticks(TICKS_PER_SECOND);
+        assert_eq!(engine.packets().len(), 2);
+        assert_eq!(
+            engine.packets().last(),
+            Some(&DisplayPacket::RemoveBossBar { handle })
+        );
 
         let zero = PacketBudget {
             bytes_per_second: 0,
@@ -1274,7 +1328,7 @@ mod tests {
         engine.set_team(&owner, TeamSpec::new("team-d"))?;
         let handle = engine.create_boss_bar(&owner, &bar("boss"))?;
         engine.take_packets();
-        assert_eq!(engine.cleanup_plugin("plugin-d"), 3);
+        assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "plugin-d"), 3);
         assert_eq!(engine.take_packets().len(), 3);
         assert!(engine.boss_bar(handle).is_none());
 
@@ -1283,7 +1337,7 @@ mod tests {
         engine.set_sidebar(&owner, p, &text("t"), &[text("a")])?;
         engine.show_boss_bar(p, &bar("shim"))?;
         engine.take_packets();
-        assert_eq!(engine.cleanup_player(p), 2);
+        assert_eq!(engine.cleanup_player(&HostTeardownToken::new(), p), 2);
         assert_eq!(engine.take_packets().len(), 2);
         Ok(())
     }

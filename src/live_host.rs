@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
-use crate::capabilities::BatchHost;
+use crate::capabilities::{BatchHost, HostTeardownToken};
 use crate::chunk_world::{
     ChunkTicketId, ChunkTicketOwner, ChunkWorldHost, PregenJobId, PregenRequest, PregenStatus,
     WorldCreateOptions,
@@ -1263,7 +1263,7 @@ impl ChunkWorldHost for LiveServerHost {
         None
     }
 
-    fn cleanup_plugin(&mut self, plugin: &str) -> usize {
+    fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
         let before = self.chunk_tickets.len();

@@ -223,7 +223,6 @@ fn chunk_world_and_chunk_event_surface() -> SdkResult<()> {
     );
     assert!(ChunkWorldHost::delete_world(&mut engine, &owner, &world)?);
     assert_eq!(engine.revoke_tickets("chunky"), 0);
-    let _ = ChunkWorldHost::cleanup_plugin(&mut engine, "chunky");
 
     let load = ChunkLoadEvent::new(world.clone(), chunk, true);
     let unload = ChunkUnloadEvent::new(world.clone(), chunk, true);
@@ -295,8 +294,7 @@ fn display_surface() -> SdkResult<()> {
     engine.tick();
     engine.advance_ticks(2);
     engine.flush();
-    assert!(engine.cleanup_player(player) >= 1);
-    let _ = engine.cleanup_plugin("hud");
+    assert!(engine.player_boss_bar(player).is_some());
 
     Ok(())
 }
@@ -337,7 +335,7 @@ fn network_surface() -> SdkResult<()> {
     assert!(network.transfers().is_empty());
     network.unregister_channel(&owner, "proxy:main")?;
     network.register_channel(&owner, "proxy:main")?;
-    assert_eq!(network.unregister_plugin_channels("proxy"), 1);
+    assert!(network.is_channel_registered("proxy:main"));
 
     Ok(())
 }
@@ -403,8 +401,6 @@ fn inventory_transaction_surface() -> SdkResult<()> {
     assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(3));
     assert_eq!(engine.get_item(&to).map(|item| item.amount), Some(2));
     assert_eq!(engine.open_transaction_count(), 0);
-    assert_eq!(engine.abort_plugin_transactions("shop"), 0);
-    let _ = engine.on_player_disconnect(PlayerId::new(1));
     for error in [
         TxError::TxConflict,
         TxError::OwnerRevoked,
