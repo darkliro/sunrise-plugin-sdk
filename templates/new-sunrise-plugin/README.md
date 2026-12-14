@@ -77,14 +77,14 @@ Welcome to Sunrise!
 Sharing the plugin means sharing this crate: every server that uses it adds the crate to its
 build and rebuilds, and there is no plugin bundle or library artifact to publish. A path
 dependency is only good while the SDK checkout is present. Before publishing or
-sharing the plugin, point the dependency at the 4.1.0 release tag:
+sharing the plugin, point the dependency at the 5.0.0 release tag:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v4.1.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v5.0.0" }
 ```
 
-Keep `ApiVersion::new(4, 1)` in `plugin_meta()` in sync with the SDK you depend on. A host
+Keep `ApiVersion::new(5, 0)` in `plugin_meta()` in sync with the SDK you depend on. A host
 accepts a plugin whose API major matches and whose minor is not newer than its own — a 4.1
 host still accepts a 4.0 plugin — and refuses one that requires a newer minor. Since 4.1 an
 unversioned plugin (`api_version: None`) is refused at load, so always declare the version.
