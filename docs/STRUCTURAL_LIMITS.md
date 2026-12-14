@@ -29,7 +29,7 @@ Workarounds at the call site:
 ```rust
 // Move an owned payload through a slot instead of out of the capture.
 let mut payload: Option<i32> = Some(7);
-player.with_pdc(&mut |pdc| {
+entity.with_pdc(&mut |pdc| {
     if let Some(value) = payload.take() {
         pdc.set(key.clone(), PdcValue::Int(value));
     }
@@ -38,7 +38,7 @@ player.with_pdc(&mut |pdc| {
 // Or clone once; most values here (ItemStack, Component, PDC values) are cheap
 // relative to a host round-trip.
 let payload = "hello".to_owned();
-player.with_pdc(&mut |pdc| pdc.set(key.clone(), PdcValue::String(payload.clone())));
+entity.with_pdc(&mut |pdc| pdc.set(key.clone(), PdcValue::String(payload.clone())));
 ```
 
 Changing the shape to `FnOnce` would require either a different trait object per
