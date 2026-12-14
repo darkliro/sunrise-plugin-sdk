@@ -107,7 +107,11 @@ pub mod prelude {
         BatchHandle, BatchHost, BatchOptions, BatchRegion, BatchReport, capabilities,
     };
     pub use crate::chunk_world::{
-        ChunkTicketId, ChunkWorldHost, PregenJobId, PregenRequest, PregenStatus, WorldCreateOptions,
+        ChunkTicketId, ChunkWorldConfig, ChunkWorldEngine, ChunkWorldHost,
+        DEFAULT_CHUNK_GEN_TICK_BUDGET, DEFAULT_GLOBAL_TICKET_CAP,
+        DEFAULT_MAX_LOADED_CHUNKS_PER_WORLD, DEFAULT_MAX_QUEUED_PREGEN_JOBS,
+        DEFAULT_MAX_TICKETS_PER_PLUGIN, PregenJobId, PregenRequest, PregenStatus,
+        PregenTickReport, WorldCreateOptions,
     };
     pub use crate::combat::{DamageCause, DamageSource};
     pub use crate::command::{
@@ -122,7 +126,8 @@ pub mod prelude {
     };
     pub use crate::data_components::{DataComponentMap, ItemRarity};
     pub use crate::display::{
-        BossBarHandle, DisplayHost, PacketBudget, SidebarHandle, TeamSortOrder, TeamSpec,
+        BossBarHandle, DisplayEngine, DisplayHost, DisplayPacket, PacketBudget, SidebarHandle,
+        TICKS_PER_SECOND, TeamSortOrder, TeamSpec,
     };
     pub use crate::entity::{
         Entity, EntityId, EntityRef, EntityUuid, Equipment, EquipmentHolder, EquipmentSlot,
@@ -141,8 +146,9 @@ pub mod prelude {
     };
     pub use crate::events::{
         AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,
-        EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, EventResult, InteractAction,
-        InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent, PlayerInteractEvent,
+        ChunkLoadEvent, ChunkPopulateEvent, ChunkUnloadEvent, EntityDamageEvent, EntityDeathEvent,
+        EntitySpawnEvent, EventResult, InteractAction, InventoryClickEvent, InventoryCloseEvent,
+        InventoryDragEvent, InventoryInteractEvent, InventoryOpenEvent, PlayerInteractEvent,
         PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent, SignChangeEvent,
     };
     pub use crate::feedback::{
@@ -162,7 +168,7 @@ pub mod prelude {
         Inventory, InventoryHolder, InventoryKind, InventorySection, InventoryView,
     };
     pub use crate::inventory_tx::{
-        InventoryRef, InventorySlot, InventoryTx, InventoryTxHost, TxError,
+        InventoryRef, InventorySlot, InventoryTx, InventoryTxEngine, InventoryTxHost, TxError,
     };
     pub use crate::item::{ItemStack, MaterialId};
     pub use crate::item_meta::{
@@ -178,7 +184,7 @@ pub mod prelude {
     pub use crate::nbt::{
         DEBUG_DEPTH, MAX_DEPTH, MAX_STRING_BYTES, NbtCompound, NbtError, NbtValue,
     };
-    pub use crate::network::NetworkHost;
+    pub use crate::network::{NetworkEngine, NetworkHost, PlayerTransfer, PluginMessage};
     pub use crate::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
     pub use crate::permission::{
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
@@ -186,7 +192,7 @@ pub mod prelude {
     pub use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
     pub use crate::plugin::{
         ApiVersion, CURRENT_API_VERSION, CommandResult, PluginMeta, ServiceOwner, ServiceRegistry,
-        ThreadingMode,
+        ThreadingMode, owner_generation_ceiling,
     };
     pub use crate::potion::{PotionEffect, PotionEffectType};
     pub use crate::progression::{
@@ -197,7 +203,9 @@ pub mod prelude {
         ShapelessRecipe, SmithingTransformRecipe, SmithingTrimRecipe, StonecuttingRecipe,
     };
     // `DynScheduler` is intentionally omitted from prelude to avoid E0034 method ambiguity with `Scheduler`.
-    pub use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
+    pub use crate::scheduler::{
+        Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler, TickBudget, TickBudgetTelemetry,
+    };
     pub use crate::scoreboard::{
         DisplaySlot, Objective, ObjectiveRenderType, Scoreboard, Team, TeamOption, TeamOptionStatus,
     };

@@ -29,7 +29,7 @@ const STATE_FILE: &str = "state.txt";
 
 #[must_use]
 pub fn plugin_meta() -> PluginMeta {
-    PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")).with_api_version(ApiVersion::new(6, 0))
+    PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")).with_api_version(ApiVersion::new(7, 0))
 }
 
 pub struct TemplatePlugin {
@@ -162,9 +162,9 @@ mod tests {
         let meta = plugin_meta();
         assert_eq!(meta.name, PLUGIN_NAME);
         assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(meta.api_version, Some(ApiVersion::new(6, 0)));
+        assert_eq!(meta.api_version, Some(ApiVersion::new(7, 0)));
         assert!(
-            ApiVersion::new(6, 0).is_compatible_with(CURRENT_API_VERSION),
+            ApiVersion::new(7, 0).is_compatible_with(CURRENT_API_VERSION),
             "the template must negotiate against the SDK it is built with"
         );
     }

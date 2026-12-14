@@ -2,6 +2,84 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [7.0.0] - 2026-12-14
+
+Breaking release. Crate version `7.0.0`, `CURRENT_API_VERSION` is `{ major: 7, minor: 0 }`. A 7.0
+host **rejects every 6.x plugin**, so re-pin to `v7.0.0` and re-declare `ApiVersion::new(7, 0)` in
+the same move. Every break has a migration section in
+[MIGRATING-6.x-TO-7.0.md](MIGRATING-6.x-TO-7.0.md).
+
+Release claim: "every capability seam is real in 7.0: world lifecycle and chunk tickets, display,
+inventory transactions, and network channels are owner-bound and generation-checked, and owned
+tokens stay valid across lifecycle hooks until the plugin is disabled or reloaded."
+
+### Changed (breaking)
+
+- **Every owner token is owned and generation-tagged.** `SchedulerOwner` and `FoliaOwner` lose
+  their lifetime and become `Clone + Send + Sync + 'static`; `BatchOwner` gains a generation; new
+  `ChunkTicketOwner`, `DisplayOwner`, `InventoryTxOwner`, and `NetworkOwner` tokens join them.
+  Constructors remain `pub(crate)`, and no token type is exported from the prelude. Scheduler,
+  Folia, batch, and capability methods take `&Owner` instead of by value. `PluginContext` mints
+  tokens via `scheduler_owner`, `folia_owner`, `batch_owner`, `chunk_ticket_owner`,
+  `display_owner`, `inventory_tx_owner`, and `network_owner`. `PluginHost` gains required
+  `revoke_plugin_generations(name)`; `PluginManager::cleanup_plugin` is public. Tokens from a
+  revoked generation fail with `ScheduleError::OwnerRevoked`/`TxError::OwnerRevoked`, and queued
+  work from that generation is drained without running.
+- **`ServerContext` gains required accessors.** `chunk_world_host`, `display_host`,
+  `inventory_tx_host`, `network_host`, `player_by_entity`, `is_primary_thread`, and `tick_phase`
+  have no default bodies; every host answers explicitly. `TickPhase` is a new non-exhaustive enum
+  (`Idle`, `PreTick`, `Tick`, `PostTick`). `LiveServerHost` provides the chunk-world capability,
+  answers `None` for the other three reference capabilities, resolves `player_by_entity` through
+  its worlds, and reports itself as primary thread with `TickPhase::Idle`.
+- **World lifecycle consolidated into `ChunkWorldHost`.** The defaulted
+  `ServerContext::create_world`, `unload_world`, and `delete_world` methods are removed;
+  world lifecycle now lives behind the owner-bound `ChunkWorldHost` capability alongside chunk
+  tickets and pre-generation.
+- **`WorldUuid` identifies worlds.** `World` gains defaulted `uuid()`
+  (`WorldUuid::for_world_id`), `MockWorld` gains `with_uuid`, and container inventory references
+  use `WorldUuid`. `ChunkWorldHost` exposes UUID lookup and scoped access by UUID.
+- **`SdkError::Schedule(ScheduleError)`.** New `ScheduleError` (`QueueFull { pending, cap }`,
+  `TickBudgetExceeded`, `OwnerRevoked`, `Unsupported`) with `From<ScheduleError>`. The pending-task
+  cap now returns `ScheduleError::QueueFull` instead of `PluginError`/`InvalidArgument`; revoked
+  owners and tick-budget overruns return the typed schedule errors. `TestScheduler` and
+  `TestFoliaScheduler` gain `TickBudget` (soft 2 ms / hard 5 ms defaults), `TickBudgetTelemetry`,
+  and `set_tick_budget`/`tick_budget`/`tick_budget_telemetry`/`is_over_budget`; over-budget
+  plugins skip remaining due tasks for that tick.
+- **Typed `ConfigStore`.** `ConfigStore` adds defaulted `get_string`, `get_bool`, `get_i64`,
+  `get_f64`, `set`, `add_default`, and `get_keys`, with new `ConfigValue`
+  (`String`, `Bool`, `I64`, `F64`). `MemoryConfigStore`, `FileConfigStore`, and
+  `ScopedConfigStore` implement them; type mismatches return `SdkError::ConfigError`, while
+  raw-only custom stores keep the `SdkError::Unsupported` default.
+
+### Added
+
+- **Chunk, world lifecycle, ticket, and pre-generation capability.** New `chunk_world` module:
+  `ChunkWorldHost`, `ChunkWorldEngine`, `ChunkTicketId`, `PregenJobId`, `WorldCreateOptions`,
+  `PregenRequest`, `PregenStatus`, `ChunkWorldConfig`, `PregenTickReport`, and defaults
+  `DEFAULT_MAX_TICKETS_PER_PLUGIN`, `DEFAULT_GLOBAL_TICKET_CAP`,
+  `DEFAULT_CHUNK_GEN_TICK_BUDGET`, `DEFAULT_MAX_QUEUED_PREGEN_JOBS`, and
+  `DEFAULT_MAX_LOADED_CHUNKS_PER_WORLD`. `events` adds `ChunkLoadEvent`, `ChunkUnloadEvent`, and
+  `ChunkPopulateEvent`.
+- **Display capability.** New `display` module: `DisplayHost`, `DisplayEngine`, `DisplayOwner`,
+  `PacketBudget`, `SidebarHandle`, `BossBarHandle`, `TeamSpec`, `TeamSortOrder`, `DisplayPacket`,
+  and `TICKS_PER_SECOND`, covering owner-bound sidebars, teams, boss bars, budgeting, coalescing,
+  and cleanup.
+- **Inventory transaction engine.** New `inventory_tx` module: `InventoryTxHost`, `InventoryTx`,
+  `InventoryTxEngine`, `InventoryTxOwner`, `InventoryRef`, `InventorySlot`, and `TxError`, with
+  total-order locking, double-chest canonicalization, stale invalidation hooks, click/drag
+  suppression scopes, and panic-safe rollback. `events` adds `InventoryDragEvent` and
+  `InventoryInteractEvent`.
+- **Network capability.** New `network` module: `NetworkHost`, `NetworkEngine`, `NetworkOwner`,
+  `PluginMessage`, and `PlayerTransfer`, covering owner-bound plugin channels and player
+  transfers.
+- **Entity and player surface.** `Projectile::shooter` in `entity_ext`; `Attribute::from_key`;
+  defaulted `Entity` metadata flags, `LivingEntity` attributes/potion effects, and `Player`
+  hand/armor helpers; `MockWorld` implements the metadata flags and `MockWorld::spawn_player_entity`
+  backs the new `player_by_entity` lookup. `WorldUuid` lives in `world`.
+- **Prelude exports.** The prelude now re-exports the 7.0 engines, configs, reports, constants,
+  events, `TickBudget`, `TickBudgetTelemetry`, and `owner_generation_ceiling` (never the owner
+  token types).
+
 ## [6.0.0] - 2026-12-14
 
 Breaking release. Crate version `6.0.0`, `CURRENT_API_VERSION` is `{ major: 6, minor: 0 }`. A 6.0

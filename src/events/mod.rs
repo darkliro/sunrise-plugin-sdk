@@ -17,7 +17,8 @@ pub use block::{
 pub use chunk::{ChunkLoadEvent, ChunkPopulateEvent, ChunkUnloadEvent};
 pub use entity::{EntityChangeBlockEvent, EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent};
 pub use inventory::{
-    InventoryClickEvent, InventoryCloseEvent, InventoryMoveItemEvent, InventoryOpenEvent,
+    InventoryClickEvent, InventoryCloseEvent, InventoryDragEvent, InventoryInteractEvent,
+    InventoryMoveItemEvent, InventoryOpenEvent,
 };
 pub use player::{
     AsyncChatEvent, AsyncPlayerPreLoginEvent, ChatRenderer, EventResult, InteractAction,
