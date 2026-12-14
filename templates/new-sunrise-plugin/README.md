@@ -17,7 +17,7 @@ running it on a server means building it into that server (see [Install](#instal
 | `PluginMeta` with a negotiated `ApiVersion` | `plugin_meta()` |
 | Owner-bound command with a required argument | `on_enable` → `register_command` |
 | Owner-bound event subscription | `on_enable` → `subscribe::<PlayerJoinEvent>` |
-| Plugin-scoped config store | `load_or_default_raw(ctx.config(), ...)` |
+| Plugin-scoped config store | `load_or_default_raw(&ctx.config(), ...)` |
 | Per-plugin logger | `ctx.logger()` |
 | Per-plugin data directory | `ctx.data_dir()` and the `state.txt` marker |
 | Teardown of plugin-owned state | `on_disable` |

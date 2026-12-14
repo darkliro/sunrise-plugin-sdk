@@ -609,7 +609,7 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     let counters = Arc::new(CleanupCounters::default());
     let mut manager = PluginManager::new();
     manager.register(Box::new(CleanupPlugin {
-        meta: PluginMeta::new("cleanup", "1.0.0"),
+        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
         counters: Arc::clone(&counters),
     }))?;
     manager.enable_all(&mut host)?;
@@ -617,10 +617,16 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     assert_eq!(manager.state("cleanup"), Some(&PluginState::Enabled));
     assert_eq!(host.event_bus().listener_count_for::<CleanupPing>(), 1);
     assert_eq!(host.commands().command_count(), 1);
+    // 4.1.0 re-homes the plugin store under its own namespace: the write lands at the scoped
+    // path and the host root stays untouched, which is the isolation the re-home exists for.
     assert_eq!(
-        host.server().config().load_raw("plugin.toml")?.as_deref(),
+        host.server()
+            .config()
+            .load_raw("cleanup/plugin.toml")?
+            .as_deref(),
         Some("enabled = true")
     );
+    assert_eq!(host.server().config().load_raw("plugin.toml")?, None);
     assert_eq!(host.server().logger().entries().len(), 1);
     assert_eq!(
         counters.data_dir().as_deref(),

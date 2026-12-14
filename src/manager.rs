@@ -538,7 +538,7 @@ impl PluginManager {
             }
             None => {
                 return Err(SdkError::PluginError(format!(
-                    "plugin '{name}' does not declare an api_version; add .with_api_version(ApiVersion::new({}, 0)) to its PluginMeta",
+                    "'{name}' does not declare an api_version; add .with_api_version(ApiVersion::new({}, 0)) to its PluginMeta",
                     CURRENT_API_VERSION.major
                 )));
             }
@@ -995,7 +995,10 @@ mod tests {
 
         // The host store is rooted at the plugins directory; the plugin scope is its name.
         assert_eq!(
-            host.server().config().load_raw("env/settings.toml")?.as_deref(),
+            host.server()
+                .config()
+                .load_raw("env/settings.toml")?
+                .as_deref(),
             Some("enabled = true")
         );
         assert_eq!(host.server().config().load_raw("settings.toml")?, None);
@@ -1071,11 +1074,17 @@ mod tests {
 
         // Same file name, different plugin scopes: no collision in the single host store.
         assert_eq!(
-            host.server().config().load_raw("alpha/config.txt")?.as_deref(),
+            host.server()
+                .config()
+                .load_raw("alpha/config.txt")?
+                .as_deref(),
             Some("who = \"alpha\"\n")
         );
         assert_eq!(
-            host.server().config().load_raw("beta/config.txt")?.as_deref(),
+            host.server()
+                .config()
+                .load_raw("beta/config.txt")?
+                .as_deref(),
             Some("who = \"beta\"\n")
         );
         assert_eq!(host.server().config().load_raw("config.txt")?, None);
@@ -1095,7 +1104,8 @@ mod tests {
             }
 
             fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-                ctx.config().save_raw("config.txt", "scope = \"plugin\"\n")?;
+                ctx.config()
+                    .save_raw("config.txt", "scope = \"plugin\"\n")?;
                 ctx.host_config()
                     .save_raw("host.txt", "scope = \"host\"\n")?;
 
@@ -1133,7 +1143,10 @@ mod tests {
         );
         assert_eq!(host.server().config().load_raw("config.txt")?, None);
         assert_eq!(
-            host.server().config().load_raw("shared/config.txt")?.as_deref(),
+            host.server()
+                .config()
+                .load_raw("shared/config.txt")?
+                .as_deref(),
             Some("scope = \"plugin\"\n")
         );
         Ok(())
@@ -1175,11 +1188,18 @@ mod tests {
         manager.enable_all(&mut host)?;
 
         assert_eq!(
-            greeting.lock().map(|guard| guard.clone()).unwrap_or_default().as_deref(),
+            greeting
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+                .as_deref(),
             Some("hello = \"default\"\n")
         );
         assert_eq!(
-            host.server().config().load_raw("helper/config.txt")?.as_deref(),
+            host.server()
+                .config()
+                .load_raw("helper/config.txt")?
+                .as_deref(),
             Some("hello = \"default\"\n")
         );
         Ok(())
@@ -1198,7 +1218,7 @@ mod tests {
         assert_eq!(
             manager.state("legacy"),
             Some(&PluginState::Failed(
-                "plugin 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(4, 0)) to its PluginMeta"
+                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(4, 0)) to its PluginMeta"
                     .to_owned()
             ))
         );

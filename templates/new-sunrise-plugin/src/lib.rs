@@ -61,7 +61,7 @@ impl Plugin for TemplatePlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let config = load_or_default_raw(ctx.config(), CONFIG_FILE, DEFAULT_GREETING)?;
+        let config = load_or_default_raw(&ctx.config(), CONFIG_FILE, DEFAULT_GREETING)?;
         self.greeting = greeting_from(&config).to_owned();
 
         let data_dir = ctx.data_dir();

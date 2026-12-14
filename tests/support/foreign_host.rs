@@ -29,7 +29,7 @@ use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
 use sunrise_plugin_sdk::lifecycle::{PluginLogger, RecordingLogger};
 use sunrise_plugin_sdk::permission::{AllowAll, PermissionProvider};
 use sunrise_plugin_sdk::player::{OfflinePlayer, Player};
-use sunrise_plugin_sdk::plugin::{CommandResult, ServiceRegistry};
+use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, ServiceRegistry};
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scheduler::TestScheduler;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
@@ -531,7 +531,7 @@ mod tests {
     }
 
     fn rogue_meta() -> PluginMeta {
-        PluginMeta::new("rogue", "1.0.0")
+        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(4, 1))
     }
 
     #[test]

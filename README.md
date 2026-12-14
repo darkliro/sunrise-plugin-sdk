@@ -158,7 +158,7 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 
 Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a context for another plugin's name; the compile-fail doctests in the source enforce it.
 
-`config()` is scoped per plugin: the config store is rooted at `plugins/<name>/`, the same root as `data_dir()`, so two plugins that both read `config.txt` cannot collide. A separate explicit accessor exposes the host-shared store for the rare legitimate cross-plugin or host-config read; the default path is the plugin's own namespace, never the shared one.
+`config()` is scoped per plugin: the config store is rooted at `plugins/<name>/`, the same root as `data_dir()`, so two plugins that both read `config.txt` cannot collide. `PluginContext::host_config()` exposes the host-shared store for the rare legitimate cross-plugin or host-config read; the default path is the plugin's own namespace, never the shared one.
 
 ## Architecture & Security contract
 
