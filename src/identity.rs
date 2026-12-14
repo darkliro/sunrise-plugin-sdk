@@ -112,10 +112,27 @@ impl PlayerRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+/// A world name.
+///
+/// The original case is preserved: `WorldId::new("MyWorld").as_str()` returns
+/// `"MyWorld"`, so a host's `World#getName` round-trips. Comparisons (`Eq`,
+/// `Ord`, `Hash`) use the lowercase form captured at construction, so they stay
+/// case-insensitive and existing map lookups keep working.
+///
+/// This is deliberately an `Eq`-vs-`Display` inconsistency: `"Overworld"` and
+/// `"overworld"` compare equal but print differently. It is the same contract a
+/// case-insensitive filesystem key has, and the alternative - case-sensitive
+/// equality - would silently split one world into two map entries.
+///
+/// Serialization writes the original case, so a round-trip through serde
+/// preserves it.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String"))]
-pub struct WorldId(String);
+pub struct WorldId {
+    name: String,
+    key: String,
+}
 
 impl WorldId {
     pub fn new(name: impl Into<String>) -> SdkResult<Self> {
@@ -124,23 +141,66 @@ impl WorldId {
         if trimmed.is_empty() {
             return Err(SdkError::InvalidWorldId(raw));
         }
-        Ok(Self(trimmed.to_lowercase()))
+        let name = trimmed.to_owned();
+        Ok(Self {
+            key: name.to_lowercase(),
+            name,
+        })
     }
 
+    /// The name exactly as the host supplied it, minus surrounding whitespace.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.name
+    }
+
+    /// The lowercase comparison key. Stable for the lifetime of this id.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+impl PartialEq for WorldId {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for WorldId {}
+
+impl std::hash::Hash for WorldId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+impl PartialOrd for WorldId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WorldId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for WorldId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.name)
     }
 }
 
 impl fmt::Display for WorldId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.name)
     }
 }
 
 impl AsRef<str> for WorldId {
     fn as_ref(&self) -> &str {
-        &self.0
+        &self.name
     }
 }
 
@@ -286,16 +346,38 @@ mod tests {
     }
 
     #[test]
-    fn world_id_normalization_and_traits() -> SdkResult<()> {
+    fn world_id_preserves_case_and_compares_ignoring_it() -> SdkResult<()> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
         let w1 = WorldId::new("  Overworld  ")?;
         let w2: WorldId = "OVERWORLD".parse()?;
+        let w3 = WorldId::new("overworld")?;
+
+        // The name round-trips; comparisons stay case-insensitive.
+        assert_eq!(w1.as_str(), "Overworld");
+        assert_eq!(w1.as_ref(), "Overworld");
+        assert_eq!(w1.to_string(), "Overworld");
+        assert_eq!(w1.key(), "overworld");
         assert_eq!(w1, w2);
-        assert_eq!(w1.as_str(), "overworld");
-        assert_eq!(w1.as_ref(), "overworld");
-        assert_eq!(w1.to_string(), "overworld");
+        assert_eq!(w1, w3);
+        assert_eq!(w1.cmp(&w3), std::cmp::Ordering::Equal);
+
+        let hash = |id: &WorldId| {
+            let mut hasher = DefaultHasher::new();
+            id.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&w1), hash(&w2));
+        assert_eq!(hash(&w1), hash(&w3));
+
+        // Display differs while Eq holds: documented, pinned on purpose.
+        assert_ne!(w1.to_string(), w3.to_string());
+        assert_eq!(w1, w3);
 
         let nether = WorldId::new("world_nether")?;
         assert!(w1 < nether);
+        assert_eq!(WorldId::new("ALPHA")?.as_str(), "ALPHA");
         Ok(())
     }
 

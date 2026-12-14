@@ -2,20 +2,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::block_data::BlockFace;
 use crate::component::Component;
-use crate::entity::{Entity, EntityId, EntityUuid, LivingEntity};
+use crate::entity::{Entity, EntityId, EntityRef, EntityUuid, LivingEntity};
 use crate::environment::{
     Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
 };
 use crate::error::{SdkError, SdkResult};
-use crate::identity::WorldId;
+use crate::geometry::Aabb;
+use crate::identity::{PlayerId, WorldId};
 use crate::inventory::Inventory;
 use crate::item::{ItemStack, MaterialId};
 use crate::pdc::{NamespacedKey, PersistentDataContainer};
 use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use crate::world_services::BoundingBox;
 
-const MAX_RAY_TRACE_DISTANCE: f64 = 512.0;
+/// Hosts clamp every ray to this distance, matching Bukkit's documented 512-block
+/// ceiling. A longer `max_distance` is accepted and clamped, never sampled past
+/// the cap.
+pub const MAX_RAY_TRACE_DISTANCE: f64 = 512.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -157,6 +162,10 @@ impl Entity for MockEntity {
         &self.pdc
     }
 
+    fn pdc_mut(&mut self) -> &mut PersistentDataContainer {
+        &mut self.pdc
+    }
+
     fn persistent_data(&self) -> Option<&[u8]> {
         self.persistent_data.as_deref()
     }
@@ -198,12 +207,55 @@ impl LivingEntity for MockEntity {
     }
 }
 
+/// A ray trace hit: a block, an entity, or both.
+///
+/// `block` is `Some` only when the hit surface is a block; `entity` is `Some`
+/// only when it is an entity. At most one is `Some` in a single hit, because a
+/// trace returns the nearest surface. `face` is the face the ray entered
+/// through, and `hit_location` is the exact point along the ray.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct RayTraceHit {
     pub block_pos: BlockPos,
     pub hit_location: Location,
-    pub block: BlockState,
+    pub face: BlockFace,
+    pub block: Option<BlockState>,
+    pub entity: Option<EntityId>,
+}
+
+impl RayTraceHit {
+    /// A block-surface hit.
+    pub fn block(
+        block_pos: BlockPos,
+        hit_location: Location,
+        face: BlockFace,
+        block: BlockState,
+    ) -> Self {
+        Self {
+            block_pos,
+            hit_location,
+            face,
+            block: Some(block),
+            entity: None,
+        }
+    }
+
+    /// An entity-surface hit.
+    pub fn entity(
+        entity: EntityId,
+        block_pos: BlockPos,
+        hit_location: Location,
+        face: BlockFace,
+    ) -> Self {
+        Self {
+            block_pos,
+            hit_location,
+            face,
+            block: None,
+            entity: Some(entity),
+        }
+    }
 }
 
 /// A world view. Entity ids spawned through any world are unique across every world on the
@@ -279,6 +331,21 @@ pub trait World {
     ) -> SdkResult<()>;
     fn strike_lightning(&mut self, location: Location, effect_only: bool) -> SdkResult<EntityId>;
     fn biome(&self, pos: BlockPos) -> NamespacedKey;
+    /// Traces a ray against blocks **and** entities.
+    ///
+    /// Returns the nearest surface. `face` is the entered face and
+    /// `hit_location` the exact point. `direction` need not be normalized; a
+    /// zero, NaN or infinite direction returns `None`. `max_distance` is clamped
+    /// to [`MAX_RAY_TRACE_DISTANCE`].
+    ///
+    /// This is the honest replacement for a blocks-only trace: a host that
+    /// cannot see entities must not silently return the block behind them, so
+    /// `ray_trace` is required and [`World::ray_trace_blocks`] stays available
+    /// when a caller really wants to ignore entities.
+    fn ray_trace(&self, start: Location, direction: Vec3, max_distance: f64)
+    -> Option<RayTraceHit>;
+
+    /// Traces a ray against blocks only. Entities never appear in the result.
     fn ray_trace_blocks(
         &self,
         start: Location,
@@ -303,6 +370,27 @@ pub trait World {
     /// so it cannot call `with_entity` again.
     /// Authoritative: adapters keep no cached entity state, writes go straight to the live entity.
     fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool;
+
+    /// Runs `f` with the live entity for `player`, returning `false` without
+    /// calling `f` when that player has no entity in this world.
+    ///
+    /// A player's stable id is a 128-bit uuid, so it is not the host's 64-bit
+    /// runtime [`EntityId`]; the adapter resolves it at this boundary. Required,
+    /// not defaulted to `false`, so a host that cannot address players as
+    /// entities is visible instead of silently treating the player as absent.
+    fn with_player_entity(&mut self, player: PlayerId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool;
+
+    /// Runs `f` with the entity named by [`EntityRef`].
+    ///
+    /// Runtime ids take [`World::with_entity`]; players take
+    /// [`World::with_player_entity`], so no player id is truncated into a
+    /// runtime id.
+    fn with_entity_ref(&mut self, target: EntityRef, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
+        match target {
+            EntityRef::Entity(id) => self.with_entity(id, f),
+            EntityRef::Player(player) => self.with_player_entity(player, f),
+        }
+    }
 
     /// Same contract as [`World::with_entity`], narrowed to a living entity.
     fn with_living_entity(
@@ -420,6 +508,22 @@ impl MockWorld {
         self.entities.iter().map(MockEntity::snapshot).collect()
     }
 
+    /// Spawns a mock entity whose uuid is `player`, so it is reachable through
+    /// [`World::with_player_entity`] and [`World::with_entity_ref`].
+    pub fn spawn_player_entity(
+        &mut self,
+        player: PlayerId,
+        kind: NamespacedKey,
+        location: Location,
+    ) -> SdkResult<EntityId> {
+        let entity_id = self.allocate_entity_id();
+        let mut entity =
+            MockEntity::from_snapshot(EntitySnapshot::new(entity_id.0, kind, location));
+        entity.uuid = EntityUuid::new(player.as_u128());
+        self.entities.push(entity);
+        Ok(entity_id)
+    }
+
     pub fn set_environment(&mut self, environment: Environment) {
         self.environment = environment;
     }
@@ -441,12 +545,140 @@ impl MockWorld {
     fn allocate_entity_id(&mut self) -> EntityId {
         EntityId(self.entity_ids.fetch_add(1, Ordering::Relaxed))
     }
+
+    fn trace_ray(
+        &self,
+        start: Location,
+        direction: Vec3,
+        max_distance: f64,
+        include_entities: bool,
+    ) -> Option<RayTraceHit> {
+        if !max_distance.is_finite() || max_distance < 0.0 {
+            return None;
+        }
+        let max_distance = max_distance.min(MAX_RAY_TRACE_DISTANCE);
+        if !start.x.is_finite() || !start.y.is_finite() || !start.z.is_finite() {
+            return None;
+        }
+        let direction = direction.normalized()?;
+
+        let block_hit = self.trace_blocks(start.clone(), direction, max_distance);
+        if !include_entities {
+            return block_hit.map(|(_, hit)| hit);
+        }
+        match (
+            block_hit,
+            self.trace_entities(&start, direction, max_distance),
+        ) {
+            (Some((block_distance, block)), Some((entity_distance, entity))) => {
+                if block_distance <= entity_distance {
+                    Some(block)
+                } else {
+                    Some(entity)
+                }
+            }
+            (Some((_, hit)), None) | (None, Some((_, hit))) => Some(hit),
+            (None, None) => None,
+        }
+    }
+
+    fn trace_blocks(
+        &self,
+        start: Location,
+        direction: Vec3,
+        max_distance: f64,
+    ) -> Option<(f64, RayTraceHit)> {
+        const STEP: f64 = 0.1;
+        let air = BlockState::air();
+        let mut previous: Option<BlockPos> = None;
+        let mut distance: f64 = 0.0;
+
+        loop {
+            let clamped = distance.min(max_distance);
+            let point = Vec3::new(
+                start.x + direction.x * clamped,
+                start.y + direction.y * clamped,
+                start.z + direction.z * clamped,
+            );
+            let pos = point.block_pos();
+
+            if previous != Some(pos) {
+                let block = self.get_block(pos);
+                if block != air {
+                    let face = previous.map_or(BlockFace::Self_, |prev| entered_face(prev, pos));
+                    let location = Location::at(start.world.clone(), point.x, point.y, point.z);
+                    return Some((clamped, RayTraceHit::block(pos, location, face, block)));
+                }
+                previous = Some(pos);
+            }
+
+            if clamped >= max_distance {
+                return None;
+            }
+            distance += STEP;
+        }
+    }
+
+    fn trace_entities(
+        &self,
+        start: &Location,
+        direction: Vec3,
+        max_distance: f64,
+    ) -> Option<(f64, RayTraceHit)> {
+        let origin = Vec3::new(start.x, start.y, start.z);
+        let mut nearest: Option<(f64, EntityId, BlockFace)> = None;
+
+        for entity in &self.entities {
+            let feet = Vec3::new(entity.location.x, entity.location.y, entity.location.z);
+            let center = Vec3::new(feet.x, feet.y + 0.9, feet.z);
+            let Some(box_) = Aabb::from_half_extents(center, 0.3, 0.9, 0.3) else {
+                continue;
+            };
+            let Some(hit) = box_.ray_intersection(origin, direction, max_distance) else {
+                continue;
+            };
+            if nearest.is_none_or(|(distance, _, _)| hit.distance < distance) {
+                nearest = Some((hit.distance, entity.id, hit.face));
+            }
+        }
+
+        nearest.map(|(distance, id, face)| {
+            let location = Location::at(
+                start.world.clone(),
+                start.x + direction.x * distance,
+                start.y + direction.y * distance,
+                start.z + direction.z * distance,
+            );
+            let pos = location.block_pos();
+            (distance, RayTraceHit::entity(id, pos, location, face))
+        })
+    }
 }
 
 fn default_biome() -> NamespacedKey {
     match NamespacedKey::minecraft("plains") {
         Ok(key) => key,
         Err(_) => unreachable!("minecraft:plains is always a valid namespaced key"),
+    }
+}
+
+/// The face entered when stepping from `previous` into `pos`.
+///
+/// The sampler moves at most one voxel per axis per step, so the first
+/// differing axis is the face the ray crossed.
+fn entered_face(previous: BlockPos, pos: BlockPos) -> BlockFace {
+    if pos.x > previous.x {
+        BlockFace::West
+    } else if pos.x < previous.x {
+        BlockFace::East
+    } else if pos.y > previous.y {
+        BlockFace::Down
+    } else if pos.y < previous.y {
+        BlockFace::Up
+    } else if pos.z > previous.z {
+        BlockFace::North
+    } else {
+        BlockFace::South
     }
 }
 
@@ -621,64 +853,22 @@ impl World for MockWorld {
             .unwrap_or_else(default_biome)
     }
 
+    fn ray_trace(
+        &self,
+        start: Location,
+        direction: Vec3,
+        max_distance: f64,
+    ) -> Option<RayTraceHit> {
+        self.trace_ray(start, direction, max_distance, true)
+    }
+
     fn ray_trace_blocks(
         &self,
         start: Location,
         direction: Vec3,
         max_distance: f64,
     ) -> Option<RayTraceHit> {
-        if !max_distance.is_finite() || max_distance < 0.0 {
-            return None;
-        }
-        let max_distance = max_distance.min(MAX_RAY_TRACE_DISTANCE);
-        if !start.x.is_finite()
-            || !start.y.is_finite()
-            || !start.z.is_finite()
-            || !direction.x.is_finite()
-            || !direction.y.is_finite()
-            || !direction.z.is_finite()
-        {
-            return None;
-        }
-        let len =
-            (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z)
-                .sqrt();
-        if !len.is_finite() || len == 0.0 {
-            return None;
-        }
-        let dx = direction.x / len;
-        let dy = direction.y / len;
-        let dz = direction.z / len;
-
-        const STEP: f64 = 0.1;
-        let air = BlockState::air();
-        let mut last_pos: Option<BlockPos> = None;
-        let mut dist: f64 = 0.0;
-
-        loop {
-            let clamped = dist.min(max_distance);
-            let x = start.x + dx * clamped;
-            let y = start.y + dy * clamped;
-            let z = start.z + dz * clamped;
-            let pos = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
-
-            if last_pos != Some(pos) {
-                last_pos = Some(pos);
-                let block = self.get_block(pos);
-                if block != air {
-                    return Some(RayTraceHit {
-                        block_pos: pos,
-                        hit_location: Location::at(start.world.clone(), x, y, z),
-                        block,
-                    });
-                }
-            }
-
-            if clamped >= max_distance {
-                return None;
-            }
-            dist += STEP;
-        }
+        self.trace_ray(start, direction, max_distance, false)
     }
 
     fn with_block_entity(
@@ -695,6 +885,15 @@ impl World for MockWorld {
 
     fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
         let Some(entity) = self.entities.iter_mut().find(|entity| entity.id == id) else {
+            return false;
+        };
+        f(entity as &mut dyn Entity);
+        true
+    }
+
+    fn with_player_entity(&mut self, player: PlayerId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
+        let uuid = EntityUuid::new(player.as_u128());
+        let Some(entity) = self.entities.iter_mut().find(|entity| entity.uuid == uuid) else {
             return false;
         };
         f(entity as &mut dyn Entity);
@@ -850,6 +1049,16 @@ mod tests {
         }));
         assert_eq!(observed_id, Some(zombie_id));
 
+        let key = NamespacedKey::new("sunrise", "tamed")?;
+        assert!(world.with_entity(zombie_id, &mut |entity| {
+            entity.pdc_mut().set(key.clone(), PdcValue::Int(1));
+        }));
+        let mut stored = None;
+        assert!(world.with_entity(zombie_id, &mut |entity| {
+            stored = entity.pdc().get(&key).cloned();
+        }));
+        assert_eq!(stored, Some(PdcValue::Int(1)));
+
         let unknown = EntityId::new(999);
         assert!(!world.with_entity(unknown, &mut |_entity| {
             panic!("unknown entity callback must not run");
@@ -978,7 +1187,9 @@ mod tests {
             return Err(SdkError::PluginError("expected ray trace hit".to_owned()));
         };
         assert_eq!(hit.block_pos, BlockPos::new(5, 64, 0));
-        assert_eq!(hit.block, stone);
+        assert_eq!(hit.block, Some(stone));
+        assert_eq!(hit.entity, None);
+        assert_eq!(hit.face, BlockFace::West);
 
         assert!(
             world
@@ -999,12 +1210,116 @@ mod tests {
     }
 
     #[test]
+    fn ray_trace_reports_nearest_entity_with_face() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let mut world = MockWorld::new(world_id.clone());
+        let player = PlayerId::new(0x550e_8400_e29b_41d4_a716_4466_5544_0000);
+        let spawn = Location::at(world_id.clone(), 5.0, 64.0, 0.5);
+        let zombie =
+            world.spawn_player_entity(player, NamespacedKey::minecraft("zombie")?, spawn)?;
+
+        let start = Location::at(world_id.clone(), 0.5, 64.9, 0.5);
+        let direction = Vec3::new(1.0, 0.0, 0.0);
+        let hit = world
+            .ray_trace(start.clone(), direction, 10.0)
+            .ok_or_else(|| SdkError::PluginError("expected entity hit".to_owned()))?;
+        assert_eq!(hit.entity, Some(zombie));
+        assert_eq!(hit.block, None);
+        assert_eq!(hit.face, BlockFace::West);
+        assert!((hit.hit_location.x - 4.7).abs() < 0.11);
+
+        // The block-only trace deliberately ignores the entity.
+        assert!(
+            world
+                .ray_trace_blocks(start.clone(), direction, 10.0)
+                .is_none()
+        );
+
+        // A block in front wins; a block behind loses.
+        let stone = BlockState::new(MaterialId::minecraft("stone")?);
+        world.set_block(BlockPos::new(3, 64, 0), stone.clone())?;
+        let hit = world
+            .ray_trace(start.clone(), direction, 10.0)
+            .ok_or_else(|| SdkError::PluginError("expected block hit".to_owned()))?;
+        assert_eq!(hit.block, Some(stone));
+        assert_eq!(hit.entity, None);
+        assert_eq!(hit.face, BlockFace::West);
+
+        world.set_block(BlockPos::new(3, 64, 0), BlockState::air())?;
+        assert!(
+            world
+                .ray_trace(start.clone(), Vec3::new(-1.0, 0.0, 0.0), 10.0)
+                .is_none(),
+            "the entity is behind the ray start"
+        );
+
+        assert!(
+            world
+                .ray_trace(
+                    Location::at(world_id, 0.5, 64.9, 0.5),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    3.0
+                )
+                .is_none(),
+            "a ray shorter than the entity box must not hit it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn player_entity_targets_are_resolved_without_truncating_the_uuid() -> SdkResult<()> {
+        let world_id = WorldId::new("overworld")?;
+        let mut world = MockWorld::new(world_id.clone());
+        let player = PlayerId::new(0xffff_ffff_ffff_ffff_0000_0000_0000_0001);
+        let runtime = world.spawn_player_entity(
+            player,
+            NamespacedKey::minecraft("player")?,
+            Location::at(world_id, 1.5, 64.0, 1.5),
+        )?;
+
+        let mut seen = None;
+        assert!(world.with_player_entity(player, &mut |entity| {
+            seen = Some(entity.entity_id());
+        }));
+        assert_eq!(seen, Some(runtime));
+
+        let mut seen = None;
+        assert!(
+            world.with_entity_ref(EntityRef::Player(player), &mut |entity| {
+                seen = Some(entity.entity_uuid());
+            })
+        );
+        assert_eq!(seen, Some(EntityUuid::new(player.as_u128())));
+
+        let mut seen = None;
+        assert!(
+            world.with_entity_ref(EntityRef::Entity(runtime), &mut |entity| {
+                seen = Some(entity.entity_id());
+            })
+        );
+        assert_eq!(seen, Some(runtime));
+
+        // The upper 64 bits are part of the identity: a truncated lookup fails.
+        let truncated = PlayerId::new(player.as_u128() & u128::from(u64::MAX));
+        assert!(!world.with_player_entity(truncated, &mut |_entity| {
+            panic!("a truncated uuid must not resolve");
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn ray_trace_caps_huge_max_distance() -> SdkResult<()> {
         let world_id = WorldId::new("overworld")?;
         let start = Location::at(world_id.clone(), 0.5, 64.5, 0.5);
         let direction = Vec3::new(1.0, 0.0, 0.0);
         let mut world = MockWorld::new(world_id);
 
+        assert_eq!(MAX_RAY_TRACE_DISTANCE, 512.0);
+        assert!(
+            world
+                .ray_trace(start.clone(), direction, f64::MAX)
+                .is_none()
+        );
         assert!(
             world
                 .ray_trace_blocks(start.clone(), direction, f64::MAX)
@@ -1012,8 +1327,14 @@ mod tests {
         );
 
         let stone = BlockState::new(MaterialId::minecraft("stone")?);
-        world.set_block(BlockPos::new(500, 64, 0), stone)?;
-        assert!(world.ray_trace_blocks(start, direction, f64::MAX).is_some());
+        world.set_block(BlockPos::new(500, 64, 0), stone.clone())?;
+        world.set_block(BlockPos::new(600, 64, 0), stone)?;
+        let hit = world.ray_trace_blocks(start, direction, f64::MAX);
+        assert_eq!(
+            hit.map(|hit| hit.block_pos),
+            Some(BlockPos::new(500, 64, 0)),
+            "the 512 cap stops the trace before the 600 block"
+        );
         Ok(())
     }
 
@@ -1359,6 +1680,15 @@ mod tests {
             self.0.biome(pos)
         }
 
+        fn ray_trace(
+            &self,
+            start: Location,
+            direction: Vec3,
+            max_distance: f64,
+        ) -> Option<RayTraceHit> {
+            self.0.ray_trace(start, direction, max_distance)
+        }
+
         fn ray_trace_blocks(
             &self,
             start: Location,
@@ -1378,6 +1708,14 @@ mod tests {
 
         fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
             self.0.with_entity(id, f)
+        }
+
+        fn with_player_entity(
+            &mut self,
+            player: PlayerId,
+            f: &mut dyn FnMut(&mut dyn Entity),
+        ) -> bool {
+            self.0.with_player_entity(player, f)
         }
 
         fn with_living_entity(

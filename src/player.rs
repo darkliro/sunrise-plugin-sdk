@@ -122,8 +122,15 @@ pub trait Player {
     fn teleport(&mut self, dest: Location) -> SdkResult<()>;
     fn game_mode(&self) -> GameMode;
     fn set_game_mode(&mut self, mode: GameMode);
-    fn health(&self) -> f32;
-    fn set_health(&mut self, health: f32) -> SdkResult<()>;
+    /// Current health, in half-hearts.
+    ///
+    /// `f64` matches [`LivingEntity::health`](crate::entity::LivingEntity::health)
+    /// so one number type crosses the player/entity boundary. It is also the
+    /// only lossless choice: max health is derived from attributes and damage
+    /// amounts are already `f64`, so rounding to `f32` at the player edge would
+    /// drop the fractional part of an attribute-modified bar.
+    fn health(&self) -> f64;
+    fn set_health(&mut self, health: f64) -> SdkResult<()>;
     fn food_level(&self) -> u8;
     fn set_food_level(&mut self, level: u8);
     fn inventory(&self) -> &Inventory;
@@ -199,7 +206,7 @@ pub struct MockPlayer {
     name: String,
     location: Location,
     game_mode: GameMode,
-    health: f32,
+    health: f64,
     food_level: u8,
     inventory: Inventory,
     sent_components: Vec<Component>,
@@ -404,11 +411,11 @@ impl Player for MockPlayer {
         self.game_mode = mode;
     }
 
-    fn health(&self) -> f32 {
+    fn health(&self) -> f64 {
         self.health
     }
 
-    fn set_health(&mut self, health: f32) -> SdkResult<()> {
+    fn set_health(&mut self, health: f64) -> SdkResult<()> {
         if !health.is_finite() || health < 0.0 {
             return Err(SdkError::InvalidArgument(format!(
                 "invalid health value: {health}"
@@ -787,7 +794,7 @@ mod tests {
         player.set_health(15.5)?;
         assert_eq!(player.health(), 15.5);
         assert!(player.set_health(-1.0).is_err());
-        assert!(player.set_health(f32::NAN).is_err());
+        assert!(player.set_health(f64::NAN).is_err());
 
         player.set_food_level(25);
         assert_eq!(player.food_level(), 20);
@@ -809,6 +816,26 @@ mod tests {
                 .teleport(Location::at(world, 1.0, 64.0, 1.0))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn player_health_is_f64_and_keeps_sub_f32_precision() -> SdkResult<()> {
+        let world = WorldId::new("overworld")?;
+        let mut player = MockPlayer::new(
+            PlayerId::new(23),
+            "Precise",
+            Location::at(world, 0.0, 64.0, 0.0),
+        );
+
+        let value = 20.0_f64 + 1.0 / 3.0;
+        assert_ne!(f64::from(value as f32), value);
+        player.set_health(value)?;
+        assert_eq!(player.health(), value);
+
+        // The trait reads the same f64 as the inherent player view: one type
+        // across `Player` and `LivingEntity`.
+        assert_eq!(player.health(), value);
         Ok(())
     }
 

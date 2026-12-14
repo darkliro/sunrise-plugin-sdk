@@ -245,6 +245,65 @@ pub trait FeedbackSink {
     fn show_boss_bar(&mut self, player: PlayerId, bar: &BossBar);
 }
 
+/// The two chat delivery paths a plugin actually uses: one player, or everyone.
+///
+/// [`Player::send_component`](crate::player::Player::send_component) and
+/// [`ServerContext::broadcast`](crate::server::ServerContext::broadcast) already
+/// exist on their live views; this trait is the capability symbol that names
+/// both together, so a host can expose one object that answers "who receives a
+/// chat message" and a mock can record the same traffic.
+pub trait MessageDelivery {
+    /// Sends `message` to one online player.
+    fn send_component(&mut self, player: PlayerId, message: &Component);
+
+    /// Sends `message` to every online player.
+    fn broadcast(&mut self, message: &Component);
+}
+
+/// A [`MessageDelivery`] that records instead of sending.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordingMessageDelivery {
+    direct: Vec<(PlayerId, Component)>,
+    broadcasts: Vec<Component>,
+}
+
+impl RecordingMessageDelivery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn direct(&self) -> &[(PlayerId, Component)] {
+        &self.direct
+    }
+
+    pub fn broadcasts(&self) -> &[Component] {
+        &self.broadcasts
+    }
+
+    pub fn clear(&mut self) {
+        self.direct.clear();
+        self.broadcasts.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.direct.len() + self.broadcasts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.direct.is_empty() && self.broadcasts.is_empty()
+    }
+}
+
+impl MessageDelivery for RecordingMessageDelivery {
+    fn send_component(&mut self, player: PlayerId, message: &Component) {
+        self.direct.push((player, message.clone()));
+    }
+
+    fn broadcast(&mut self, message: &Component) {
+        self.broadcasts.push(message.clone());
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -540,6 +599,33 @@ mod tests {
         let taken = sink.take_events();
         assert_eq!(taken.len(), 5);
         assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn recording_message_delivery_records_direct_and_broadcast() {
+        let mut delivery = RecordingMessageDelivery::new();
+        assert!(delivery.is_empty());
+
+        let alice = PlayerId(1);
+        let bob = PlayerId(2);
+        delivery.send_component(alice, &Component::text("hello"));
+        delivery.send_component(bob, &Component::text("hi"));
+        delivery.broadcast(&Component::text("server restart"));
+
+        assert_eq!(delivery.len(), 3);
+        assert_eq!(
+            delivery.direct(),
+            &[
+                (alice, Component::text("hello")),
+                (bob, Component::text("hi")),
+            ]
+        );
+        assert_eq!(delivery.broadcasts(), &[Component::text("server restart")]);
+
+        delivery.clear();
+        assert!(delivery.is_empty());
+        assert!(delivery.direct().is_empty());
+        assert!(delivery.broadcasts().is_empty());
     }
 
     #[test]
