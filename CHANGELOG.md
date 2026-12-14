@@ -17,10 +17,11 @@ shim; the major is the signal that the 4.x config contract is no longer negotiab
   `cancel_plugin("victim")` and withdraw every queued task another plugin owned. It could also call
   `schedule("victim", ..)` to book work under a name it did not own, so disabling the victim
   withdrew the attacker's tasks while the attacker's own disable left them running. `schedule`,
-  `cancel`, and `cancel_plugin` now take a `SchedulerOwner` that only `PluginContext` can mint,
-  bound to the context's own plugin name; cross-plugin cancellation and impersonation are no longer
-  expressible, and a forged token is a compile error. Host rollback and disable keep the host-only
-  path. Migration: take `ctx.scheduler_owner()` and pass it where the caller-supplied name used to
+  and `cancel` now take a `SchedulerOwner` that only `PluginContext` can mint, bound to the
+  context's own plugin name, and a callback's `TaskHandle::cancel` only reaches tasks of its own
+  plugin. `cancel_plugin` is gone from the plugin surface: bulk teardown is the host-only
+  `PluginHost::cancel_plugin_tasks`. Cross-plugin cancellation and impersonation are no longer
+  expressible from a plugin, and a forged token is a compile error. Migration: take `ctx.scheduler_owner()` and pass it where the caller-supplied name used to
   go.
 - **`CURRENT_API_VERSION` is `{ major: 5, minor: 0 }`, and a 5.0 host rejects 4.x plugins.** The
   per-plugin `config()` default introduced in 4.1 is now part of the 5.x contract; because

@@ -139,6 +139,10 @@ pub trait Scheduler {
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
 
+    /// Cancels `id` when it belongs to `owner`; a foreign id is `SdkError::TaskNotFound`.
+    ///
+    /// Implementations must honour the same ownership for [`TaskHandle::cancel`]: a callback may
+    /// only reach tasks of its own plugin, because a `TaskId` is a guessable counter.
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
 
     fn is_scheduled(&self, id: TaskId) -> bool;
@@ -209,8 +213,16 @@ impl TestScheduler {
             (task.callback)(&mut handle);
             ran += 1;
 
+            // A handle can only cancel inside its own plugin: `TaskId` is a guessable counter,
+            // so an unchecked drain would let one plugin cancel another's task from its callback.
             for target_id in handle.drain_cancels() {
-                self.tasks.remove(&target_id);
+                if self
+                    .tasks
+                    .get(&target_id)
+                    .is_some_and(|target| target.plugin == task.plugin)
+                {
+                    self.tasks.remove(&target_id);
+                }
             }
 
             if !handle.is_self_cancelled()
@@ -559,6 +571,32 @@ mod tests {
         assert!(!sched.is_scheduled(id2));
         assert!(sched.is_scheduled(id3));
         assert_eq!(sched.active_count(), 1);
+    }
+
+    #[test]
+    fn a_callback_cannot_cancel_another_plugins_task() -> SdkResult<()> {
+        let mut scheduler = TestScheduler::new();
+        let victim = scheduler.schedule(
+            SchedulerOwner::new("beta"),
+            TaskSchedule::Repeating {
+                delay: 1,
+                period: 1,
+            },
+            Box::new(|_handle: &mut TaskHandle| {}),
+        )?;
+
+        scheduler.schedule(
+            SchedulerOwner::new("alpha"),
+            TaskSchedule::Immediate,
+            Box::new(move |handle: &mut TaskHandle| handle.cancel(victim)),
+        )?;
+
+        scheduler.advance(1);
+        assert!(
+            scheduler.is_scheduled(victim),
+            "a guessed TaskId must not let a callback cancel another plugin's task"
+        );
+        Ok(())
     }
 
     #[test]

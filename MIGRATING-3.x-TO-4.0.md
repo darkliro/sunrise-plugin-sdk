@@ -274,7 +274,7 @@ ctx.server().scheduler_mut().cancel_plugin("victim");
 
 That call withdrew every queued task the victim owned. `schedule("victim", ...)` was worse: it
 booked work under the victim's name, so disabling the victim withdrew the attacker's tasks and
-disabling the attacker left them running. In 5.0, `schedule`, `cancel`, and `cancel_plugin` take a
+disabling the attacker left them running. In 5.0, `schedule` and `cancel` take a
 `SchedulerOwner` minted by `PluginContext`, bound to the context's own plugin name:
 
 ```rust
@@ -287,9 +287,10 @@ ctx.server().scheduler_mut().cancel(owner, task_id)?;
 ```
 
 `SchedulerOwner::new` is `pub(crate)`, so a plugin cannot construct one (a `compile_fail` doctest
-pins it). `cancel_plugin` now clears only the owner's own tasks; cross-plugin cleanup stays on the
-host-only path used by rollback and disable. If you only ever scheduled your own work, the change is
-mechanical: pass `ctx.scheduler_owner()` where the name used to go.
+pins it). `cancel_plugin` is gone from the plugin surface: bulk cleanup belongs to the host, through
+`PluginHost::cancel_plugin_tasks`, which is the path rollback and disable already use. A callback's
+`TaskHandle::cancel` only reaches tasks of its own plugin. If you only ever scheduled your own work,
+the change is mechanical: pass `ctx.scheduler_owner()` where the name used to go.
 
 ### Config paths are validated by the scoped view
 
@@ -392,7 +393,7 @@ reload path, not a binary swap on a running process.
   you build against.
 - Your `PluginMeta` declares `ApiVersion::new(5, 0)`; no plugin is left with `api_version: None`
   or a `4.x` declaration, because a 5.0 host rejects it.
-- Scheduler `schedule`/`cancel`/`cancel_plugin` calls pass `ctx.scheduler_owner()`; no
+- Scheduler `schedule`/`cancel` calls pass `ctx.scheduler_owner()`; no
   caller-supplied plugin name is left.
 - Plugin names are kebab-case identifiers with no `/`, `\`, `..`, NUL, or empty name.
 - No `RefCell`, `Cell`, or `Rc` in plugin state; shared mutable state is `Arc<Mutex<_>>` or a
