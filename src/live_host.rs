@@ -1,5 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
@@ -10,7 +11,9 @@ use crate::entity::EntityId;
 #[cfg(test)]
 use crate::error::SdkError;
 use crate::error::SdkResult;
-use crate::event::{Cancellable, EventBus, EventOwner, EventPriority, SubscriptionId};
+use crate::event::{
+    Cancellable, EventBus, EventOwner, EventPriority, FaultRecord, SubscriptionId,
+};
 use crate::feedback::{BossBar, FeedbackSink, Particle, RecordingFeedbackSink, Sound, Title};
 use crate::folia::{
     AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner,
@@ -163,6 +166,11 @@ impl PluginRuntime {
         self.event_bus.dispatch_depth()
     }
 
+    /// Contained handler faults recorded on this runtime's bus (bounded, oldest first).
+    pub fn faults(&self) -> Vec<FaultRecord> {
+        self.event_bus.faults()
+    }
+
     pub fn enter_dispatch(&mut self) -> SdkResult<()> {
         self.event_bus.enter_dispatch()
     }
@@ -175,25 +183,38 @@ impl PluginRuntime {
 /// Reference in-process host: a [`MockServer`] behind the full host surface, plus a
 /// [`PluginRuntime`] and a recording [`RecordingFeedbackSink`].
 ///
-/// # Logging is the embedder's obligation
+/// # Logging and fault inspection are the embedder's obligations
 ///
-/// The `MockServer` this host owns answers `ServerContext::logger` with a
-/// [`crate::lifecycle::RecordingLogger`]. That recorder is the **test and diagnostic default**:
-/// it keeps entries in memory so tests can read them back, and it writes them nowhere. A real
-/// host must supply its own [`PluginLogger`] - one that writes to the server console, the log
-/// file, or a platform logger - because otherwise a plugin's ordinary `info` and `warn` lines
-/// are invisible in production. Nothing in the SDK prints them on the host's behalf: the fault
-/// reporter's stderr fallback only covers level-event faults and a logger that panicked.
+/// Out of the box this host answers `ServerContext::logger` with the `MockServer`'s
+/// [`crate::lifecycle::RecordingLogger`]. That recorder is the **test and diagnostic default**: it
+/// keeps entries in memory so tests can read them back, and it writes nowhere. An operator sees
+/// nothing that lands there.
 ///
-/// `MockServer` fixes its logger at construction and exposes it as `&RecordingLogger`, so this
-/// host has no setter to swap it. An embedder that wants operator-readable output implements
-/// `ServerContext::logger` over its own [`PluginLogger`] rather than forwarding
-/// `self.server().logger()`; that forwarding line is the only thing standing between the
-/// reference wiring and real logs.
+/// A host that wants operator-readable plugin output injects a real [`PluginLogger`] with
+/// [`LiveServerHost::with_logger`] (or [`LiveServerHost::set_logger`]) - for example a
+/// [`crate::lifecycle::LineLogger`] over stdout, stderr, or a log file, or any platform logger.
+/// The injected sink is what `ServerContext::logger` returns, so it is also what
+/// `PluginContext::logger` and the contained-fault reporter write to; a plugin's `info`/`warn`
+/// lines and the SDK's own fault lines then leave the process the same way. Bootstrap-time lines
+/// use the same sink when the embedder hands the same [`Arc`] to
+/// [`crate::lifecycle::BootstrapContext::new`]. [`LiveServerHost::clear_logger`] drops the
+/// injection and puts the in-memory recorder back, so the default is never lost.
+///
+/// This seam sits on the host, not on [`MockServer`]: a bare `MockServer` still answers
+/// `logger()` with its own recorder, and code that reads `server().logger()` (as the SDK's own
+/// tests do) keeps seeing the recorder after an injection. Embedders register the sink once, at
+/// wiring time, and hand the host out as a `&mut dyn ServerContext`.
+///
+/// Contained handler panics are reported through the same sink, and every recorded fault stays
+/// readable afterwards through [`LiveServerHost::faults`] so an operator surface can list what
+/// crashed without parsing the log.
 pub struct LiveServerHost {
     server: MockServer,
     feedback: RecordingFeedbackSink,
     runtime: PluginRuntime,
+    /// `None` forwards the `MockServer`'s recorder, so a default host behaves exactly as it did
+    /// before injection existed. `Some` replaces only what `ServerContext::logger` returns.
+    logger: Option<Arc<dyn PluginLogger>>,
 }
 
 impl Default for LiveServerHost {
@@ -206,8 +227,8 @@ impl LiveServerHost {
     /// Builds the reference host with in-memory defaults: a [`MockServer`] whose
     /// [`crate::lifecycle::RecordingLogger`] is a test/diagnostic recorder rather than a
     /// production log sink (see the type-level note), a [`RecordingFeedbackSink`], and a fresh
-    /// [`PluginRuntime`]. An embedder that needs operator-visible plugin logs must route
-    /// `ServerContext::logger` to its own [`PluginLogger`].
+    /// [`PluginRuntime`]. An embedder that needs operator-visible plugin logs injects a sink with
+    /// [`LiveServerHost::with_logger`].
     pub fn new() -> Self {
         let runtime = PluginRuntime::new();
         let server = MockServer::with_folia_handle(
@@ -218,7 +239,51 @@ impl LiveServerHost {
             server,
             feedback: RecordingFeedbackSink::new(),
             runtime,
+            logger: None,
         }
+    }
+
+    /// Routes `ServerContext::logger` to `logger`, replacing any previous injection.
+    ///
+    /// This is the host-level seam: plugins reach it through `PluginContext::logger`, and
+    /// contained handler faults are reported through it. Pass an [`Arc`] so the embedder can
+    /// keep writing to the same sink (and flush it) after the host has taken ownership; passing
+    /// that same handle to [`crate::lifecycle::BootstrapContext::new`] routes bootstrap lines to
+    /// it as well. Returns the sink it replaced, if any.
+    pub fn set_logger(&mut self, logger: Arc<dyn PluginLogger>) -> Option<Arc<dyn PluginLogger>> {
+        self.logger.replace(logger)
+    }
+
+    /// Builder form of [`LiveServerHost::set_logger`], for wiring a host in one expression.
+    #[must_use]
+    pub fn with_logger(mut self, logger: Arc<dyn PluginLogger>) -> Self {
+        self.set_logger(logger);
+        self
+    }
+
+    /// Drops the injected sink so `ServerContext::logger` forwards the `MockServer`'s in-memory
+    /// recorder again. Returns the sink that was removed, if any.
+    pub fn clear_logger(&mut self) -> Option<Arc<dyn PluginLogger>> {
+        self.logger.take()
+    }
+
+    /// The sink plugins see right now: the injected logger, or the mock's recorder.
+    pub fn plugin_logger(&self) -> &dyn PluginLogger {
+        match self.logger.as_deref() {
+            Some(logger) => logger,
+            None => self.server.logger() as &dyn PluginLogger,
+        }
+    }
+
+    /// Contained handler faults this host's event bus has recorded, oldest first.
+    ///
+    /// The runtime's bus keeps a bounded ring (64 records, oldest dropped on overflow) so a
+    /// plugin that panics in a hot loop cannot grow host memory. Reading clones the ring and
+    /// never clears it, so an operator surface can poll it without racing another reporter.
+    /// Folia callback panics are contained by the host tick and are not event faults, so they do
+    /// not appear here.
+    pub fn faults(&self) -> Vec<FaultRecord> {
+        self.runtime.event_bus().faults()
     }
 
     pub fn server(&self) -> &MockServer {
@@ -799,7 +864,7 @@ impl ServerContext for LiveServerHost {
     }
 
     fn logger(&self) -> &dyn PluginLogger {
-        self.server.logger()
+        self.plugin_logger()
     }
 
     fn data_dir(&self) -> &Path {
@@ -915,12 +980,47 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::event::{EventPriority, dispatch_event_observe};
+    use crate::event::{EventPriority, FaultPath, dispatch_event_observe};
     use crate::folia::FoliaTaskTarget;
+    use crate::lifecycle::LogLevel;
     use crate::pdc::NamespacedKey;
     use crate::scheduler::TaskSchedule;
     use crate::spatial::BlockPos;
     use crate::world::MockWorld;
+
+    /// Sink an embedder would supply: records `(level, plugin, message)` for assertions.
+    struct CapturingLogger {
+        lines: std::sync::Mutex<Vec<(LogLevel, String, String)>>,
+    }
+
+    impl CapturingLogger {
+        fn new() -> Self {
+            Self {
+                lines: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.lock_lines().len()
+        }
+
+        fn take_lines(&self) -> Vec<(LogLevel, String, String)> {
+            std::mem::take(&mut *self.lock_lines())
+        }
+
+        fn lock_lines(&self) -> std::sync::MutexGuard<'_, Vec<(LogLevel, String, String)>> {
+            self.lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    impl PluginLogger for CapturingLogger {
+        fn log(&self, level: LogLevel, plugin: &str, message: &str) {
+            self.lock_lines()
+                .push((level, plugin.to_owned(), message.to_owned()));
+        }
+    }
 
     /// In v4 plugins, lifecycle handlers and every scheduler callback are `Send + Sync`, which is
     /// what makes the host shareable across threads instead of merely movable between them. The
@@ -996,6 +1096,97 @@ mod tests {
         assert_eq!(ctx.dispatch_depth(), 1);
         ctx.exit_dispatch();
         assert_eq!(ctx.dispatch_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn injected_logger_reaches_plugins_through_server_context() {
+        let logger = Arc::new(CapturingLogger::new());
+        let mut host = LiveServerHost::new().with_logger(logger.clone());
+
+        // The plugin path: `PluginContext::logger` forwards `ServerContext::logger`.
+        {
+            let ctx = host.plugin_context("alpha");
+            ctx.logger().info("alpha", "from the plugin context");
+        }
+        // The direct path a plugin's `&mut dyn ServerContext` uses.
+        let ctx: &dyn ServerContext = &host;
+        ctx.logger().warn("alpha", "from the server context");
+
+        let lines = logger.take_lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].0, LogLevel::Info);
+        assert_eq!(lines[0].1, "alpha");
+        assert_eq!(lines[0].2, "from the plugin context");
+        assert_eq!(lines[1].0, LogLevel::Warn);
+        assert_eq!(lines[1].2, "from the server context");
+
+        // The seam moved the sink instead of mirroring into it.
+        assert!(host.server().logger().is_empty());
+    }
+
+    #[test]
+    fn default_host_forwards_the_in_memory_recorder_and_restores_it_on_clear() {
+        let logger = Arc::new(CapturingLogger::new());
+        let mut host = LiveServerHost::new();
+
+        host.plugin_logger().info("alpha", "default sink");
+        assert_eq!(host.server().logger().len(), 1);
+
+        let injected: Arc<dyn PluginLogger> = logger.clone();
+        host.set_logger(logger.clone());
+        host.plugin_logger().info("alpha", "injected sink");
+        assert_eq!(logger.len(), 1);
+        assert_eq!(
+            host.server().logger().len(),
+            1,
+            "the in-memory recorder must not also see injected lines"
+        );
+
+        let previous = match host.clear_logger() {
+            Some(previous) => previous,
+            None => panic!("the injected logger must come back"),
+        };
+        assert!(Arc::ptr_eq(&previous, &injected));
+
+        // Back to the default: the recorder answers again, and the accessor agrees.
+        host.plugin_logger().info("alpha", "default again");
+        assert_eq!(host.server().logger().len(), 2);
+        assert_eq!(logger.len(), 1);
+    }
+
+    #[test]
+    fn host_surfaces_contained_faults_and_reports_them_to_the_injected_logger() -> SdkResult<()> {
+        struct Boom;
+
+        let logger = Arc::new(CapturingLogger::new());
+        let mut host = LiveServerHost::new().with_logger(logger.clone());
+        host.subscribe("victim", EventPriority::Normal, |_: &mut Boom, _ctx| {
+            panic!("listener exploded")
+        });
+
+        assert!(host.faults().is_empty());
+        let mut event = Boom;
+        dispatch_event_observe(&mut host, &mut event)?;
+
+        let faults = host.faults();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].plugin.as_ref(), "victim");
+        assert_eq!(faults[0].path, FaultPath::Notification);
+        assert_eq!(faults[0].event_name, std::any::type_name::<Boom>());
+        assert!(faults[0].message.contains("listener exploded"));
+
+        // Polling never clears the ring, so several operator surfaces can read it.
+        assert_eq!(host.faults().len(), 1);
+        assert_eq!(host.runtime().faults().len(), 1);
+
+        // The ops path: the fault line left through the embedder's sink, not the stderr fallback.
+        let lines = logger.take_lines();
+        assert!(lines.iter().any(|(level, plugin, message)| {
+            *level == LogLevel::Error
+                && plugin == "victim"
+                && message.contains("contained handler panic")
+        }));
         Ok(())
     }
 

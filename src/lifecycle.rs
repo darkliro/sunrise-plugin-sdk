@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::SdkResult;
 use crate::plugin::{ServiceOwner, ServiceRegistry};
@@ -35,9 +36,10 @@ impl fmt::Display for LogLevel {
 /// Implementing this trait is where a host answers "where do a plugin's log lines go"; the SDK
 /// never prints plugin lines on its own. [`RecordingLogger`] satisfies the type but only keeps
 /// entries in memory, so a host that returns it leaves every ordinary `info` and `warn` line
-/// invisible to an operator. A production host backs this trait with the server console, the
-/// log file, or the platform logger. Contained handler-panic reports arrive on this same sink,
-/// so a silent sink hides those too.
+/// invisible to an operator. A production host backs this trait with the server console, the log
+/// file, or the platform logger - [`LineLogger`] covers the console/file case over any
+/// [`std::io::Write`] - or implements it directly over its own platform logger. Contained
+/// handler-panic reports arrive on this same sink, so a silent sink hides those too.
 pub trait PluginLogger: Send + Sync {
     fn log(&self, level: LogLevel, plugin: &str, message: &str);
 
@@ -125,6 +127,56 @@ impl PluginLogger for RecordingLogger {
             plugin: plugin.to_string(),
             message: message.to_string(),
         });
+    }
+}
+
+/// Line-oriented production sink: writes `[LEVEL] plugin: message` to any [`std::io::Write`].
+///
+/// This is the non-recording counterpart of [`RecordingLogger`]. Back it with stdout, stderr, or
+/// an opened log file to give operators the plugin lines the SDK itself never prints. The host
+/// owns the choice: on the reference host the injection point is
+/// [`LiveServerHost::with_logger`](crate::live_host::LiveServerHost::with_logger), and the sink
+/// then also receives contained-fault reports.
+///
+/// Lines carry no timestamp or thread: the writer is expected to be a sink that stamps its own
+/// lines, or the embedder implements [`PluginLogger`] directly when it needs more. Write errors
+/// are swallowed on purpose - a full disk must not fail a plugin action or interrupt fault
+/// containment - so check the file out of band if the log matters.
+#[derive(Default)]
+pub struct LineLogger<W> {
+    writer: Mutex<W>,
+}
+
+impl<W: Write + Send> LineLogger<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+        }
+    }
+
+    fn lock_writer(&self) -> MutexGuard<'_, W> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Flushes whatever the writer buffers; a no-op for unbuffered sinks.
+    pub fn flush(&self) {
+        let mut writer = self.lock_writer();
+        let _ = writer.flush();
+    }
+
+    /// Returns the writer, e.g. to close a file or split a buffer back out.
+    pub fn into_inner(self) -> W {
+        match self.writer.into_inner() {
+            Ok(writer) => writer,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+impl<W: Write + Send> PluginLogger for LineLogger<W> {
+    fn log(&self, level: LogLevel, plugin: &str, message: &str) {
+        let mut writer = self.lock_writer();
+        let _ = writeln!(writer, "[{level}] {plugin}: {message}");
     }
 }
 
@@ -301,6 +353,54 @@ mod tests {
         let taken = logger.take_entries();
         assert_eq!(taken.len(), 5);
         assert!(logger.is_empty());
+    }
+
+    fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+        slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn line_logger_formats_lines_and_swallows_write_errors() {
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                locked(&self.0).extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let logger = LineLogger::new(Buffer(Arc::clone(&buffer)));
+        logger.info("alpha", "hello");
+        logger.warn("beta", "careful");
+        logger.flush();
+
+        let written = String::from_utf8_lossy(&locked(&buffer)).into_owned();
+        assert_eq!(written, "[INFO] alpha: hello\n[WARN] beta: careful\n");
+
+        let recovered = LineLogger::new(Buffer(Arc::clone(&buffer))).into_inner();
+        assert!(Arc::ptr_eq(&recovered.0, &buffer));
+
+        struct Broken;
+
+        impl Write for Broken {
+            fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // A broken sink must not fail a plugin action or break fault containment.
+        LineLogger::new(Broken).error("alpha", "must not panic");
+        LineLogger::new(Broken).flush();
     }
 
     #[test]
