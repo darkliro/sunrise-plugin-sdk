@@ -209,15 +209,15 @@ let raw = ctx.config().load_raw("config.txt")?;
 ```
 
 The call did not change; its target did. If you relied on the shared location, move the file under
-`plugins/<name>/`, or use the host-wide escape hatch below.
+`plugins/<name>/`, or use the escape hatch below.
 
-For a legitimately shared read, use `ctx.server()`: it is the host-wide view, and its config
-accessor stays shared across plugins. Restrict that to files several plugins are meant to co-own;
-a plugin's own state belongs in `ctx.config()` or `ctx.data_dir()`.
+For a legitimately shared read, `ctx.host_config()` reaches the host-wide store that every plugin
+shares. Restrict it to files several plugins are meant to co-own; a plugin's own state belongs in
+`ctx.config()` or `ctx.data_dir()`.
 
 ```rust
-// Deliberately host-wide: this view is not namespaced to your plugin.
-let host_view = ctx.server();
+// Deliberately host-wide: not namespaced to your plugin.
+let shared = ctx.host_config();
 ```
 
 The store is still raw text (`load_raw`/`save_raw`); the SDK ships no typed config helper. Parse
@@ -266,4 +266,4 @@ reload path, not a binary swap on a running process.
 - Mutation events implement `Cancellable` and use `dispatch_event`/`dispatch_sub_event`;
   notification events use the `_observe` variants.
 - Containers are reached through `with_container_world`, and the returned `bool` is checked.
-- Every config path is relative to `plugins/<name>/`, or deliberately read through `ctx.server()`.
+- Every config path is relative to `plugins/<name>/`, or deliberately read through `ctx.host_config()`.
