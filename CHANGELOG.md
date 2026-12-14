@@ -25,6 +25,9 @@ callbacks are `Send + Sync`.
 - **Public enums are `#[non_exhaustive]`.** Every public enum, plus `SdkError`, is
   `#[non_exhaustive]`, so downstream matches must include a wildcard arm.
   Migration: add the wildcard arm; a variant added in a minor release is additive.
+- **`CURRENT_API_VERSION` is now `{ major: 4, minor: 0 }`.** The negotiation constant tracks the
+  crate's major, so a 4.0.0 host rejects 3.x plugins instead of loading one into a surface it
+  cannot survive. Migration: plugin metas declare `ApiVersion::new(4, 0)`.
 - **Plugins and callbacks are `Send + Sync`.** `Plugin`, `PluginBootstrap`, `LifecycleHandler`,
   the `Scheduler`/`DynScheduler` task callback, the Folia task aliases (`OnceTask`,
   `RepeatingTask`, `AsyncOnceTask`, `AsyncRepeatingTask`) and `LevelTask` all require `Sync` in
@@ -33,11 +36,18 @@ callbacks are `Send + Sync`.
   Migration: a plugin or callback capturing `Rc`, `RefCell` or `Cell` must move that state to
   `Arc`/`Mutex` (or a thread-local, if it really is per-thread). Owned data and captures that were
   already `Send + Sync` need no change.
+- **Observe dispatch cannot forbid a cancellable event.** Stable Rust has no negative bounds, so
+  routing a `Cancellable` event through `dispatch_event_observe` compiles and gives up
+  cancel-on-fault for that call. The split is enforced by the type system on the deny path only;
+  the observe path is an explicit opt-in the caller makes on purpose.
 
 ### Added
 
 - `ServerContext::with_container_world` (and `Server::with_container_world`) hands out the
-  `ContainerWorld` capability for one world as a scoped view. Making container access
+  `ContainerWorld` capability for one world as a scoped view. Both are defaulted to `false`: a host
+  that cannot reach containers reports no support, and a host that can must override them. Making
+  the capability reachable is all this release does — the `sunrise-main` host does not implement
+  `ContainerWorld` yet, so container logging is not functional there and is tracked as a follow-up. Making container access
   `ContainerWorld`-only had left plugins without a way to reach the trait: `with_world` yields
   `&mut dyn World`, which cannot be downcast to a capability trait. The method is defaulted to
   `false`, so a host written before 4.0.0 keeps compiling and reports no container support.

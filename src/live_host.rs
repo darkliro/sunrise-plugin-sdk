@@ -422,6 +422,14 @@ impl Server for LiveServerHost {
         self.server.with_world(id, f)
     }
 
+    fn with_container_world(
+        &mut self,
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
+    ) -> bool {
+        Server::with_container_world(&mut self.server, id, f)
+    }
+
     fn world_ids(&self) -> Vec<WorldId> {
         self.server.world_ids()
     }

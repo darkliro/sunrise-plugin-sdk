@@ -1253,11 +1253,11 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(3, 9)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 1)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))
-                .requiring_api(ApiVersion::new(3, 3)),
+                .requiring_api(ApiVersion::new(4, 0)),
         ))?;
         manager.register(Box::new(RecordingPlugin::new(
             "unversioned",
@@ -1276,7 +1276,7 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 0)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(5, 0)),
         ))?;
         let mut host = LiveServerHost::new();
         assert!(matches!(

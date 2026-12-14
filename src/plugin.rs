@@ -24,7 +24,10 @@ pub struct ApiVersion {
 }
 
 /// API version implemented by this crate; a plugin requiring a newer minor is rejected.
-pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 8 };
+///
+/// The major tracks this crate's breaking releases, so a 4.0.0 host accepts 4.x plugins only: the
+/// v4 breaks (dispatch, containers, `Send + Sync`) are not something a 3.8 plugin can survive.
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 4, minor: 0 };
 
 impl ApiVersion {
     pub const fn new(major: u16, minor: u16) -> Self {
@@ -266,17 +269,14 @@ mod tests {
     #[test]
     fn api_version_compatibility_matrix() {
         let host = CURRENT_API_VERSION;
-        assert_eq!(host, ApiVersion::new(3, 8));
-        assert!(ApiVersion::new(3, 6).is_compatible_with(host));
-        assert!(ApiVersion::new(3, 8).is_compatible_with(host));
-        assert!(ApiVersion::new(3, 7).is_compatible_with(host));
-        assert!(ApiVersion::new(3, 5).is_compatible_with(host));
-        assert!(ApiVersion::new(3, 4).is_compatible_with(host));
-        assert!(ApiVersion::new(3, 3).is_compatible_with(host));
-        assert!(ApiVersion::new(3, 0).is_compatible_with(host));
-        assert!(!ApiVersion::new(3, 9).is_compatible_with(host));
+        assert_eq!(host, ApiVersion::new(4, 0));
+        assert!(ApiVersion::new(4, 0).is_compatible_with(host));
+        assert!(!ApiVersion::new(4, 1).is_compatible_with(host));
+        assert!(!ApiVersion::new(5, 0).is_compatible_with(host));
+        // The 4.0.0 breaks are not survivable, so a 3.x plugin is rejected rather than adapted.
+        assert!(!ApiVersion::new(3, 8).is_compatible_with(host));
+        assert!(!ApiVersion::new(3, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(2, 4).is_compatible_with(host));
-        assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
     }
 
     #[test]
