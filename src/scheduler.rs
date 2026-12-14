@@ -40,12 +40,25 @@ pub enum TaskSchedule {
 /// let owner: SchedulerOwner<'_> = todo!();
 /// ```
 ///
-/// Naming its module path does not help either: the constructor is crate-private.
+/// Naming its module path does not help either: the constructor is crate-private, and there is
+/// no `Default` or `From` to build one.
 ///
 /// ```compile_fail
 /// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
 ///
 /// let owner = SchedulerOwner::new("victim");
+/// ```
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
+///
+/// let owner = SchedulerOwner::from("victim");
+/// ```
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
+///
+/// let owner = SchedulerOwner::default();
 /// ```
 #[derive(Clone, Copy)]
 pub struct SchedulerOwner<'a> {
@@ -110,10 +123,14 @@ impl TaskHandle {
 
 /// Owner-bound task scheduler.
 ///
-/// Every operation takes a [`SchedulerOwner`] minted by
+/// Every mutating operation takes a [`SchedulerOwner`] minted by
 /// [`PluginContext`](crate::manager::PluginContext), mirroring the Folia scheduler: a plugin can
 /// only register and cancel work under its own name, and cancelling another plugin's task fails
 /// with [`SdkError::TaskNotFound`] rather than reaching across the ownership boundary.
+///
+/// Bulk teardown by name is deliberately **not** on this trait. It is a host concern, exactly
+/// like [`FoliaHost::cancel_plugin`](crate::folia::FoliaHost::cancel_plugin), and lives on
+/// [`PluginHost::cancel_plugin_tasks`](crate::server::PluginHost::cancel_plugin_tasks).
 pub trait Scheduler {
     fn schedule(
         &mut self,
@@ -123,8 +140,6 @@ pub trait Scheduler {
     ) -> SdkResult<TaskId>;
 
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
-
-    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize;
 
     fn is_scheduled(&self, id: TaskId) -> bool;
 
@@ -209,6 +224,15 @@ impl TestScheduler {
     pub fn active_count(&self) -> usize {
         self.tasks.len()
     }
+
+    /// Host-only teardown: drops every task registered under `plugin`, returning how many were
+    /// removed. Mirrors [`TestFoliaScheduler::cancel_all_for_plugin`](crate::folia::TestFoliaScheduler::cancel_all_for_plugin);
+    /// plugins cancel their own work through [`Scheduler::cancel`] with a [`SchedulerOwner`].
+    pub fn cancel_plugin_tasks(&mut self, plugin: &str) -> usize {
+        let before = self.tasks.len();
+        self.tasks.retain(|_, task| task.plugin != plugin);
+        before - self.tasks.len()
+    }
 }
 
 impl Scheduler for TestScheduler {
@@ -255,12 +279,6 @@ impl Scheduler for TestScheduler {
             }
             _ => Err(SdkError::TaskNotFound(id.0)),
         }
-    }
-
-    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize {
-        let before = self.tasks.len();
-        self.tasks.retain(|_, task| task.plugin != owner.plugin());
-        before - self.tasks.len()
     }
 
     fn is_scheduled(&self, id: TaskId) -> bool {
@@ -494,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_and_cancel_plugin() {
+    fn cancel_and_host_teardown() {
         let mut sched = TestScheduler::new();
 
         let Ok(id1) = sched.schedule(
@@ -529,7 +547,7 @@ mod tests {
             Err(SdkError::TaskNotFound(999))
         );
 
-        assert_eq!(sched.cancel_plugin(SchedulerOwner::new("alpha")), 1);
+        assert_eq!(sched.cancel_plugin_tasks("alpha"), 1);
         assert!(!sched.is_scheduled(id2));
         assert!(sched.is_scheduled(id3));
         assert_eq!(sched.active_count(), 1);
@@ -546,12 +564,11 @@ mod tests {
         };
         assert_eq!(alpha.plugin_name(), "alpha");
 
-        // Both the id-based and the bulk cancellation stop at the ownership boundary.
+        // Token-bound cancellation stops at the ownership boundary.
         assert_eq!(
             sched.cancel(rogue, victim),
             Err(SdkError::TaskNotFound(victim.0))
         );
-        assert_eq!(sched.cancel_plugin(rogue), 0);
         assert!(sched.is_scheduled(victim));
 
         // The real owner still can.

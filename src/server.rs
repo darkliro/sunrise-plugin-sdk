@@ -44,7 +44,6 @@ pub trait DynScheduler {
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
-    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize;
     fn is_scheduled(&self, id: TaskId) -> bool;
     fn current_tick(&self) -> u64;
 }
@@ -61,10 +60,6 @@ impl<S: Scheduler> DynScheduler for S {
 
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
         Scheduler::cancel(self, owner, id)
-    }
-
-    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize {
-        Scheduler::cancel_plugin(self, owner)
     }
 
     fn is_scheduled(&self, id: TaskId) -> bool {
@@ -342,7 +337,15 @@ pub trait CommandHost: ServerContext {
 }
 
 /// Host-side surface the plugin manager drives; deliberately not implemented for mocks.
-pub trait PluginHost: ServerContext + CommandHost + FoliaHost {}
+///
+/// `cancel_plugin_tasks` is the scheduler twin of
+/// [`FoliaHost::cancel_plugin`](crate::folia::FoliaHost::cancel_plugin): a host tears down every
+/// task a plugin owns by name, while plugins can only cancel tasks authorised by their own
+/// [`SchedulerOwner`].
+pub trait PluginHost: ServerContext + CommandHost + FoliaHost {
+    /// Drops every task registered under `name`, returning how many were removed.
+    fn cancel_plugin_tasks(&mut self, name: &str) -> usize;
+}
 
 /// The mutex lets `MockServer` stay `Sync` even though ticking a task needs `&mut` on the
 /// queue: concurrent callers take turns, and `Scheduler::schedule` callbacks are `Send + Sync`
@@ -356,6 +359,10 @@ impl SharedTestScheduler {
 
     fn lock(&self) -> MutexGuard<'_, TestScheduler> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cancel_plugin_tasks(&self, plugin: &str) -> usize {
+        self.lock().cancel_plugin_tasks(plugin)
     }
 }
 
@@ -371,10 +378,6 @@ impl DynScheduler for SharedTestScheduler {
 
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
         Scheduler::cancel(&mut *self.lock(), owner, id)
-    }
-
-    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize {
-        Scheduler::cancel_plugin(&mut *self.lock(), owner)
     }
 
     fn is_scheduled(&self, id: TaskId) -> bool {
@@ -555,6 +558,12 @@ impl MockServer {
 
     pub fn tick_scheduler(&mut self, now: u64) -> usize {
         self.scheduler.lock().tick_at(now)
+    }
+
+    /// Host-only scheduler teardown by plugin name; `LiveServerHost` forwards
+    /// [`PluginHost::cancel_plugin_tasks`] here.
+    pub(crate) fn cancel_plugin_tasks(&mut self, name: &str) -> usize {
+        self.scheduler.cancel_plugin_tasks(name)
     }
 
     pub fn broadcasts(&self) -> &[Component] {

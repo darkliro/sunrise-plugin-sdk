@@ -603,7 +603,7 @@ impl PluginManager {
             .event_bus_mut()
             .unsubscribe_plugin(EventOwner::new(name));
         server.services_mut().unregister_plugin(name);
-        server.scheduler_mut().cancel_plugin(SchedulerOwner::new(name));
+        server.cancel_plugin_tasks(name);
         FoliaHost::cancel_plugin(server, name);
         server.commands_mut().unregister_plugin(name);
     }
