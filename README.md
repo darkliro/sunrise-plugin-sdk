@@ -4,13 +4,15 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 4.1.0
+- **Version:** 5.0.0
 - **Toolchain:** edition 2024, `rust-version = "1.88"` (MSRV)
 - **License:** MIT
 - **Default features:** none
 - **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
 
-Upgrading a plugin written against 3.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four API breaks, the now-required `api_version`, the per-plugin config move, and how a plugin actually gets loaded.
+Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four API breaks, the now-required `api_version`, the per-plugin config move, the 5.0 flag day, and how a plugin actually gets loaded.
+
+**5.0 is a coordinated flag day.** A 5.0 host rejects every 4.x plugin, so upgrading the SDK is not a rolling change: every plugin, including third-party plugins, must re-pin to `v5.0.0` and re-declare `ApiVersion::new(5, 0)` in the same move.
 
 ## Design philosophy
 
@@ -30,12 +32,12 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v4.1.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v5.0.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v4.1.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v5.0.0", features = ["serde"] }
 ```
 
-Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and a 4.1 host accepts any `4.x` plugin whose minor is not newer than its own, so a plugin declaring API `4.0` and one declaring `4.1` both load here.
+Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and a 5.0 host accepts only the `5.x` major (minor no newer than its own): it **rejects every 4.x plugin**, so the ecosystem re-declares `ApiVersion::new(5, 0)` together.
 
 ```rust
 use std::sync::Arc;
@@ -49,7 +51,7 @@ struct WelcomePlugin {
 impl WelcomePlugin {
     fn new() -> Self {
         let mut meta = PluginMeta::new("welcome", "1.0.0")
-            .with_api_version(ApiVersion::new(4, 1));
+            .with_api_version(ApiVersion::new(5, 0));
         meta.authors.push("you".to_owned());
         Self { meta }
     }
@@ -121,12 +123,12 @@ fn main() -> SdkResult<()> {
 Sunrise plugins are compiled into the host. A plugin is a Rust crate the server depends on; the host's build produces one server binary that contains the plugin, and the host registers each compiled plugin type with `PluginManager` before `enable_all` (the Sunrise host does this from its built-in plugin list at boot). There is no dynamic library to drop into a plugin folder and no runtime plugin loader:
 
 - **No drop-in install.** A plugin that is not compiled into the host binary and registered there is never loaded. Copying a `.so`, `.dll`, `.dylib`, or a config file next to the server does nothing.
-- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v4.1.0` tag is a build-time dependency, not an artifact a server loads at runtime.
+- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v5.0.0` tag is a build-time dependency, not an artifact a server loads at runtime.
 - **Data and config outlive the binary.** `plugins/<name>/` (data directory) and the per-plugin config store under it survive a rebuild, so a plugin upgrade keeps its state.
 
 ## Scaffold a new plugin
 
-`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(4, 1)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
+`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(5, 0)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
 
 ```sh
 ./tools/scaffold.sh my-plugin              # creates ./my-plugin
@@ -153,24 +155,26 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 | `register_service(Arc<T>)` | Publish a typed service other plugins can resolve. |
 | `register_command(spec, handler)` / `register_command_with_completer(...)` | Owner-bound command registration. |
 | `folia_handle()` | `FoliaSchedulerHandle` whose pending submissions are withdrawn on disable. |
-| `folia_owner()` / `event_owner()` / `service_owner()` | Unforgeable owner tokens, minted only by the context. |
+| `folia_owner()` / `scheduler_owner()` / `event_owner()` / `service_owner()` | Unforgeable owner tokens, minted only by the context. |
 | `dispatch(&mut event)` | Dispatch through the host event bus with depth limits. |
 
 Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a context for another plugin's name; the compile-fail doctests in the source enforce it.
 
-`config()` is scoped per plugin: the config store is rooted at `plugins/<name>/`, the same root as `data_dir()`, so two plugins that both read `config.txt` cannot collide. `PluginContext::host_config()` exposes the host-shared store for the rare legitimate cross-plugin or host-config read; the default path is the plugin's own namespace, never the shared one.
+`config()` is scoped per plugin: the config store is rooted at `plugins/<name>/`, the same root as `data_dir()`, so two plugins that both read `config.txt` cannot collide. `PluginContext::host_config()` exposes the host-shared store for the rare legitimate cross-plugin or host-config read; the default path is the plugin's own namespace, never the shared one. The scoped view rejects `..` and absolute paths before it prefixes the namespace, so a plugin path cannot climb out of `plugins/<name>/` even when the underlying host store is a naive `root.join(path)`; paths are always relative to the plugin root, with no plugin-name prefix of your own.
 
 ## Architecture & Security contract
 
-The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v4.1) without weakening those guarantees.
+The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v5.0) without weakening those guarantees.
 
 ### Unforgeable owner tokens
 
-`EventOwner`, `ServiceOwner`, `FoliaOwner`, and `CommandOwner` are zero-cost name tokens with `pub(crate)` constructors. Only `PluginContext` mints them, always with the context's own plugin name. Registry methods take these tokens, so:
+`EventOwner`, `ServiceOwner`, `FoliaOwner`, `SchedulerOwner`, and `CommandOwner` are zero-cost name tokens with `pub(crate)` constructors. Only `PluginContext` mints them, always with the context's own plugin name. Registry methods take these tokens, so:
 
-- A plugin cannot subscribe, register, or schedule under another plugin's identity.
+- A plugin cannot subscribe, register, or schedule under another plugin's identity. Scheduler `schedule`, `cancel`, and `cancel_plugin` take a `SchedulerOwner`, so a plugin cannot cancel the tasks of another plugin by id or name, nor book tasks under a name it does not own.
 - A plugin cannot remove, replace, or unregister another plugin's entries from the plugin surface; `EventBus::unsubscribe_plugin`, `ServiceRegistry::unregister_plugin`, `CommandDispatcher::unregister_plugin`, and `FoliaHost::cancel_plugin` are host-only.
 - The forged-token attempts are compile errors, documented as `compile_fail` doctests next to each token type.
+
+Plugin names are validated where a plugin is registered. A name that is empty, contains a NUL byte, or contains `/`, `\`, or `..` is rejected, because the name is also the `plugins/<name>/` directory component; use a plain kebab-case identifier such as `sunrise-shop`.
 
 ### Panic isolation
 
@@ -288,7 +292,7 @@ There are no `#[ignore]`d tests.
 
 This repository is the standalone home of the SDK. The intended integration path is:
 
-1. Vendor or depend on this crate at the `v4.1.0` tag.
+1. Vendor or depend on this crate at the `v5.0.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, and logger.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.

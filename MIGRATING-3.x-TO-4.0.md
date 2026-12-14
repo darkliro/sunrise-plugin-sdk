@@ -1,9 +1,13 @@
-# Migrating a plugin from 3.x to 4.1
+# Migrating a plugin from 3.x to 5.0
 
-For a plugin that already depends on `sunrise-plugin-sdk` and must build against **4.1.0**. Only
-the changes that stop it compiling or loading are here; the four 4.0.0 breaks have no shims, and
-4.1.0 adds two behaviour changes on top. Target: package version `4.1.0`,
-`CURRENT_API_VERSION = { major: 4, minor: 1 }`.
+For a plugin that already depends on `sunrise-plugin-sdk` and must build against **5.0.0**. Only
+the changes that stop it compiling or loading are here. The four 4.0.0 breaks have no shims, 4.1.0
+adds two behaviour changes on top, and 5.0.0 makes the 4.x surface non-negotiable: a 5.0 host
+rejects every 4.x plugin. Target: package version `5.0.0`,
+`CURRENT_API_VERSION = { major: 5, minor: 0 }`.
+
+If you are already on 4.x, skip to [What 5.0.0 changes](#what-500-changes). If you are on 3.x, work
+sections 1-4, then the 4.1.0 and 5.0.0 sections in order.
 
 ## 1. Dispatch is fail-closed: `dispatch_event` needs `Cancellable`
 
@@ -193,9 +197,10 @@ fn new() -> Self {
 }
 ```
 
-A plugin that declares `ApiVersion::new(4, 0)` is still accepted on a 4.1 host: negotiation
-requires the same major and a minor no newer than the host's. Declare `4, 0` if you need nothing
-new, `4, 1` when you depend on 4.1 behaviour.
+That was the 4.1 rule: a plugin declaring `ApiVersion::new(4, 0)` was still accepted on a 4.1 host,
+because negotiation requires the same major and a minor no newer than the host's. **5.0 supersedes
+it** — a 5.0 host accepts only the 5.x major, so the declaration you ship is
+`ApiVersion::new(5, 0)` (see [What 5.0.0 changes](#what-500-changes)).
 
 ### `PluginContext::config()` is namespaced per plugin
 
@@ -222,6 +227,132 @@ let shared = ctx.host_config();
 
 The store is still raw text (`load_raw`/`save_raw`); the SDK ships no typed config helper. Parse
 it with your own serde type, for example `toml::from_str::<MyConfig>(&raw)`.
+
+## What 5.0.0 changes
+
+### Flag day: a 5.0 host rejects 4.x
+
+`CURRENT_API_VERSION` is `{ major: 5, minor: 0 }`. Negotiation still requires the same major and a
+minor no newer than the host's, so a 5.0 host accepts a `5.x` plugin and **rejects every `4.x`
+plugin**. A 4.1 plugin that loaded on a 4.x host now fails to enable until it declares the new
+major. That plugin is quarantined as `PluginState::Failed`; independent 5.x plugins still enable,
+but the 4.x plugin does not load.
+
+This is a coordinated flag day, not a rolling upgrade. There is no shim and no host that accepts
+both majors. In the same change:
+
+- re-pin the dependency to `v5.0.0`; and
+- re-declare `ApiVersion::new(5, 0)` in `PluginMeta`.
+
+Every plugin in a host's set moves together, including third-party plugins. A plugin that keeps
+`ApiVersion::new(4, 1)` is refused at enable time with the usual
+`PluginState::Failed(reason)` path naming the plugin and the expected API.
+
+```rust
+// 5.0: the pin and the declaration move together.
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v5.0.0" }
+```
+
+```rust
+fn new() -> Self {
+    Self {
+        meta: PluginMeta::new("shop", env!("CARGO_PKG_VERSION"))
+            .with_api_version(ApiVersion::new(5, 0)),
+    }
+}
+```
+
+### Scheduler entry points take an ownership token
+
+Before 5.0, `ctx.server().scheduler_mut()` handed a plugin the public scheduler surface, where the
+plugin name was caller-supplied:
+
+```rust
+// Before (4.x): a plugin could name any victim.
+ctx.server().scheduler_mut().cancel_plugin("victim");
+```
+
+That call withdrew every queued task the victim owned. `schedule("victim", ...)` was worse: it
+booked work under the victim's name, so disabling the victim withdrew the attacker's tasks and
+disabling the attacker left them running. In 5.0, `schedule`, `cancel`, and `cancel_plugin` take a
+`SchedulerOwner` minted by `PluginContext`, bound to the context's own plugin name:
+
+```rust
+// After (5.0): the owner carries your name; there is no name argument to spoof.
+let owner = ctx.scheduler_owner();
+ctx.server()
+    .scheduler_mut()
+    .schedule(owner, TaskSchedule::Immediate, Box::new(|_| {}))?;
+ctx.server().scheduler_mut().cancel(owner, task_id)?;
+```
+
+`SchedulerOwner::new` is `pub(crate)`, so a plugin cannot construct one (a `compile_fail` doctest
+pins it). `cancel_plugin` now clears only the owner's own tasks; cross-plugin cleanup stays on the
+host-only path used by rollback and disable. If you only ever scheduled your own work, the change is
+mechanical: pass `ctx.scheduler_owner()` where the name used to go.
+
+### Config paths are validated by the scoped view
+
+The 4.1 scoped `config()` default is now contractual — the major bump makes every plugin declare it.
+The scoped view also enforces the boundary itself: `ScopedConfigStore` rejects parent-directory
+(`..`) and absolute paths with `SdkError::ConfigError` before it prefixes `plugins/<name>/`, and the
+`ConfigStore` trait documents that paths are relative to the store root. SDK isolation no longer
+depends on a third-party host implementing `root.join(path)` safely.
+
+- Use paths relative to your plugin root: `config.toml`, not `plugins/<name>/config.toml` (that is
+  double-prefixed) and never `../other/config.toml` or `/etc/...`.
+- `ctx.host_config()` remains the explicit host-wide escape hatch. It is not namespaced, so keep
+  those reads deliberate and few; a plugin's own state belongs in `ctx.config()` or
+  `ctx.data_dir()`.
+
+### Audit every config read path into one namespace
+
+The 4.1 namespace split was not hypothetical. CoreProtect's `on_enable` read `ctx.config()`
+(`plugins/sunrise-coreprotect/config.toml`) while its `/co reload` command passed
+`server.config()` (the host-root `config.toml`). The two paths looked alike and meant different
+files, so a reload read a different document than enable and silently fell back to defaults. It was
+fixed in `sunrise-coreprotect` commit `a5c81f7` by reading the reload through
+`ScopedConfigStore::new(server.config(), PLUGIN_NAME)`, with a regression test that writes through
+the scoped view and asserts the host root stays empty.
+
+Check every config read path in your plugin lands in the same namespace:
+
+- `ctx.config()` and `ctx.data_dir()` are plugin-scoped.
+- A command handler, event handler, or helper that receives `&mut dyn ServerContext` has no `ctx`.
+  If it calls `server.config()` directly it reads the host root, not your plugin; build a scoped
+  view there (`ScopedConfigStore::new(server.config(), PLUGIN_NAME)`) or thread the plugin's config
+  value through, rather than mixing the two stores.
+- A reload, reload-from-disk, or admin command must read the same namespace enable wrote to.
+
+If one code path reads `ctx.config()` and another reads `server.config()` for the same file name,
+they are not the same file. That is the bug the CoreProtect fix closed.
+
+### Plugin names are validated
+
+`PluginManager::register` rejects a name that is empty, contains a NUL byte, or contains `/`, `\`,
+or `..`. The plugin name is also the `plugins/<name>/` directory component, so those characters
+could reach outside the namespace. Use a plain kebab-case name such as `sunrise-shop`; no known
+plugin needs a change.
+
+### The `Event` trait is gone
+
+`Event` was an empty marker with no methods, and dispatch was already bounded by `'static`. Delete
+the impl and replace any bound:
+
+```rust
+// Before (4.x)
+impl Event for ShopPurchase {}
+
+fn publish<E: Event>(event: &mut E) { /* .. */ }
+```
+
+```rust
+// After (5.0)
+fn publish<E: 'static>(event: &mut E) { /* .. */ }
+```
+
+Remove `Event` from any explicit import list. A plugin that never named the trait needs no change;
+there is no runtime behaviour difference.
 
 ## How a plugin is installed and loaded
 
@@ -257,13 +388,19 @@ reload path, not a binary swap on a running process.
 
 ## Check you are done
 
-- `CURRENT_API_VERSION` is `{ major: 4, minor: 1 }` in the SDK you build against.
-- Your `PluginMeta` declares `ApiVersion::new(4, 1)` (or `4, 0` if you need nothing new); no
-  plugin is left with `api_version: None`.
+- The dependency pins `v5.0.0` and `CURRENT_API_VERSION` is `{ major: 5, minor: 0 }` in the SDK
+  you build against.
+- Your `PluginMeta` declares `ApiVersion::new(5, 0)`; no plugin is left with `api_version: None`
+  or a `4.x` declaration, because a 5.0 host rejects it.
+- Scheduler `schedule`/`cancel`/`cancel_plugin` calls pass `ctx.scheduler_owner()`; no
+  caller-supplied plugin name is left.
+- Plugin names are kebab-case identifiers with no `/`, `\`, `..`, NUL, or empty name.
 - No `RefCell`, `Cell`, or `Rc` in plugin state; shared mutable state is `Arc<Mutex<_>>` or a
   thread-local.
 - Every `match` on a public enum has a wildcard arm.
 - Mutation events implement `Cancellable` and use `dispatch_event`/`dispatch_sub_event`;
   notification events use the `_observe` variants.
 - Containers are reached through `with_container_world`, and the returned `bool` is checked.
-- Every config path is relative to `plugins/<name>/`, or deliberately read through `ctx.host_config()`.
+- Every config read path lands in the same namespace: relative to `plugins/<name>/` through
+  `ctx.config()`, or deliberately read through `ctx.host_config()`. No `..` or absolute paths.
+- No `impl Event` block and no `E: Event` bound; `Event` is not imported.

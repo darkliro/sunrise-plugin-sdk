@@ -2,6 +2,53 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [5.0.0] - 2026-12-14
+
+Breaking release. Five changes stop a plugin compiling or loading. The crate version is `5.0.0`
+and `CURRENT_API_VERSION` is `{ major: 5, minor: 0 }`. A 5.0 host **rejects every 4.x plugin**, so
+this is a coordinated flag day, not a rolling upgrade: every plugin, including third-party plugins,
+must re-pin to 5.x and re-declare `ApiVersion::new(5, 0)` in the same move. There is no compatibility
+shim; the major is the signal that the 4.x config contract is no longer negotiable.
+
+### Changed (breaking)
+
+- **Scheduler entry points require a `SchedulerOwner`.** Before 5.0, `ctx.server().scheduler_mut()`
+  handed a plugin the public scheduler surface, so a plugin could call
+  `cancel_plugin("victim")` and withdraw every queued task another plugin owned. It could also call
+  `schedule("victim", ..)` to book work under a name it did not own, so disabling the victim
+  withdrew the attacker's tasks while the attacker's own disable left them running. `schedule`,
+  `cancel`, and `cancel_plugin` now take a `SchedulerOwner` that only `PluginContext` can mint,
+  bound to the context's own plugin name; cross-plugin cancellation and impersonation are no longer
+  expressible, and a forged token is a compile error. Host rollback and disable keep the host-only
+  path. Migration: take `ctx.scheduler_owner()` and pass it where the caller-supplied name used to
+  go.
+- **`CURRENT_API_VERSION` is `{ major: 5, minor: 0 }`, and a 5.0 host rejects 4.x plugins.** The
+  per-plugin `config()` default introduced in 4.1 is now part of the 5.x contract; because
+  negotiation compares the major, a 4.1 plugin that a 4.x host accepted no longer loads on 5.0. That
+  makes the config change visible at load time instead of a silent semantic shift. Migration:
+  re-declare `ApiVersion::new(5, 0)` in `PluginMeta` and re-pin the crate to `v5.0.0` in the same
+  change. This is a flag day: no 4.x plugin loads on a 5.0 host.
+- **The scoped config view rejects path traversal itself.** `ScopedConfigStore` now rejects
+  parent-directory (`..`) and absolute paths before it prefixes `plugins/<name>/`, returning
+  `SdkError::ConfigError`, instead of forwarding whatever the caller passed to the host store. The
+  `ConfigStore` trait documents the relative-path contract, so SDK isolation no longer depends on a
+  third-party host implementing `root.join(path)` safely. Migration: pass paths relative to the
+  plugin root (`config.toml`, `sub/dir/file.toml`); a `..` component or a leading `/` is now an
+  error, and a path already prefixed with the plugin name is double-scoped and wrong.
+- **Plugin names are validated at registration.** `PluginManager::register` rejects a name that is
+  empty, contains a NUL byte, or contains `/`, `\`, or `..`, because the name is also the
+  `plugins/<name>/` directory component. A name such as `../shop` or `a/b` can no longer address
+  another plugin's directory. Migration: use a plain kebab-case identifier such as `sunrise-shop`;
+  every known plugin already does.
+
+### Removed
+
+- **The `Event` trait was removed.** `pub trait Event: 'static {}` was an empty marker: no method
+  used it, and dispatch/subscription are bounded by `'static`, so it added a bound without adding a
+  contract. It is gone from the prelude, along with the `impl Event for CustomPluginEvent {}` that
+  existed only to satisfy it. Migration: delete any `impl Event for MyEvent {}` block, change an
+  `E: Event` bound to `E: 'static`, and drop `Event` from imports. No runtime behaviour changes.
+
 ## [4.1.0] - 2026-12-14
 
 Minor release. Two documented behaviours change. Neither breaks a consumer in its usual form, but
