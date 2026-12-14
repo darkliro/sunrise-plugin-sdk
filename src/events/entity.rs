@@ -91,10 +91,16 @@ pub struct EntityDeathEvent {
     pub cancelled: bool,
 }
 
+/// Damage dealt to an entity.
+///
+/// `world` and `pos` locate the victim, so a protection plugin answers "is this spot
+/// protected" with one region query instead of iterating every world to find the entity.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EntityDamageEvent {
     pub entity_id: EntityId,
+    pub world: WorldId,
+    pub pos: BlockPos,
     pub damage: f64,
     pub final_damage: f64,
     pub cause: DamageCause,
@@ -107,6 +113,8 @@ pub struct EntityDamageEvent {
 pub struct EntityDamageByEntityEvent {
     pub entity_id: EntityId,
     pub damager_id: EntityId,
+    pub world: WorldId,
+    pub pos: BlockPos,
     pub damage: f64,
     pub final_damage: f64,
     pub cause: DamageCause,
@@ -119,6 +127,8 @@ pub struct EntityDamageByEntityEvent {
 pub struct EntityDamageByBlockEvent {
     pub entity_id: EntityId,
     pub damager_block: Option<BlockPos>,
+    pub world: WorldId,
+    pub pos: BlockPos,
     pub damage: f64,
     pub final_damage: f64,
     pub cause: DamageCause,
@@ -235,6 +245,8 @@ impl SubEvent for EntityDamageByEntityEvent {
     fn to_parent(&self) -> Self::Parent {
         EntityDamageEvent {
             entity_id: self.entity_id,
+            world: self.world.clone(),
+            pos: self.pos,
             damage: self.damage,
             final_damage: self.final_damage,
             cause: self.cause,
@@ -256,6 +268,8 @@ impl SubEvent for EntityDamageByBlockEvent {
     fn to_parent(&self) -> Self::Parent {
         EntityDamageEvent {
             entity_id: self.entity_id,
+            world: self.world.clone(),
+            pos: self.pos,
             damage: self.damage,
             final_damage: self.final_damage,
             cause: self.cause,
@@ -311,7 +325,7 @@ mod tests {
     #[test]
     fn entity_damage_and_spawn_events_cancellable() -> SdkResult<()> {
         let world = WorldId::new("overworld")?;
-        let loc = Location::new(world, 1.0, 64.0, 2.0, 0.0, 0.0);
+        let loc = Location::new(world.clone(), 1.0, 64.0, 2.0, 0.0, 0.0);
         let source = DamageSource::new(
             NamespacedKey::new("minecraft", "player_attack")?,
             Some(EntityId(2)),
@@ -341,6 +355,8 @@ mod tests {
         });
         assert_cancellable_roundtrip(EntityDamageEvent {
             entity_id: EntityId(1),
+            world: world.clone(),
+            pos: BlockPos::new(1, 64, 2),
             damage: 6.0,
             final_damage: 4.5,
             cause: DamageCause::EntityAttack,
@@ -350,6 +366,8 @@ mod tests {
         assert_cancellable_roundtrip(EntityDamageByEntityEvent {
             entity_id: EntityId(1),
             damager_id: EntityId(2),
+            world: world.clone(),
+            pos: BlockPos::new(1, 64, 2),
             damage: 6.0,
             final_damage: 4.5,
             cause: DamageCause::EntityAttack,
@@ -359,6 +377,8 @@ mod tests {
         assert_cancellable_roundtrip(EntityDamageByBlockEvent {
             entity_id: EntityId(1),
             damager_block: Some(BlockPos::new(1, 63, 2)),
+            world: world.clone(),
+            pos: BlockPos::new(1, 64, 2),
             damage: 2.0,
             final_damage: 2.0,
             cause: DamageCause::Contact,
@@ -458,6 +478,8 @@ mod tests {
 
     #[test]
     fn damage_sub_events_dispatch_and_sync_parent_both_ways() -> SdkResult<()> {
+        let world = WorldId::new("world")?;
+        let pos = BlockPos::new(8, 64, 8);
         let mut host = LiveServerHost::new();
         host.subscribe::<EntityDamageByEntityEvent>(
             "child-listener",
@@ -482,6 +504,8 @@ mod tests {
         let mut by_entity = EntityDamageByEntityEvent {
             entity_id: EntityId(1),
             damager_id: EntityId(2),
+            world: world.clone(),
+            pos,
             damage: 6.0,
             final_damage: 3.0,
             cause: DamageCause::EntityAttack,
@@ -496,6 +520,8 @@ mod tests {
         let mut by_block = EntityDamageByBlockEvent {
             entity_id: EntityId(1),
             damager_block: Some(BlockPos::new(1, 64, 1)),
+            world: world.clone(),
+            pos,
             damage: 5.0,
             final_damage: 4.0,
             cause: DamageCause::Contact,
@@ -507,7 +533,6 @@ mod tests {
         assert_eq!(by_block.final_damage, 5.0);
         assert!(by_block.is_cancelled());
 
-        let world = WorldId::new("world")?;
         let change = EntityChangeBlockEvent {
             entity_id: EntityId(3),
             world,
@@ -516,6 +541,64 @@ mod tests {
             cancelled: false,
         };
         assert_cancellable_roundtrip(change);
+        Ok(())
+    }
+
+    #[test]
+    fn damage_payload_carries_world_and_pos_through_dispatch() -> SdkResult<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let world = WorldId::new("world_nether")?;
+        let pos = BlockPos::new(31, 48, -7);
+        let seen = Arc::new(AtomicUsize::new(0));
+
+        let mut host = LiveServerHost::new();
+        let guard_seen = Arc::clone(&seen);
+        let guard_world = world.clone();
+        host.subscribe::<EntityDamageEvent>("region-guard", EventPriority::High, move |ev, _| {
+            if ev.world == guard_world && ev.pos == pos {
+                guard_seen.fetch_add(1, Ordering::SeqCst);
+                ev.set_cancelled(true);
+            }
+        });
+
+        let source = DamageSource::new(
+            NamespacedKey::new("minecraft", "player_attack")?,
+            Some(EntityId(2)),
+            Some(EntityId(2)),
+            None,
+        )?;
+        let mut direct = EntityDamageEvent {
+            entity_id: EntityId(1),
+            world: world.clone(),
+            pos,
+            damage: 7.0,
+            final_damage: 7.0,
+            cause: DamageCause::EntityAttack,
+            source: source.clone(),
+            cancelled: false,
+        };
+        dispatch_event(&mut host, &mut direct)?;
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert!(direct.is_cancelled());
+
+        // The path a PvP plugin actually fires: the parent handler must see the victim position
+        // through `to_parent`, and its veto must come back through `apply_parent`.
+        let mut by_entity = EntityDamageByEntityEvent {
+            entity_id: EntityId(1),
+            damager_id: EntityId(2),
+            world: world.clone(),
+            pos,
+            damage: 7.0,
+            final_damage: 7.0,
+            cause: DamageCause::EntityAttack,
+            source,
+            cancelled: false,
+        };
+        crate::event::dispatch_sub_event(&mut host, &mut by_entity)?;
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        assert!(by_entity.is_cancelled());
         Ok(())
     }
 }
