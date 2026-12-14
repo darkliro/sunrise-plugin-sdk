@@ -18,8 +18,9 @@ pub const PLUGIN_NAME: &str = "__PLUGIN_NAME__";
 /// Command label. Minecraft labels avoid `-`, so the scaffold derives this from the name.
 pub const COMMAND_NAME: &str = "__COMMAND_NAME__";
 
-/// Config entry, relative to the plugin config store. The store is raw text, so the plugin
-/// owns the format; this template keeps a single greeting line.
+/// Config entry, relative to this plugin's config namespace (`plugins/<name>/`), so two
+/// plugins can both use `config.txt`. The store is raw text, so the plugin owns the format;
+/// this template keeps a single greeting line.
 const CONFIG_FILE: &str = "config.txt";
 const DEFAULT_GREETING: &str = "Welcome to Sunrise!";
 
@@ -28,7 +29,7 @@ const STATE_FILE: &str = "state.txt";
 
 #[must_use]
 pub fn plugin_meta() -> PluginMeta {
-    PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")).with_api_version(ApiVersion::new(4, 0))
+    PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")).with_api_version(ApiVersion::new(4, 1))
 }
 
 pub struct TemplatePlugin {
@@ -161,9 +162,9 @@ mod tests {
         let meta = plugin_meta();
         assert_eq!(meta.name, PLUGIN_NAME);
         assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(meta.api_version, Some(ApiVersion::new(4, 0)));
+        assert_eq!(meta.api_version, Some(ApiVersion::new(4, 1)));
         assert!(
-            ApiVersion::new(4, 0).is_compatible_with(CURRENT_API_VERSION),
+            ApiVersion::new(4, 1).is_compatible_with(CURRENT_API_VERSION),
             "the template must negotiate against the SDK it is built with"
         );
     }
