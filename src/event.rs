@@ -35,11 +35,15 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use crate::capabilities::BatchRegion;
 use crate::error::{SdkError, SdkResult};
+use crate::identity::WorldId;
 use crate::level::LevelContext;
 use crate::lifecycle::PluginLogger;
 use crate::panic::record_fault;
 use crate::server::{MAX_DISPATCH_DEPTH, ServerContext};
+use crate::spatial::BlockPos;
+use crate::world::BlockState;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -167,6 +171,29 @@ pub struct FaultRecord {
 
 pub type HandlerFn = Arc<dyn Fn(&mut dyn Any, &mut dyn ServerContext) + Send + Sync>;
 
+/// One `subscribe_block_changes` registration: a handler plus the region it asked about.
+struct RegisteredBlockChange {
+    id: SubscriptionId,
+    plugin: Arc<str>,
+    priority: EventPriority,
+    interest: BatchRegion,
+    handler: HandlerFn,
+}
+
+impl FaultSource for RegisteredBlockChange {
+    fn plugin(&self) -> &Arc<str> {
+        &self.plugin
+    }
+
+    fn subscription_id(&self) -> SubscriptionId {
+        self.id
+    }
+
+    fn priority(&self) -> EventPriority {
+        self.priority
+    }
+}
+
 /// Unforgeable event-registration owner; only [`PluginContext`](crate::manager::PluginContext) mints one.
 ///
 /// ```compile_fail
@@ -266,6 +293,9 @@ struct BusInner {
     next_id: AtomicU64,
     handlers: HashMap<TypeId, Vec<RegisteredHandler>>,
     level_handlers: HashMap<TypeId, Vec<LevelRegisteredHandler>>,
+    /// Per-block batch veto interests, in priority order. Kept apart from `handlers` because a
+    /// block-change callback is scoped to a region and only an intersecting change reaches it.
+    block_changes: Vec<RegisteredBlockChange>,
     faults: VecDeque<FaultRecord>,
 }
 
@@ -333,6 +363,7 @@ impl fmt::Debug for EventBus {
             .field("listener_count", &listener_count)
             .field("level_event_types", &inner.level_handlers.len())
             .field("level_listener_count", &level_listener_count)
+            .field("block_change_interests", &inner.block_changes.len())
             .field("fault_count", &inner.faults.len())
             .finish()
     }
@@ -497,6 +528,89 @@ impl EventBus {
         self.lock().is_level_armed(type_id)
     }
 
+    /// Registers a per-block batch veto interest.
+    ///
+    /// This is the documented opt-out from the single batch event: a batch that opened with
+    /// [`BatchOptions::per_block_veto`](crate::capabilities::BatchOptions::per_block_veto) set
+    /// delivers one [`BlockChangeEvent`] per changed position whose block lies inside `interest`,
+    /// before the single [`BatchEvent`]. `interest` is a pre-filter, not a lock: only changes inside
+    /// the registered region are delivered, and the batch is still refused as a whole whenever one
+    /// of them is vetoed.
+    ///
+    /// Registering here does not force any batch into the per-block path: the flag on the batch is
+    /// consent, the registration is willingness. A protection plugin that covers the world
+    /// therefore does not turn every paste into an event storm; it costs one armed check per flush
+    /// instead.
+    pub fn subscribe_block_changes(
+        &self,
+        owner: EventOwner<'_>,
+        interest: BatchRegion,
+        priority: EventPriority,
+        handler: impl Fn(&mut BlockChangeEvent, &mut dyn ServerContext) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let wrapped: HandlerFn = Arc::new(move |any: &mut dyn Any, ctx: &mut dyn ServerContext| {
+            if let Some(event) = any.downcast_mut::<BlockChangeEvent>() {
+                handler(event, ctx);
+            }
+        });
+        let mut inner = self.lock();
+        let id = SubscriptionId(
+            inner
+                .next_id
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1),
+        );
+        let entry = RegisteredBlockChange {
+            id,
+            plugin: Arc::from(owner.plugin()),
+            priority,
+            interest,
+            handler: wrapped,
+        };
+        let insert_idx = inner
+            .block_changes
+            .iter()
+            .position(|existing| existing.priority > priority)
+            .unwrap_or(inner.block_changes.len());
+        inner.block_changes.insert(insert_idx, entry);
+        id
+    }
+
+    /// Whether a flush has to build a diff at all.
+    ///
+    /// True when a [`BatchEvent`] listener is registered or any [`subscribe_block_changes`]
+    /// interest exists. A false answer is the fast path every batch without a protection or
+    /// rollback listener takes: no diff is built, no old state is kept, one armed check is the
+    /// whole cost.
+    ///
+    /// [`subscribe_block_changes`]: EventBus::subscribe_block_changes
+    pub fn has_batch_listeners(&self) -> bool {
+        let inner = self.lock();
+        inner.is_armed(TypeId::of::<BatchEvent>()) || !inner.block_changes.is_empty()
+    }
+
+    /// The block-change interests that intersect `region`, in priority order, or `None` when none
+    /// does. Dispatch already holds the lock-free snapshot, so this clones only what it runs.
+    fn block_change_snapshot(&self, region: &BatchRegion) -> Option<Vec<RegisteredBlockChange>> {
+        let inner = self.lock();
+        if inner.block_changes.is_empty() {
+            return None;
+        }
+        let intersecting: Vec<RegisteredBlockChange> = inner
+            .block_changes
+            .iter()
+            .filter(|entry| entry.interest.overlaps(region))
+            .map(|entry| RegisteredBlockChange {
+                id: entry.id,
+                plugin: Arc::clone(&entry.plugin),
+                priority: entry.priority,
+                interest: entry.interest.clone(),
+                handler: Arc::clone(&entry.handler),
+            })
+            .collect();
+        (!intersecting.is_empty()).then_some(intersecting)
+    }
+
     pub fn unsubscribe(&self, owner: EventOwner<'_>, id: SubscriptionId) -> bool {
         let plugin = owner.plugin();
         let mut removed = false;
@@ -525,6 +639,15 @@ impl EventBus {
                 !entries.is_empty()
             });
         }
+        {
+            let before = inner.block_changes.len();
+            inner
+                .block_changes
+                .retain(|entry| !(entry.id == id && entry.plugin.as_ref() == plugin));
+            if inner.block_changes.len() != before {
+                removed = true;
+            }
+        }
         removed
     }
 
@@ -548,6 +671,11 @@ impl EventBus {
                 !entries.is_empty()
             });
         }
+        let before = inner.block_changes.len();
+        inner
+            .block_changes
+            .retain(|entry| entry.plugin.as_ref() != plugin);
+        removed += before - inner.block_changes.len();
         removed
     }
 
@@ -555,6 +683,7 @@ impl EventBus {
         let inner = self.lock();
         inner.handlers.values().map(Vec::len).sum::<usize>()
             + inner.level_handlers.values().map(Vec::len).sum::<usize>()
+            + inner.block_changes.len()
     }
 
     pub fn listener_count_for<E: 'static>(&self) -> usize {
@@ -909,6 +1038,416 @@ fn denied_fault(fault: &FaultRecord) -> SdkError {
         "handler for plugin '{}' (subscription {}) panicked while dispatching {}; event cancelled: {}",
         fault.plugin, fault.subscription_id.0, fault.event_name, fault.message
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batch events
+// ---------------------------------------------------------------------------------------------
+
+/// Largest number of changes one batch may deliver through the per-block veto stream.
+///
+/// The per-block stream exists for small legacy callbacks, not as the scaling path. A protection
+/// plugin that covers the world must express its claim on the single [`BatchEvent`]; a batch that
+/// opts into [`per_block_veto`](crate::capabilities::BatchOptions::per_block_veto) and changes more
+/// than this is refused before any write, with the count named in the error.
+pub const MAX_VETO_EVENTS: usize = 16_384;
+
+/// Most vetoed positions a veto error carries. The real total is reported alongside, so a caller
+/// can subtract the reported set and retry with the complement without lying about how many
+/// positions were vetoed.
+pub const MAX_VETO_REPORT: usize = 64;
+
+/// The diff one staged batch commits, in event order.
+///
+/// Positions are ordered ascending `(y, z, x)` and states are interned: one entry per changed
+/// position holds two indices into `states`, so a million-block batch carries no per-block
+/// [`BlockState`] clone. A host builds this once per flush, and only when
+/// [`EventBus::has_batch_listeners`] is true.
+#[derive(Clone, Debug, Default)]
+pub struct BatchDiff {
+    changes: Vec<(BlockPos, u32, u32)>,
+    states: Vec<BlockState>,
+}
+
+impl BatchDiff {
+    /// Host plumbing: `changes` are `(position, old state index, new state index)` in ascending
+    /// `(y, z, x)` order, `states` the interned state table those indices name.
+    pub fn new(changes: Vec<(BlockPos, u32, u32)>, states: Vec<BlockState>) -> Self {
+        Self { changes, states }
+    }
+
+    /// Changed positions in this diff.
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// Whether this diff changes `pos`. Used by [`BatchEvent::veto`], which must refuse a position
+    /// the batch does not touch.
+    pub fn contains(&self, pos: BlockPos) -> bool {
+        let key = (pos.y, pos.z, pos.x);
+        self.changes
+            .binary_search_by(|(changed, _, _)| (changed.y, changed.z, changed.x).cmp(&key))
+            .is_ok()
+    }
+
+    fn get(&self, index: usize) -> Option<(BlockPos, &BlockState, &BlockState)> {
+        let (pos, old, new) = self.changes.get(index)?;
+        let old = self.states.get(*old as usize)?;
+        let new = self.states.get(*new as usize)?;
+        Some((*pos, old, new))
+    }
+}
+
+/// One changed position of a [`BatchEvent`], borrowed from the interned diff.
+pub type BatchChange<'a> = (BlockPos, &'a BlockState, &'a BlockState);
+
+/// Iterator over a batch's changes, in ascending `(y, z, x)` order.
+///
+/// It borrows the diff; nothing is cloned per change, so inspecting a million-block batch costs
+/// one index step per position and no allocation.
+#[derive(Clone, Debug)]
+pub struct BatchChanges<'a> {
+    diff: Option<&'a BatchDiff>,
+    index: usize,
+}
+
+impl<'a> Iterator for BatchChanges<'a> {
+    type Item = BatchChange<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let diff = self.diff?;
+        let (pos, old, new) = diff.get(self.index)?;
+        self.index += 1;
+        Some((pos, old, new))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self
+            .diff
+            .map_or(0, |diff| diff.len().saturating_sub(self.index));
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for BatchChanges<'_> {}
+
+/// One pre-commit batch event: world, region, owner, and the lazily read diff.
+///
+/// Dispatched exactly once per non-empty flush, after capture and before any write. A veto here
+/// aborts the whole batch: no block is written, and the error names the vetoed positions it could
+/// carry.
+#[derive(Debug)]
+pub struct BatchEvent {
+    world: WorldId,
+    region: BatchRegion,
+    owner: Arc<str>,
+    diff: Arc<BatchDiff>,
+    cancelled: bool,
+    vetoed: Vec<BlockPos>,
+    vetoed_total: usize,
+}
+
+impl BatchEvent {
+    /// Host plumbing: one event over `diff`, owned by `owner` for the region it opened.
+    pub fn new(world: WorldId, region: BatchRegion, owner: &str, diff: Arc<BatchDiff>) -> Self {
+        Self {
+            world,
+            region,
+            owner: Arc::from(owner),
+            diff,
+            cancelled: false,
+            vetoed: Vec::new(),
+            vetoed_total: 0,
+        }
+    }
+
+    pub fn world(&self) -> &WorldId {
+        &self.world
+    }
+
+    /// The region recorded when the batch opened, never the handle's own claim.
+    pub fn region(&self) -> &BatchRegion {
+        &self.region
+    }
+
+    /// Name of the plugin that opened the batch.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Number of changed positions; unchanged staged writes are not in the diff.
+    pub fn len(&self) -> usize {
+        self.diff.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.diff.is_empty()
+    }
+
+    /// The changes, in ascending `(y, z, x)` order, read lazily out of the interned diff.
+    pub fn iter(&self) -> BatchChanges<'_> {
+        BatchChanges {
+            diff: Some(&self.diff),
+            index: 0,
+        }
+    }
+
+    /// Vetoes one changed position. The whole batch aborts; the veto is sticky.
+    ///
+    /// Returns `SdkError::InvalidArgument` for a position this batch does not change, so a
+    /// listener cannot veto a block it would have left alone.
+    pub fn veto(&mut self, pos: BlockPos) -> SdkResult<()> {
+        if !self.diff.contains(pos) {
+            return Err(SdkError::InvalidArgument(format!(
+                "batch veto names {pos:?}, which this batch does not change"
+            )));
+        }
+        self.cancelled = true;
+        if !self.vetoed.contains(&pos) {
+            self.vetoed_total += 1;
+            if self.vetoed.len() < MAX_VETO_REPORT {
+                self.vetoed.push(pos);
+            }
+        }
+        Ok(())
+    }
+
+    /// Distinct positions vetoed so far.
+    pub fn vetoed(&self) -> usize {
+        self.vetoed_total
+    }
+
+    /// Up to [`MAX_VETO_REPORT`] vetoed positions, for the error a caller inspects.
+    pub fn vetoed_positions(&self) -> &[BlockPos] {
+        &self.vetoed
+    }
+
+    /// Marks the whole batch vetoed without naming a position; `Cancellable::set_cancelled(true)`.
+    fn veto_all(&mut self) {
+        self.cancelled = true;
+    }
+
+    fn snapshot_veto(&self) -> (bool, usize, usize) {
+        (self.cancelled, self.vetoed.len(), self.vetoed_total)
+    }
+
+    fn restore_veto(&mut self, snapshot: (bool, usize, usize)) {
+        let (cancelled, reported, total) = snapshot;
+        self.cancelled = cancelled;
+        self.vetoed.truncate(reported);
+        self.vetoed_total = total;
+    }
+
+    fn veto_error(&self) -> SdkError {
+        SdkError::PluginError(format!(
+            "batch on '{}' vetoed: {} change(s) refused, {} sampled: {:?}",
+            self.region.world(),
+            self.vetoed_total,
+            self.vetoed.len(),
+            self.vetoed
+        ))
+    }
+}
+
+impl Cancellable for BatchEvent {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    /// Cancelling is sticky: a later listener cannot clear a veto another already made.
+    fn set_cancelled(&mut self, cancelled: bool) {
+        if cancelled {
+            self.cancelled = true;
+        }
+    }
+}
+
+/// One changed position delivered to a [`EventBus::subscribe_block_changes`] interest.
+///
+/// The per-block stream is the opt-in legacy path: it exists so a protection plugin that only
+/// understands single blocks is not silently bypassed by a batch. Any cancellation vetoes the
+/// whole batch.
+#[derive(Clone, Debug)]
+pub struct BlockChangeEvent {
+    world: WorldId,
+    pos: BlockPos,
+    old: BlockState,
+    new: BlockState,
+    cancelled: bool,
+}
+
+impl BlockChangeEvent {
+    fn from_parts(world: WorldId, pos: BlockPos, old: BlockState, new: BlockState) -> Self {
+        Self {
+            world,
+            pos,
+            old,
+            new,
+            cancelled: false,
+        }
+    }
+
+    pub fn world(&self) -> &WorldId {
+        &self.world
+    }
+
+    pub fn pos(&self) -> BlockPos {
+        self.pos
+    }
+
+    pub fn old(&self) -> &BlockState {
+        &self.old
+    }
+
+    pub fn new(&self) -> &BlockState {
+        &self.new
+    }
+}
+
+impl Cancellable for BlockChangeEvent {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn set_cancelled(&mut self, cancelled: bool) {
+        if cancelled {
+            self.cancelled = true;
+        }
+    }
+}
+
+/// Runs the pre-commit event phase of one batch flush.
+///
+/// Host plumbing, called after capture and before the first write. Order, all normative:
+///
+/// 1. When `per_block_veto` is set **and** a live block-change interest intersects the region, the
+///    capped per-block stream runs first, in `(y, z, x)` order. A veto, a cancel, or a handler panic
+///    aborts the whole batch; the [`BatchEvent`] is then suppressed, because nothing will be
+///    committed and a rollback listener must not be told otherwise.
+/// 2. Then exactly one [`BatchEvent`]. `Monitor` listeners are observe-only: a veto or cancel they
+///    set is discarded (and recorded as a deny-path conformance fault), while a panic in one is a
+///    contained notification fault. A panic in any earlier listener is a veto.
+///
+/// Returns `Err` when the batch must not be committed; the caller must then write nothing.
+pub fn dispatch_batch(
+    ctx: &mut dyn ServerContext,
+    event: &mut BatchEvent,
+    per_block_veto: bool,
+) -> SdkResult<()> {
+    ctx.enter_dispatch()?;
+    let guard = DispatchGuard(ctx);
+    let ctx: &mut dyn ServerContext = &mut *guard.0;
+
+    if per_block_veto {
+        if let Some(interests) = ctx.event_bus().block_change_snapshot(event.region()) {
+            if event.len() > MAX_VETO_EVENTS {
+                return Err(SdkError::PluginError(format!(
+                    "per-block batch veto stream refused: {} changes exceed MAX_VETO_EVENTS ({MAX_VETO_EVENTS}); express the claim on the batch event",
+                    event.len()
+                )));
+            }
+            let mut aborted = false;
+            for index in 0..event.len() {
+                let Some((pos, old, new)) = event.diff.get(index) else {
+                    break;
+                };
+                let (old, new) = (old.clone(), new.clone());
+                let mut change = BlockChangeEvent::from_parts(event.world.clone(), pos, old, new);
+                for entry in &interests {
+                    if !entry.interest.contains(pos) {
+                        continue;
+                    }
+                    let outcome =
+                        catch_unwind(AssertUnwindSafe(|| (entry.handler)(&mut change, ctx)));
+                    if let Err(payload) = outcome {
+                        change.set_cancelled(true);
+                        ctx.event_bus().report_fault::<BlockChangeEvent>(
+                            Some(ctx.logger()),
+                            entry,
+                            FaultPath::Deny,
+                            &*payload,
+                        );
+                        break;
+                    }
+                }
+                if change.is_cancelled() {
+                    event.veto_all();
+                    aborted = true;
+                    break;
+                }
+            }
+            if aborted {
+                return Err(event.veto_error());
+            }
+        }
+    }
+
+    if let Some(handlers) = ctx.event_bus().snapshot(TypeId::of::<BatchEvent>()) {
+        for handler in handlers {
+            let monitor = handler.priority == EventPriority::Monitor;
+            let before = event.snapshot_veto();
+            let outcome = catch_unwind(AssertUnwindSafe(|| (handler.handler)(event, ctx)));
+            match outcome {
+                Err(payload) => {
+                    if monitor {
+                        event.restore_veto(before);
+                        ctx.event_bus().report_fault::<BatchEvent>(
+                            Some(ctx.logger()),
+                            &handler,
+                            FaultPath::Notification,
+                            &*payload,
+                        );
+                        continue;
+                    }
+                    event.restore_veto(before);
+                    event.veto_all();
+                    let fault = ctx.event_bus().report_fault::<BatchEvent>(
+                        Some(ctx.logger()),
+                        &handler,
+                        FaultPath::Deny,
+                        &*payload,
+                    );
+                    let detail = format!(
+                        "batch on '{}' vetoed: listener '{}' panicked ({})",
+                        event.region.world(),
+                        fault.plugin,
+                        fault.message
+                    );
+                    return Err(SdkError::PluginError(detail));
+                }
+                Ok(()) => {
+                    if monitor {
+                        let (cancelled, reported, total) = event.snapshot_veto();
+                        if cancelled != before.0 || total != before.2 {
+                            event.restore_veto(before);
+                            let payload = format!(
+                                "Monitor listener '{}' {} a batch; the veto was discarded",
+                                handler.plugin,
+                                if cancelled != before.0 { "cancelled" } else { "vetoed" }
+                            );
+                            ctx.event_bus().report_fault::<BatchEvent>(
+                                Some(ctx.logger()),
+                                &handler,
+                                FaultPath::Deny,
+                                &payload,
+                            );
+                            let _ = (reported, total);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if event.is_cancelled() {
+        Err(event.veto_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@
 pub mod actor;
 pub mod admin;
 pub mod attribute;
+pub mod batch;
 pub mod block_data;
 pub mod brigadier;
 pub mod capabilities;
