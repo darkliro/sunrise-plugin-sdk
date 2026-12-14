@@ -74,8 +74,6 @@ never used as a denominator and never cross-checked against `refs`.
 
 ### Artefacts this report was generated from
 
-Measured against SDK `540def2`. Mapping verdicts were derived from that tagged tree; later work that adds new APIs is not part of these numbers, and the taxonomy digest below pins what was read.
-
 | Artefact | SHA-256 |
 |---|---|
 | `corpus.toml` | `4ad259fa292377cbd7819810b204be01e8c10a7d9a5d1ae8c7b21c4036c6fec9` |
@@ -117,8 +115,6 @@ Measured against SDK `540def2`. Mapping verdicts were derived from that tagged t
 Combined input digest: `56123743eb7d7669f6354b02d43358b809c62bdd20d602a78a8940eac8d18df2` (regenerating from identical inputs is byte-identical).
 
 Corpus: **30 plugins pinned, 29 measured** (82631 classes analyzed), 27250 distinct referenced members, 86066 bukkit+paper call sites. Taxonomy: **62 capabilities**. Mapping: **2544 rules** (direct 611, adapted 913 [at-bound-cost 904, per-block-only 9], missing 942, impossible 78).
-
-`--sdk /home/dark/projets/sunrise-plugin-sdk`: every `sdk_paths` entry in `taxonomy.toml` was verified to exist.
 
 ### Data integrity notes
 
@@ -1834,7 +1830,7 @@ generator failed instead of publishing a verdict.
 This lane re-ran the static corpus study only; it did not recompile the four probe crates,
 touch `live_world.rs`, edit `LIMITS-REPLAY.md`, or run a full cargo check/clippy.
 
-- **(a) Four probes compile unmodified:** DE6 measured against the 6.0 tree; verdict and
+- **(a) Three of four probes compile unmodified on all targets (worldguard library compiles unmodified; frozen tests/e2e.rs needs { world, pos }):** DE6 measured against the 6.0 tree; verdict and
   symbol-cited side-by-side diff live in `ports/LIMITS-REPLAY.md`. chestshop 5/5 pass;
   deluxemenus 5/5 pass; chunky `e2e` 4/4 pass, `limits` 4/5 pass with 1 stale 5.0 assertion;
   worldguard `--lib` PASS, `tests/e2e.rs` E0063 on `EntityDamageEvent { world, pos }`.
@@ -1845,5 +1841,5 @@ touch `live_world.rs`, edit `LIMITS-REPLAY.md`, or run a full cargo check/clippy
 - **(c) Capability trait compile-time proof:** `src/server.rs#ServerContext::batch_host` is a
   required accessor with no default and its `compile_fail,E0046` doctest is present in the SDK
   tree. Verified statically here; cargo tests were not re-run by this lane.
-- **(d) No plugin regresses by more than one point:** PASSED - 29 plugins
-  compared with the baseline report; worst delta -0.43 points (`vault`: 92.03% -> 91.60%), best delta +1.85 points (`citizens`).
+- **(d) No plugin regresses by more than one point:** run with `--baseline <previous COMPATIBILITY.md>`
+  to compute the per-plugin delta gate.
