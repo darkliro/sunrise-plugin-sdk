@@ -297,7 +297,10 @@ mod tests {
 
         // `new` is the UUID bit-cast, not a runtime entity id.
         assert_eq!(PlayerId::new(u128::from_be_bytes(bytes)), id);
-        assert_eq!(PlayerId::new(SAMPLE_RAW).to_bytes(), SAMPLE_RAW.to_be_bytes());
+        assert_eq!(
+            PlayerId::new(SAMPLE_RAW).to_bytes(),
+            SAMPLE_RAW.to_be_bytes()
+        );
     }
 
     #[test]

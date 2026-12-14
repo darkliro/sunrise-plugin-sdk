@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
+use crate::capabilities::BatchHost;
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::{ConfigStore, MemoryConfigStore};
@@ -39,7 +40,7 @@ pub(crate) const HOST_OWNER: &str = "sunrise.host";
 /// plugin reaching the host through [`ServerContext::scheduler_mut`] still cannot name another
 /// plugin's [`SchedulerOwner`].
 pub trait DynScheduler {
-    fn schedule(
+    fn schedule_without_server(
         &mut self,
         owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
@@ -51,13 +52,13 @@ pub trait DynScheduler {
 }
 
 impl<S: Scheduler> DynScheduler for S {
-    fn schedule(
+    fn schedule_without_server(
         &mut self,
         owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
-        Scheduler::schedule(self, owner, schedule, callback)
+        Scheduler::schedule_without_server(self, owner, schedule, callback)
     }
 
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
@@ -162,6 +163,89 @@ pub trait ServerContext {
         let _ = (id, f);
         false
     }
+
+    /// Typed discovery seam for the optional batch capability ([`BatchHost`]).
+    ///
+    /// `None` means this host has no batch engine; `Some(host)` is the only way to open a batch.
+    /// The method is required on purpose. A default `-> None` would let a host inherit "no batch
+    /// support" without ever considering it, and that silence is how a shipped contract goes dead.
+    /// `None` here is a declaration, not a default - a host that forgets the method does not
+    /// compile.
+    ///
+    /// The `compile_fail` example below pins that: it stubs the whole host surface *except*
+    /// `batch_host`, so it must be rejected with `E0046`. The day a default `-> None` body lands on
+    /// this method the stub compiles, the expected error disappears, and the doctest fails.
+    ///
+    /// Adding another capability adds another required method here, so a capability lands only in
+    /// a major release; see [`crate::capabilities`].
+    ///
+    /// ```compile_fail,E0046
+    /// use std::path::Path;
+    /// use sunrise_plugin_sdk::folia::{
+    ///     AsyncScheduler, EntityScheduler, GlobalRegionScheduler, RegionScheduler,
+    /// };
+    /// use sunrise_plugin_sdk::prelude::*;
+    /// use sunrise_plugin_sdk::server::DynScheduler;
+    ///
+    /// struct NoBatchHost;
+    ///
+    /// impl ServerContext for NoBatchHost {
+    /// fn with_world(&mut self, _id: &WorldId, _f: &mut dyn FnMut(&mut dyn World)) -> bool { unimplemented!() }
+    /// fn world_ids(&self) -> Vec<WorldId> { unimplemented!() }
+    /// fn online_players(&self) -> Vec<PlayerRef> { unimplemented!() }
+    /// fn with_player(&mut self, _id: PlayerId, _f: &mut dyn FnMut(&mut dyn Player)) -> bool { unimplemented!() }
+    /// fn player_by_name(&self, _name: &str) -> Option<PlayerId> { unimplemented!() }
+    /// fn online_player_ids(&self) -> Vec<PlayerId> { unimplemented!() }
+    /// fn offline_player(&self, _id: PlayerId) -> Option<&dyn OfflinePlayer> { unimplemented!() }
+    /// fn offline_player_by_name(&self, _name: &str) -> Option<&dyn OfflinePlayer> { unimplemented!() }
+    /// fn broadcast(&mut self, _msg: &Component) { unimplemented!() }
+    /// fn feedback_mut(&mut self) -> &mut dyn FeedbackSink { unimplemented!() }
+    /// fn permissions(&self) -> &dyn PermissionProvider { unimplemented!() }
+    /// fn permissions_mut(&mut self) -> &mut dyn PermissionProvider { unimplemented!() }
+    /// fn config(&self) -> &dyn ConfigStore { unimplemented!() }
+    /// fn logger(&self) -> &dyn PluginLogger { unimplemented!() }
+    /// fn data_dir(&self) -> &Path { unimplemented!() }
+    /// fn folia_handle(&self) -> FoliaSchedulerHandle { unimplemented!() }
+    /// fn scheduler_mut(&mut self) -> &mut dyn DynScheduler { unimplemented!() }
+    /// fn services(&self) -> &ServiceRegistry { unimplemented!() }
+    /// fn services_mut(&mut self) -> &mut ServiceRegistry { unimplemented!() }
+    /// fn scoreboard(&self) -> &Scoreboard { unimplemented!() }
+    /// fn scoreboard_mut(&mut self) -> &mut Scoreboard { unimplemented!() }
+    /// fn ban_list_mut(&mut self) -> &mut BanList { unimplemented!() }
+    /// fn whitelist_mut(&mut self) -> &mut Whitelist { unimplemented!() }
+    /// fn operators_mut(&mut self) -> &mut OperatorList { unimplemented!() }
+    /// fn register_command(
+    ///     &mut self,
+    ///     _owner: CommandOwner<'_>,
+    ///     _spec: CommandSpec,
+    ///     _handler: CommandHandler,
+    /// ) -> SdkResult<()> {
+    ///     unimplemented!()
+    /// }
+    /// fn register_command_with_completer(
+    ///     &mut self,
+    ///     _owner: CommandOwner<'_>,
+    ///     _spec: CommandSpec,
+    ///     _handler: CommandHandler,
+    ///     _completer: TabCompleter,
+    /// ) -> SdkResult<()> {
+    ///     unimplemented!()
+    /// }
+    /// fn recipes_mut(&mut self) -> &mut RecipeRegistry { unimplemented!() }
+    /// fn event_bus(&self) -> &EventBus { unimplemented!() }
+    /// fn event_bus_mut(&mut self) -> &mut EventBus { unimplemented!() }
+    /// fn global_scheduler_mut(&mut self) -> &mut dyn GlobalRegionScheduler { unimplemented!() }
+    /// fn region_scheduler_mut(&mut self) -> &mut dyn RegionScheduler { unimplemented!() }
+    /// fn entity_scheduler_mut(&mut self) -> &mut dyn EntityScheduler { unimplemented!() }
+    /// fn async_scheduler_mut(&mut self) -> &mut dyn AsyncScheduler { unimplemented!() }
+    /// fn dispatch_depth(&self) -> usize { unimplemented!() }
+    /// fn enter_dispatch(&mut self) -> SdkResult<()> { unimplemented!() }
+    /// fn exit_dispatch(&mut self) { unimplemented!() }
+    ///     // `batch_host` is deliberately absent: a required accessor has no default, so this
+    ///     // host cannot compile. A default `-> None` would make it compile and fail this test.
+    /// }
+    /// ```
+    fn batch_host(&mut self) -> Option<&mut dyn BatchHost>;
 
     fn world_ids(&self) -> Vec<WorldId>;
     /// Loads an empty world; hosts without a world map return `SdkError::Unsupported`.
@@ -369,13 +453,13 @@ impl SharedTestScheduler {
 }
 
 impl DynScheduler for SharedTestScheduler {
-    fn schedule(
+    fn schedule_without_server(
         &mut self,
         owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
-        Scheduler::schedule(&mut *self.lock(), owner, schedule, callback)
+        Scheduler::schedule_without_server(&mut *self.lock(), owner, schedule, callback)
     }
 
     fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
@@ -414,6 +498,19 @@ impl Default for MockServer {
 }
 
 impl MockServer {
+    /// Builds a mock host whose permission provider is [`AllowAll`].
+    ///
+    /// That default is deliberate - most tests never touch permissions - but it is a trap for
+    /// permission tests: a plugin's permission gate compiles, runs, and always allows, so a
+    /// "denied" assertion goes false-green. Install a provider before asserting a denial:
+    ///
+    /// ```
+    /// use sunrise_plugin_sdk::prelude::*;
+    ///
+    /// let mut server = MockServer::new();
+    /// server.set_permission_provider(Box::new(DenyAll));
+    /// // A populated MapPermissionProvider answers node by node instead of denying all.
+    /// ```
     pub fn new() -> Self {
         Self {
             worlds: BTreeMap::new(),
@@ -467,7 +564,7 @@ impl MockServer {
 
     /// Detaches a non-default world; the mock keeps no disk state, so unloading only drops it.
     pub fn unload_world(&mut self, id: &WorldId) -> SdkResult<bool> {
-        if id.as_str() == DEFAULT_WORLD_ID {
+        if id.as_str().eq_ignore_ascii_case(DEFAULT_WORLD_ID) {
             return Ok(false);
         }
         Ok(self.worlds.remove(id).is_some())
@@ -475,7 +572,7 @@ impl MockServer {
 
     /// Detaches a non-default world and its contents; the default overworld cannot be deleted.
     pub fn delete_world(&mut self, id: &WorldId) -> SdkResult<bool> {
-        if id.as_str() == DEFAULT_WORLD_ID {
+        if id.as_str().eq_ignore_ascii_case(DEFAULT_WORLD_ID) {
             return Err(SdkError::InvalidArgument(
                 "cannot delete the default overworld".to_owned(),
             ));
@@ -741,6 +838,24 @@ mod tests {
     fn mock_server_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<MockServer>();
+    }
+
+    #[test]
+    fn default_world_guard_is_case_insensitive() -> SdkResult<()> {
+        let mut server = MockServer::new();
+        let mixed_case = WorldId::new("OverWorld")?;
+
+        server.create_world(&mixed_case)?;
+        assert!(
+            !server.unload_world(&mixed_case)?,
+            "the default overworld is never unloaded"
+        );
+        assert_eq!(server.worlds.len(), 1);
+        assert!(matches!(
+            server.delete_world(&mixed_case),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        Ok(())
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::capabilities::BatchOwner;
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::{ConfigStore, ScopedConfigStore};
 use crate::error::{SdkError, SdkResult};
@@ -65,6 +66,13 @@ impl<'a> PluginContext<'a> {
         self.server
     }
 
+    /// Diagnostics only: names of the optional capabilities this host answers, derived by probing
+    /// the typed accessors. Never gate behaviour on this - call
+    /// [`ServerContext::batch_host`] instead.
+    pub fn capabilities(&mut self) -> Vec<&'static str> {
+        crate::capabilities::capabilities(&mut *self.server)
+    }
+
     /// Per-plugin configuration: an owned view of the host-wide store whose relative paths
     /// resolve under [`data_dir`](Self::data_dir), so two plugins that both use `config.txt`
     /// cannot collide. The scoped view rejects `..`, absolute paths, NUL and empty paths before
@@ -108,6 +116,12 @@ impl<'a> PluginContext<'a> {
     /// scheduling and cancellation are bound to this plugin's name.
     pub fn scheduler_owner(&self) -> SchedulerOwner<'a> {
         SchedulerOwner::new(self.plugin_name)
+    }
+
+    /// Owner token for [`ServerContext::batch_host`] batches; a batch is bound to this plugin's
+    /// name plus the region and options it opened.
+    pub fn batch_owner(&self) -> BatchOwner<'a> {
+        BatchOwner::new(self.plugin_name)
     }
 
     /// Registers `service` owned by this plugin.
@@ -605,6 +619,9 @@ impl PluginManager {
         server.services_mut().unregister_plugin(name);
         server.cancel_plugin_tasks(name);
         FoliaHost::cancel_plugin(server, name);
+        if let Some(batches) = server.batch_host() {
+            batches.revoke_batches(BatchOwner::new(name));
+        }
         server.commands_mut().unregister_plugin(name);
     }
 
@@ -957,7 +974,7 @@ mod tests {
         let async_id = host
             .async_scheduler_mut()
             .run_now(FoliaOwner::new("core"), Box::new(|_scheduler| {}))?;
-        let scheduler_id = host.scheduler_mut().schedule(
+        let scheduler_id = host.scheduler_mut().schedule_without_server(
             SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(|_| {}),

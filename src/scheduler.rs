@@ -685,7 +685,9 @@ mod tests {
         let alpha = SchedulerOwner::new("alpha");
         let rogue = SchedulerOwner::new("rogue");
 
-        let Ok(victim) = sched.schedule_without_server(alpha, TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+        let Ok(victim) =
+            sched.schedule_without_server(alpha, TaskSchedule::Delayed(10), Box::new(|_| {}))
+        else {
             panic!("expected schedule ok");
         };
         assert_eq!(alpha.plugin_name(), "alpha");

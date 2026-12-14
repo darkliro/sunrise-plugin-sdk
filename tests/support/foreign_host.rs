@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink, VecMessageSink};
 use sunrise_plugin_sdk::admin::{BanList, BanType, OperatorList, Whitelist};
+use sunrise_plugin_sdk::capabilities::BatchHost;
 use sunrise_plugin_sdk::command::{
     CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter,
 };
@@ -117,6 +118,13 @@ impl ForeignHost {
 impl ServerContext for ForeignHost {
     fn with_world(&mut self, _id: &WorldId, _f: &mut dyn FnMut(&mut dyn World)) -> bool {
         false
+    }
+
+    /// This double has no batch engine, and saying so explicitly is what every host must do:
+    /// the accessor has no default, so omitting it would not compile (see the `compile_fail`
+    /// doctest on `ServerContext::batch_host`).
+    fn batch_host(&mut self) -> Option<&mut dyn BatchHost> {
+        None
     }
 
     fn world_ids(&self) -> Vec<WorldId> {

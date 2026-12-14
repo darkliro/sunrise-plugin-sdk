@@ -582,7 +582,7 @@ impl Plugin for CleanupPlugin {
         )?;
 
         let scheduler_owner = ctx.scheduler_owner();
-        ctx.server().scheduler_mut().schedule(
+        ctx.server().scheduler_mut().schedule_without_server(
             scheduler_owner,
             TaskSchedule::Repeating {
                 delay: 1,

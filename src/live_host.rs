@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
+use crate::capabilities::BatchHost;
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::ConfigStore;
@@ -799,6 +800,13 @@ impl ServerContext for LiveServerHost {
         self.server.with_world(id, f)
     }
 
+    /// The reference host has no batch engine; a batch-capable host returns `Some` here.
+    /// Explicit `None` is a declaration that this host considered the capability - a defaulted
+    /// accessor would hide exactly that decision.
+    fn batch_host(&mut self) -> Option<&mut dyn BatchHost> {
+        None
+    }
+
     fn with_container_world(
         &mut self,
         id: &WorldId,
@@ -1272,7 +1280,7 @@ mod tests {
         let id = {
             let ctx: &mut dyn ServerContext = &mut host;
             let owner = SchedulerOwner::new("demo");
-            ctx.scheduler_mut().schedule(
+            ctx.scheduler_mut().schedule_without_server(
                 owner,
                 TaskSchedule::Repeating {
                     delay: 1,

@@ -2,6 +2,10 @@
 //!
 //! Keys store `Cow<'static, str>` parts so vanilla constants are allocation-free while
 //! parsed keys stay owned; see [`NamespacedKey::from_static`].
+//!
+//! A container serialises through [`PersistentDataContainer::to_bytes`] to the NBT root
+//! compound in [`crate::nbt`], the byte form [`Entity::set_persistent_data`](crate::entity::Entity::set_persistent_data)
+//! stores and [`Entity::pdc`](crate::entity::Entity::pdc) returns.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -9,6 +13,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{SdkError, SdkResult};
+use crate::nbt::{NbtCompound, NbtError, NbtValue};
 
 const DEFAULT_NAMESPACE: &str = "minecraft";
 
@@ -203,6 +208,84 @@ impl PersistentDataContainer {
     pub fn keys(&self) -> impl Iterator<Item = &NamespacedKey> {
         self.entries.keys()
     }
+
+    /// The compound this container is stored as: every entry keyed by its full
+    /// `namespace:path` form.
+    pub fn to_nbt(&self) -> NbtCompound {
+        let mut compound = NbtCompound::new();
+        for (key, value) in &self.entries {
+            compound.insert(key.to_string(), value.to_nbt());
+        }
+        compound
+    }
+
+    /// Reads a container back from a compound. Keys that are not valid namespaced keys, and
+    /// values the container cannot hold (an NBT list), are skipped, matching the host's PDC
+    /// bridge.
+    pub fn from_nbt(compound: &NbtCompound) -> Self {
+        let mut pdc = Self::new();
+        for (key, value) in compound.iter() {
+            let Ok(key) = NamespacedKey::parse(key) else {
+                continue;
+            };
+            let Some(value) = PdcValue::from_nbt(value) else {
+                continue;
+            };
+            pdc.set(key, value);
+        }
+        pdc
+    }
+
+    /// Encodes the container as the root compound [`Entity::set_persistent_data`](crate::entity::Entity::set_persistent_data)
+    /// stores.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, NbtError> {
+        self.to_nbt().to_bytes()
+    }
+
+    /// Decodes bytes written by [`Self::to_bytes`] or by the host's PDC bridge.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, NbtError> {
+        Ok(Self::from_nbt(&NbtCompound::from_bytes(bytes)?))
+    }
+}
+
+impl PdcValue {
+    /// The NBT value this entry is stored as. A container recurses; every other variant maps
+    /// one-to-one.
+    pub fn to_nbt(&self) -> NbtValue {
+        match self {
+            Self::Byte(value) => NbtValue::Byte(*value),
+            Self::Short(value) => NbtValue::Short(*value),
+            Self::Int(value) => NbtValue::Int(*value),
+            Self::Long(value) => NbtValue::Long(*value),
+            Self::Float(value) => NbtValue::Float(*value),
+            Self::Double(value) => NbtValue::Double(*value),
+            Self::String(value) => NbtValue::String(value.clone()),
+            Self::ByteArray(value) => NbtValue::ByteArray(value.clone()),
+            Self::IntArray(value) => NbtValue::IntArray(value.clone()),
+            Self::LongArray(value) => NbtValue::LongArray(value.clone()),
+            Self::Container(container) => NbtValue::Compound(container.to_nbt()),
+        }
+    }
+
+    /// The entry an NBT value stands for, or `None` for a list, which the container cannot hold.
+    pub fn from_nbt(value: &NbtValue) -> Option<Self> {
+        Some(match value {
+            NbtValue::Byte(value) => Self::Byte(*value),
+            NbtValue::Short(value) => Self::Short(*value),
+            NbtValue::Int(value) => Self::Int(*value),
+            NbtValue::Long(value) => Self::Long(*value),
+            NbtValue::Float(value) => Self::Float(*value),
+            NbtValue::Double(value) => Self::Double(*value),
+            NbtValue::String(value) => Self::String(value.clone()),
+            NbtValue::ByteArray(value) => Self::ByteArray(value.clone()),
+            NbtValue::IntArray(value) => Self::IntArray(value.clone()),
+            NbtValue::LongArray(value) => Self::LongArray(value.clone()),
+            NbtValue::List(_) => return None,
+            NbtValue::Compound(compound) => {
+                Self::Container(PersistentDataContainer::from_nbt(compound))
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -370,5 +453,94 @@ mod tests {
         }
         assert_eq!(pdc.len(), 11);
         Ok(())
+    }
+
+    #[test]
+    fn pdc_values_convert_to_and_from_nbt() -> Result<(), Box<dyn std::error::Error>> {
+        let mut nested = PersistentDataContainer::new();
+        nested.set(NamespacedKey::minecraft("flag")?, PdcValue::Byte(1));
+
+        let variants = [
+            PdcValue::Byte(-128),
+            PdcValue::Short(1024),
+            PdcValue::Int(-7),
+            PdcValue::Long(i64::MAX),
+            PdcValue::Float(2.5),
+            PdcValue::Double(3.25),
+            PdcValue::String("hello".into()),
+            PdcValue::ByteArray(vec![0, 1]),
+            PdcValue::IntArray(vec![10, 20]),
+            PdcValue::LongArray(vec![100, 200]),
+            PdcValue::Container(nested),
+        ];
+
+        for value in variants {
+            assert_eq!(PdcValue::from_nbt(&value.to_nbt()), Some(value.clone()));
+        }
+        assert_eq!(PdcValue::from_nbt(&NbtValue::List(Vec::new())), None);
+        Ok(())
+    }
+
+    #[test]
+    fn pdc_round_trips_through_its_byte_form() -> Result<(), Box<dyn std::error::Error>> {
+        let mut pdc = PersistentDataContainer::new();
+        pdc.set(
+            NamespacedKey::new("sunrise", "name")?,
+            PdcValue::String("Excalibur".into()),
+        );
+        pdc.set(NamespacedKey::new("sunrise", "level")?, PdcValue::Int(-42));
+        pdc.set(
+            NamespacedKey::new("sunrise", "xp")?,
+            PdcValue::Long(9_000_000_000),
+        );
+        pdc.set(
+            NamespacedKey::new("sunrise", "bytes")?,
+            PdcValue::ByteArray(vec![-128, 0, 127]),
+        );
+        pdc.set(
+            NamespacedKey::new("sunrise", "ints")?,
+            PdcValue::IntArray(vec![1, -1]),
+        );
+        pdc.set(
+            NamespacedKey::new("sunrise", "longs")?,
+            PdcValue::LongArray(vec![i64::MIN, i64::MAX]),
+        );
+        let mut nested = PersistentDataContainer::new();
+        nested.set(NamespacedKey::minecraft("flag")?, PdcValue::Byte(1));
+        pdc.set(
+            NamespacedKey::new("sunrise", "nested")?,
+            PdcValue::Container(nested),
+        );
+
+        let bytes = pdc.to_bytes()?;
+        assert_eq!(bytes.first(), Some(&10), "the blob is a root compound");
+
+        // The host keeps an opaque blob as a byte-array entry, so carry the bytes that way.
+        let blob_key = NamespacedKey::from_static("sunrise", "blob");
+        let mut carrier = PersistentDataContainer::new();
+        let blob = PdcValue::ByteArray(bytes.iter().map(|byte| *byte as i8).collect());
+        carrier.set(blob_key.clone(), blob);
+
+        let Some(PdcValue::ByteArray(stored)) = carrier.get(&blob_key) else {
+            panic!("the blob entry is missing");
+        };
+        let raw: Vec<u8> = stored.iter().map(|byte| *byte as u8).collect();
+        assert_eq!(PersistentDataContainer::from_bytes(&raw)?, pdc);
+        Ok(())
+    }
+
+    #[test]
+    fn from_nbt_skips_keys_the_container_cannot_hold() {
+        let mut compound = NbtCompound::new();
+        compound.insert("minecraft:valid", NbtValue::Int(1));
+        compound.insert("not a key", NbtValue::Int(2));
+        compound.insert("minecraft:list", NbtValue::List(vec![NbtValue::Int(3)]));
+
+        let pdc = PersistentDataContainer::from_nbt(&compound);
+        assert_eq!(pdc.len(), 1);
+        assert_eq!(
+            pdc.get_i32(&NamespacedKey::from_static("minecraft", "valid")),
+            Some(1)
+        );
     }
 }

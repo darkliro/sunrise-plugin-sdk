@@ -51,11 +51,7 @@ impl Vec3 {
         if !length.is_finite() || length == 0.0 {
             return None;
         }
-        Some(Self::new(
-            self.x / length,
-            self.y / length,
-            self.z / length,
-        ))
+        Some(Self::new(self.x / length, self.y / length, self.z / length))
     }
 
     /// The horizontal (X/Z) distance to `other`.
@@ -352,11 +348,8 @@ mod tests {
         };
 
         // From the west, moving east: the ray enters through the west face.
-        let hit = entity.ray_intersection(
-            Vec3::new(0.0, 64.9, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            10.0,
-        );
+        let hit =
+            entity.ray_intersection(Vec3::new(0.0, 64.9, 0.0), Vec3::new(1.0, 0.0, 0.0), 10.0);
         let Some(hit) = hit else {
             panic!("expected a hit");
         };
@@ -364,11 +357,8 @@ mod tests {
         assert!((hit.distance - 4.7).abs() < 1e-9);
 
         // From above, moving down: the ray enters through the up face.
-        let hit = entity.ray_intersection(
-            Vec3::new(5.0, 70.0, 0.0),
-            Vec3::new(0.0, -1.0, 0.0),
-            10.0,
-        );
+        let hit =
+            entity.ray_intersection(Vec3::new(5.0, 70.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 10.0);
         let Some(hit) = hit else {
             panic!("expected a hit");
         };
@@ -388,11 +378,8 @@ mod tests {
         );
 
         // An origin inside the box has no entry face.
-        let hit = entity.ray_intersection(
-            Vec3::new(5.0, 64.9, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            10.0,
-        );
+        let hit =
+            entity.ray_intersection(Vec3::new(5.0, 64.9, 0.0), Vec3::new(1.0, 0.0, 0.0), 10.0);
         assert!(matches!(hit, Some(hit) if hit.face == BlockFace::Self_ && hit.distance == 0.0));
     }
 }
