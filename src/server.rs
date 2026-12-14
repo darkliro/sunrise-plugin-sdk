@@ -21,7 +21,9 @@ use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
 use crate::plugin::{ServiceOwner, ServiceRegistry};
 use crate::recipe::RecipeRegistry;
-use crate::scheduler::{Scheduler, SchedulerOwner, TaskHandle, TaskId, TaskSchedule, TestScheduler};
+use crate::scheduler::{
+    Scheduler, SchedulerOwner, TaskHandle, TaskId, TaskSchedule, TestScheduler,
+};
 use crate::scoreboard::Scoreboard;
 use crate::world::{ContainerWorld, MockWorld, World};
 
@@ -339,7 +341,7 @@ pub trait CommandHost: ServerContext {
 /// Host-side surface the plugin manager drives; deliberately not implemented for mocks.
 ///
 /// `cancel_plugin_tasks` is the scheduler twin of
-/// [`FoliaHost::cancel_plugin`](crate::folia::FoliaHost::cancel_plugin): a host tears down every
+/// [`FoliaHost::cancel_plugin`]: a host tears down every
 /// task a plugin owns by name, while plugins can only cancel tasks authorised by their own
 /// [`SchedulerOwner`].
 pub trait PluginHost: ServerContext + CommandHost + FoliaHost {

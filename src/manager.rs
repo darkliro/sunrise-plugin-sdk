@@ -104,7 +104,7 @@ impl<'a> PluginContext<'a> {
         FoliaOwner::new(self.plugin_name)
     }
 
-    /// Owner token for [`ServerContext::scheduler_mut`](crate::server::ServerContext::scheduler_mut);
+    /// Owner token for [`ServerContext::scheduler_mut`];
     /// scheduling and cancellation are bound to this plugin's name.
     pub fn scheduler_owner(&self) -> SchedulerOwner<'a> {
         SchedulerOwner::new(self.plugin_name)

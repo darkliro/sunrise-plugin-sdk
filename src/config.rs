@@ -479,7 +479,11 @@ mod tests {
         // Normalization still collapses `.` segments inside an otherwise valid path.
         assert!(plugin.save_raw("nested/./config.txt", "ok").is_ok());
         assert_eq!(
-            store.load_raw("demo/nested/config.txt").ok().flatten().as_deref(),
+            store
+                .load_raw("demo/nested/config.txt")
+                .ok()
+                .flatten()
+                .as_deref(),
             Some("ok")
         );
     }

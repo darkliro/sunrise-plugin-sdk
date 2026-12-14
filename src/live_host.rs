@@ -11,9 +11,7 @@ use crate::entity::EntityId;
 #[cfg(test)]
 use crate::error::SdkError;
 use crate::error::SdkResult;
-use crate::event::{
-    Cancellable, EventBus, EventOwner, EventPriority, FaultRecord, SubscriptionId,
-};
+use crate::event::{Cancellable, EventBus, EventOwner, EventPriority, FaultRecord, SubscriptionId};
 use crate::feedback::{BossBar, FeedbackSink, Particle, RecordingFeedbackSink, Sound, Title};
 use crate::folia::{
     AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner,
@@ -773,13 +771,28 @@ impl FoliaHost for LiveServerHost {
 
 impl LiveServerBackend for LiveServerHost {}
 
+impl LiveServerHost {
+    /// Drops every scheduler task registered under `name`, returning how many were removed.
+    ///
+    /// Host-only: a plugin reaches the scheduler through [`ServerContext::scheduler_mut`], which
+    /// only offers the owner-bound calls. This is the method a [`PluginHost`] implementation
+    /// delegates to when it has to tear a plugin down.
+    pub fn cancel_plugin_tasks(&mut self, name: &str) -> usize {
+        self.server.cancel_plugin_tasks(name)
+    }
+}
+
 impl CommandHost for LiveServerHost {
     fn commands_mut(&mut self) -> &mut CommandDispatcher {
         self.runtime.commands_mut()
     }
 }
 
-impl PluginHost for LiveServerHost {}
+impl PluginHost for LiveServerHost {
+    fn cancel_plugin_tasks(&mut self, name: &str) -> usize {
+        self.server.cancel_plugin_tasks(name)
+    }
+}
 
 impl ServerContext for LiveServerHost {
     fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
@@ -984,7 +997,7 @@ mod tests {
     use crate::folia::FoliaTaskTarget;
     use crate::lifecycle::LogLevel;
     use crate::pdc::NamespacedKey;
-    use crate::scheduler::TaskSchedule;
+    use crate::scheduler::{SchedulerOwner, TaskSchedule};
     use crate::spatial::BlockPos;
     use crate::world::MockWorld;
 
@@ -1258,8 +1271,9 @@ mod tests {
         let counted = Arc::clone(&hits);
         let id = {
             let ctx: &mut dyn ServerContext = &mut host;
+            let owner = SchedulerOwner::new("demo");
             ctx.scheduler_mut().schedule(
-                "demo",
+                owner,
                 TaskSchedule::Repeating {
                     delay: 1,
                     period: 1,
@@ -1275,7 +1289,7 @@ mod tests {
         assert_eq!(host.tick_scheduler(2), 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        ServerContext::scheduler_mut(&mut host).cancel(id)?;
+        ServerContext::scheduler_mut(&mut host).cancel(SchedulerOwner::new("demo"), id)?;
         assert_eq!(host.tick_scheduler(3), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         Ok(())

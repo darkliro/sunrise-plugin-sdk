@@ -418,7 +418,7 @@ fn oracle_reentrancy_scheduler_self_cancel_and_sibling_cancel() -> SdkResult<()>
     let invocations_cb = Arc::clone(&invocations);
 
     let task_id = scheduler.schedule(
-        "oracle",
+        scheduler.owner_for("oracle"),
         TaskSchedule::Repeating {
             delay: 0,
             period: 1,
@@ -445,7 +445,7 @@ fn oracle_reentrancy_scheduler_self_cancel_and_sibling_cancel() -> SdkResult<()>
     let b_after_cb = Arc::clone(&b_after_cancel);
     let b_cancelled_cb = Arc::clone(&b_cancelled);
     let task_b = sibling_scheduler.schedule(
-        "oracle",
+        sibling_scheduler.owner_for("oracle"),
         TaskSchedule::Repeating {
             delay: 1,
             period: 1,
@@ -462,7 +462,7 @@ fn oracle_reentrancy_scheduler_self_cancel_and_sibling_cancel() -> SdkResult<()>
     let a_count_cb = Arc::clone(&a_count);
     let b_cancelled_a = Arc::clone(&b_cancelled);
     sibling_scheduler.schedule(
-        "oracle",
+        sibling_scheduler.owner_for("oracle"),
         TaskSchedule::Repeating {
             delay: 0,
             period: 1,

@@ -536,7 +536,6 @@ impl Plugin for CleanupPlugin {
         ctx.config().save_raw("plugin.toml", "enabled = true")?;
         ctx.logger().info(&self.meta.name, "cleanup plugin enabled");
 
-        let name = self.meta.name.clone();
         let owner = ctx.folia_owner();
         let folia = Arc::clone(&self.counters);
         ctx.server().global_scheduler_mut().run_at_fixed_rate(
@@ -582,8 +581,9 @@ impl Plugin for CleanupPlugin {
             }),
         )?;
 
+        let scheduler_owner = ctx.scheduler_owner();
         ctx.server().scheduler_mut().schedule(
-            &name,
+            scheduler_owner,
             TaskSchedule::Repeating {
                 delay: 1,
                 period: 1,
@@ -609,7 +609,7 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     let counters = Arc::new(CleanupCounters::default());
     let mut manager = PluginManager::new();
     manager.register(Box::new(CleanupPlugin {
-        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
+        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
         counters: Arc::clone(&counters),
     }))?;
     manager.enable_all(&mut host)?;

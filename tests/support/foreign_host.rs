@@ -290,7 +290,11 @@ impl FoliaHost for ForeignHost {
     }
 }
 
-impl PluginHost for ForeignHost {}
+impl PluginHost for ForeignHost {
+    fn cancel_plugin_tasks(&mut self, name: &str) -> usize {
+        self.scheduler.cancel_plugin_tasks(name)
+    }
+}
 
 impl GlobalRegionScheduler for ForeignHost {
     fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId> {
@@ -531,7 +535,7 @@ mod tests {
     }
 
     fn rogue_meta() -> PluginMeta {
-        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(4, 1))
+        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(5, 0))
     }
 
     #[test]

@@ -215,7 +215,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
     let shop_events = Arc::new(AtomicUsize::new(0));
 
     let core_plugin = CorePlugin {
-        meta: PluginMeta::new("core", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
+        meta: PluginMeta::new("core", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
         log: Arc::clone(&log),
         config: Arc::clone(&config),
         ticks: Arc::clone(&core_ticks),
@@ -223,13 +223,13 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
     };
 
     let analytics_plugin = AnalyticsPlugin {
-        meta: PluginMeta::new("analytics", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
+        meta: PluginMeta::new("analytics", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
         depends: vec!["core".to_string()],
         log: Arc::clone(&log),
         events_seen: Arc::clone(&analytics_events),
     };
 
-    let mut shop_meta = PluginMeta::new("shop", "1.0.0").with_api_version(ApiVersion::new(4, 1));
+    let mut shop_meta = PluginMeta::new("shop", "1.0.0").with_api_version(ApiVersion::new(5, 0));
     shop_meta.soft_depends = vec!["analytics".to_string(), "missing-optional".to_string()];
     let shop_plugin = ShopPlugin {
         meta: shop_meta,

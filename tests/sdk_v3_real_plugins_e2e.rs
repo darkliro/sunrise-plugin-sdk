@@ -158,7 +158,7 @@ fn real_plugin_1_join_welcome_teleports_titles_and_schedules_folia_task() -> Sdk
 
     let mut manager = PluginManager::new();
     manager.register(Box::new(JoinWelcomePlugin {
-        meta: PluginMeta::new("join-welcome", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
+        meta: PluginMeta::new("join-welcome", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
         spawn: spawn_loc.clone(),
     }))?;
     manager.enable_all(&mut host)?;
@@ -204,7 +204,7 @@ fn real_plugin_2_shop_gui_cancels_top_click_and_gives_styled_chestplate() -> Sdk
 
     let mut manager = PluginManager::new();
     manager.register(Box::new(ShopGuiPlugin {
-        meta: PluginMeta::new("shop", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
+        meta: PluginMeta::new("shop", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
     }))?;
     manager.enable_all(&mut host)?;
 
@@ -299,7 +299,7 @@ fn real_plugin_3_protection_cancels_protected_block_and_pvp_sub_event() -> SdkRe
 
     let mut manager = PluginManager::new();
     manager.register(Box::new(ProtectionPlugin {
-        meta: PluginMeta::new("protection", "1.0.0").with_api_version(ApiVersion::new(4, 1)),
+        meta: PluginMeta::new("protection", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
         protected_material: bedrock.clone(),
     }))?;
     manager.enable_all(&mut host)?;

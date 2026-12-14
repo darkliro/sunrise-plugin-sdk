@@ -166,6 +166,14 @@ impl Default for TestScheduler {
 }
 
 impl TestScheduler {
+    /// Token for `plugin`, so a host-side test can drive the scheduler the way a host does.
+    ///
+    /// Not reachable from a plugin: `ServerContext::scheduler_mut` hands out `&mut dyn DynScheduler`,
+    /// never a `TestScheduler`, and a plugin's own token comes from `PluginContext::scheduler_owner`.
+    pub fn owner_for<'a>(&self, plugin: &'a str) -> SchedulerOwner<'a> {
+        SchedulerOwner::new(plugin)
+    }
+
     pub fn new() -> Self {
         Self {
             current_tick: 0,
