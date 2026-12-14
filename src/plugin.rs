@@ -23,11 +23,15 @@ pub struct ApiVersion {
     pub minor: u16,
 }
 
-/// API version implemented by this crate; a plugin requiring a newer minor is rejected.
+/// API version implemented by this crate.
 ///
-/// The major tracks this crate's breaking releases, so a 4.0.0 host accepts 4.x plugins only: the
-/// v4 breaks (dispatch, containers, `Send + Sync`) are not something a 3.8 plugin can survive.
-pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 4, minor: 0 };
+/// The host accepts a plugin that shares its major and requires a minor at most the host's, so a
+/// 4.1 host still accepts 4.0 plugins. The major tracks this crate's breaking releases: the v4
+/// breaks (dispatch, containers, `Send + Sync`) are not something a 3.8 plugin can survive. The
+/// 4.1 minor carries two documented behaviour changes (unversioned plugins are refused and
+/// `ctx.config()` is per-plugin); because neither breaks a known consumer the cut is a minor
+/// rather than a major.
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 4, minor: 1 };
 
 impl ApiVersion {
     pub const fn new(major: u16, minor: u16) -> Self {
@@ -49,6 +53,8 @@ pub struct PluginMeta {
     pub soft_depends: Vec<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub threading: ThreadingMode,
+    /// API version the plugin was built against; the manager refuses a plugin that omits it
+    /// instead of loading it silently.
     #[cfg_attr(feature = "serde", serde(default))]
     pub api_version: Option<ApiVersion>,
 }
@@ -269,9 +275,10 @@ mod tests {
     #[test]
     fn api_version_compatibility_matrix() {
         let host = CURRENT_API_VERSION;
-        assert_eq!(host, ApiVersion::new(4, 0));
+        assert_eq!(host, ApiVersion::new(4, 1));
         assert!(ApiVersion::new(4, 0).is_compatible_with(host));
-        assert!(!ApiVersion::new(4, 1).is_compatible_with(host));
+        assert!(ApiVersion::new(4, 1).is_compatible_with(host));
+        assert!(!ApiVersion::new(4, 2).is_compatible_with(host));
         assert!(!ApiVersion::new(5, 0).is_compatible_with(host));
         // The 4.0.0 breaks are not survivable, so a 3.x plugin is rejected rather than adapted.
         assert!(!ApiVersion::new(3, 8).is_compatible_with(host));

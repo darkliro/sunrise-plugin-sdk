@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, FileConfigStore};
 use crate::error::{SdkError, SdkResult};
 use crate::event::{
     Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
@@ -39,6 +39,7 @@ pub enum PluginState {
 pub struct PluginContext<'a> {
     server: &'a mut dyn ServerContext,
     plugin_name: &'a str,
+    config: FileConfigStore,
 }
 
 impl LiveServerHost {
@@ -50,9 +51,11 @@ impl LiveServerHost {
 
 impl<'a> PluginContext<'a> {
     pub(crate) fn new(server: &'a mut dyn ServerContext, plugin_name: &'a str) -> Self {
+        let config = FileConfigStore::new(server.data_dir().join(plugin_name));
         Self {
             server,
             plugin_name,
+            config,
         }
     }
 
@@ -64,7 +67,15 @@ impl<'a> PluginContext<'a> {
         self.server
     }
 
+    /// Per-plugin configuration, rooted at [`data_dir`](Self::data_dir), so two plugins that
+    /// both use `config.txt` cannot collide.
     pub fn config(&self) -> &dyn ConfigStore {
+        &self.config
+    }
+
+    /// Host-wide configuration shared by every plugin; the explicit escape hatch for a
+    /// deliberate cross-plugin or host-config read.
+    pub fn host_config(&self) -> &dyn ConfigStore {
         self.server.config()
     }
 
@@ -516,16 +527,23 @@ impl PluginManager {
             return Err(SdkError::PluginError(format!("plugin not found: {name}")));
         };
 
-        if let Some(required) = entry.plugin.meta().api_version
-            && !required.is_compatible_with(CURRENT_API_VERSION)
-        {
-            return Err(SdkError::PluginError(format!(
-                "plugin '{name}' requires API {}.{}, host provides {}.{}",
-                required.major,
-                required.minor,
-                CURRENT_API_VERSION.major,
-                CURRENT_API_VERSION.minor
-            )));
+        match entry.plugin.meta().api_version {
+            Some(required) if required.is_compatible_with(CURRENT_API_VERSION) => {}
+            Some(required) => {
+                return Err(SdkError::PluginError(format!(
+                    "plugin '{name}' requires API {}.{}, host provides {}.{}",
+                    required.major,
+                    required.minor,
+                    CURRENT_API_VERSION.major,
+                    CURRENT_API_VERSION.minor
+                )));
+            }
+            None => {
+                return Err(SdkError::PluginError(format!(
+                    "plugin '{name}' does not declare an api_version; add .with_api_version(ApiVersion::new({}, 0)) to its PluginMeta",
+                    CURRENT_API_VERSION.major
+                )));
+            }
         }
 
         let load = {
@@ -708,7 +726,7 @@ impl PluginManager {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -719,6 +737,17 @@ mod tests {
     use crate::plugin::{ApiVersion, ThreadingMode};
     use crate::scheduler::TaskSchedule;
     use crate::spatial::ChunkPos;
+
+    fn make_temp_root(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "sunrise-sdk-manager-test-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
 
     struct DemoEvent {
         hits: u32,
@@ -745,7 +774,7 @@ mod tests {
                     authors: Vec::new(),
                     soft_depends: soft_depends.iter().map(|s| (*s).to_string()).collect(),
                     threading: ThreadingMode::Serialized,
-                    api_version: None,
+                    api_version: Some(ApiVersion::new(4, 0)),
                 },
                 depends: depends.iter().map(|s| (*s).to_string()).collect(),
                 log,
@@ -760,6 +789,11 @@ mod tests {
 
         fn requiring_api(mut self, api_version: ApiVersion) -> Self {
             self.meta = self.meta.with_api_version(api_version);
+            self
+        }
+
+        fn without_api_version(mut self) -> Self {
+            self.meta.api_version = None;
             self
         }
 
@@ -952,24 +986,40 @@ mod tests {
             }
 
             fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-                assert_eq!(ctx.data_dir(), Path::new("plugins").join(&self.meta.name));
+                assert_eq!(
+                    ctx.data_dir().file_name().and_then(|name| name.to_str()),
+                    Some(self.meta.name.as_str())
+                );
                 ctx.logger().info(&self.meta.name, "enabled");
-                ctx.config().save_raw("settings.toml", "enabled = true")
+                ctx.config().save_raw("settings.toml", "enabled = true")?;
+                assert_eq!(
+                    ctx.config().load_raw("settings.toml")?.as_deref(),
+                    Some("enabled = true")
+                );
+                Ok(())
             }
         }
 
+        let root = make_temp_root("context");
+        let _ = std::fs::remove_dir_all(&root);
+
         let mut manager = PluginManager::new();
         manager.register(Box::new(EnvPlugin {
-            meta: PluginMeta::new("env", "1.0.0"),
+            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
         }))?;
 
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(&root);
         manager.enable_all(&mut host)?;
 
         assert_eq!(
-            host.server().config().load_raw("settings.toml")?.as_deref(),
+            std::fs::read_to_string(root.join("env").join("settings.toml"))
+                .ok()
+                .as_deref(),
             Some("enabled = true")
         );
+        // Config is re-homed under the plugin's data directory, not the host-wide store.
+        assert_eq!(host.server().config().load_raw("settings.toml")?, None);
         assert_eq!(
             host.server().logger().entries(),
             vec![crate::lifecycle::LogEntry {
@@ -978,6 +1028,229 @@ mod tests {
                 message: "enabled".to_owned(),
             }]
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_config_is_isolated_per_plugin() -> SdkResult<()> {
+        struct ConfigPlugin {
+            meta: PluginMeta,
+            contents: &'static str,
+            seen: Arc<Mutex<Option<String>>>,
+            data_dir: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        impl Plugin for ConfigPlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                ctx.config().save_raw("config.txt", self.contents)?;
+                let read_back = ctx.config().load_raw("config.txt")?;
+                if let Ok(mut slot) = self.seen.lock() {
+                    *slot = read_back;
+                }
+                if let Ok(mut slot) = self.data_dir.lock() {
+                    *slot = Some(ctx.data_dir());
+                }
+                Ok(())
+            }
+        }
+
+        let root = make_temp_root("config-isolation");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let alpha_seen = Arc::new(Mutex::new(None));
+        let beta_seen = Arc::new(Mutex::new(None));
+        let alpha_dir = Arc::new(Mutex::new(None));
+        let beta_dir = Arc::new(Mutex::new(None));
+
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(ConfigPlugin {
+            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            contents: "who = \"alpha\"\n",
+            seen: Arc::clone(&alpha_seen),
+            data_dir: Arc::clone(&alpha_dir),
+        }))?;
+        manager.register(Box::new(ConfigPlugin {
+            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            contents: "who = \"beta\"\n",
+            seen: Arc::clone(&beta_seen),
+            data_dir: Arc::clone(&beta_dir),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(&root);
+        assert_eq!(manager.enable_all(&mut host)?, vec!["alpha", "beta"]);
+
+        assert_eq!(
+            alpha_seen
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+                .as_deref(),
+            Some("who = \"alpha\"\n")
+        );
+        assert_eq!(
+            beta_seen
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+                .as_deref(),
+            Some("who = \"beta\"\n")
+        );
+        assert_eq!(
+            alpha_dir
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+            Some(root.join("alpha"))
+        );
+        assert_eq!(
+            beta_dir
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+            Some(root.join("beta"))
+        );
+
+        let alpha_path = root.join("alpha").join("config.txt");
+        let beta_path = root.join("beta").join("config.txt");
+        assert_ne!(alpha_path, beta_path);
+        assert_eq!(
+            std::fs::read_to_string(&alpha_path).ok().as_deref(),
+            Some("who = \"alpha\"\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&beta_path).ok().as_deref(),
+            Some("who = \"beta\"\n")
+        );
+        assert_eq!(host.server().config().load_raw("alpha/config.txt")?, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn host_config_remains_the_shared_escape_hatch() -> SdkResult<()> {
+        struct SharedPlugin {
+            meta: PluginMeta,
+            observed: Arc<Mutex<(Option<String>, Option<String>)>>,
+        }
+
+        impl Plugin for SharedPlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                ctx.config().save_raw("config.txt", "scope = \"plugin\"\n")?;
+                ctx.host_config()
+                    .save_raw("host.txt", "scope = \"host\"\n")?;
+
+                let plugin_view = ctx.config().load_raw("host.txt")?;
+                let host_view = ctx.host_config().load_raw("host.txt")?;
+                if let Ok(mut slot) = self.observed.lock() {
+                    *slot = (plugin_view, host_view);
+                }
+                assert_eq!(ctx.host_config().load_raw("config.txt")?, None);
+                Ok(())
+            }
+        }
+
+        let root = make_temp_root("host-config");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let observed: Arc<Mutex<(Option<String>, Option<String>)>> =
+            Arc::new(Mutex::new((None, None)));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(SharedPlugin {
+            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            observed: Arc::clone(&observed),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(&root);
+        manager.enable_all(&mut host)?;
+
+        let (plugin_view, host_view) = observed
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        assert_eq!(plugin_view, None);
+        assert_eq!(host_view.as_deref(), Some("scope = \"host\"\n"));
+
+        assert_eq!(
+            host.server().config().load_raw("host.txt")?,
+            Some("scope = \"host\"\n".to_owned())
+        );
+        assert_eq!(host.server().config().load_raw("config.txt")?, None);
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared").join("config.txt"))
+                .ok()
+                .as_deref(),
+            Some("scope = \"plugin\"\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn unversioned_plugin_is_refused_with_the_fix_line() -> SdkResult<()> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(
+            RecordingPlugin::new("legacy", &[], &[], Arc::clone(&log)).without_api_version(),
+        ))?;
+
+        let mut host = LiveServerHost::new();
+        assert!(manager.enable_all(&mut host)?.is_empty());
+        assert_eq!(
+            manager.state("legacy"),
+            Some(&PluginState::Failed(
+                "plugin 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(4, 0)) to its PluginMeta"
+                    .to_owned()
+            ))
+        );
+        assert!(
+            log.lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+                .is_empty(),
+            "a refused plugin must not reach on_enable"
+        );
+
+        let mut host = LiveServerHost::new();
+        assert!(matches!(
+            manager.enable_plugin("legacy", &mut host),
+            Err(SdkError::PluginError(message))
+                if message.contains("with_api_version(ApiVersion::new(4, 0))")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn version_4_0_plugin_is_accepted_on_a_4_1_host() -> SdkResult<()> {
+        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(4, 1));
+
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(
+            RecordingPlugin::new("legacy", &[], &[], Arc::new(Mutex::new(Vec::new())))
+                .requiring_api(ApiVersion::new(4, 0)),
+        ))?;
+        manager.register(Box::new(
+            RecordingPlugin::new("current", &[], &[], Arc::new(Mutex::new(Vec::new())))
+                .requiring_api(ApiVersion::new(4, 1)),
+        ))?;
+
+        let mut host = LiveServerHost::new();
+        assert_eq!(manager.enable_all(&mut host)?, vec!["current", "legacy"]);
+        assert_eq!(manager.state("current"), Some(&PluginState::Enabled));
+        assert_eq!(manager.state("legacy"), Some(&PluginState::Enabled));
         Ok(())
     }
 
@@ -1013,11 +1286,11 @@ mod tests {
         let sibling_hits = Arc::new(AtomicU32::new(0));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("retired", "1.0.0"),
+            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
             hits: Arc::clone(&retired_hits),
         }))?;
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("sibling", "1.0.0"),
+            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
             hits: Arc::clone(&sibling_hits),
         }))?;
 
@@ -1077,7 +1350,7 @@ mod tests {
     impl HookPlugin {
         fn new(name: &str, depends: &[&str]) -> Self {
             Self {
-                meta: PluginMeta::new(name, "1.0.0"),
+                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(4, 0)),
                 depends: depends.iter().map(|dep| (*dep).to_owned()).collect(),
                 fail_enable: false,
                 panic_disable: false,
@@ -1253,26 +1526,23 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 1)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 2)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))
                 .requiring_api(ApiVersion::new(4, 0)),
         ))?;
-        manager.register(Box::new(RecordingPlugin::new(
-            "unversioned",
-            &[],
-            &[],
-            Arc::clone(&log),
-        )))?;
 
         let mut host = LiveServerHost::new();
         let enabled = manager.enable_all(&mut host)?;
-        assert_eq!(enabled, vec!["compat", "unversioned"]);
-        assert!(matches!(
-            manager.state("future"),
-            Some(PluginState::Failed(_))
-        ));
+        assert_eq!(enabled, vec!["compat"]);
+        let Some(PluginState::Failed(reason)) = manager.state("future") else {
+            return Err(SdkError::PluginError(
+                "a 4.2 plugin must be refused on a 4.1 host".to_owned(),
+            ));
+        };
+        assert!(reason.contains("requires API 4.2"));
+        assert!(reason.contains("host provides 4.1"));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
@@ -1338,7 +1608,9 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
-            meta: PluginMeta::new("hot", "1.0.0").with_threading(ThreadingMode::Concurrent),
+            meta: PluginMeta::new("hot", "1.0.0")
+                .with_api_version(ApiVersion::new(4, 0))
+                .with_threading(ThreadingMode::Concurrent),
             log: Arc::clone(&log),
             panic_restore: false,
         }))?;
@@ -1360,7 +1632,7 @@ mod tests {
     fn reload_plugin_contains_a_panicking_restore() -> SdkResult<()> {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
-            meta: PluginMeta::new("volatile", "1.0.0"),
+            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
             log: Arc::new(Mutex::new(Vec::new())),
             panic_restore: true,
         }))?;
@@ -1399,7 +1671,7 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(EmitterPlugin {
-            meta: PluginMeta::new("emitter", "1.0.0"),
+            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
             received: Arc::clone(&received),
         }))?;
 

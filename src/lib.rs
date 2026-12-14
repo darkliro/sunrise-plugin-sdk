@@ -6,6 +6,29 @@
 //! `#[non_exhaustive]`, so downstream matches must include a wildcard arm; a variant added in a
 //! minor release is not a breaking change. Removing or changing an existing variant is a major
 //! change.
+//!
+//! # Configuration and serde
+//!
+//! [`PluginContext::config`](crate::manager::PluginContext::config) is a per-plugin store rooted
+//! at the plugin's data directory, so plugins cannot collide on `config.txt`.
+//! [`PluginContext::host_config`](crate::manager::PluginContext::host_config) is the explicit
+//! escape hatch for a deliberate host-wide or cross-plugin read.
+//!
+//! The crate is zero-dependency on purpose, so it ships no typed-config helper: bring your own
+//! serde. A real consumer (the CoreProtect plugin) reads the raw text and deserializes a document
+//! root, defaulting the section when the file is absent or malformed:
+//!
+//! ```ignore
+//! #[derive(serde::Deserialize)]
+//! struct Root {
+//!     section: Option<Section>,
+//! }
+//!
+//! let raw = ctx.config().load_raw("config.toml")?.unwrap_or_default();
+//! let root = toml::from_str::<Root>(&raw).unwrap_or_default();
+//! ```
+//!
+//! Writing a parser for this in the SDK would be a scope trap, not a feature.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
