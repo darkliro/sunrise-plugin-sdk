@@ -41,6 +41,8 @@ jobs:
         run: python3 tools/parity_check.py . --strict
       - name: Doc version drift
         run: python3 tools/ci/doc_version_drift.py .
+      - name: Consumer pin drift
+        run: python3 tools/ci/consumer_pins.py .
 
   clippy:
     name: clippy
