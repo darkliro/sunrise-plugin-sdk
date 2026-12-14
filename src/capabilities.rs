@@ -236,10 +236,9 @@ pub trait BatchHost {
     /// flush of a revoked handle fails; the world is untouched.
     fn revoke_batches(&mut self, owner: &BatchOwner) -> usize;
 
-    /// Host-side teardown: releases every batch held by any generation of `plugin`.
-    fn revoke_plugin_batches(&mut self, plugin: &str) -> usize {
-        self.revoke_batches(&BatchOwner::new(plugin))
-    }
+    /// Host-side teardown: releases every batch held by any generation of `plugin`, marks their
+    /// handles stale, and returns how many were revoked.
+    fn revoke_plugin_batches(&mut self, plugin: &str) -> usize;
 }
 
 /// Names of the optional capabilities `host` answers, derived by probing the typed accessors.
@@ -562,6 +561,10 @@ mod tests {
         fn revoke_batches(&mut self, _owner: &BatchOwner) -> usize {
             unimplemented!()
         }
+
+        fn revoke_plugin_batches(&mut self, _plugin: &str) -> usize {
+            unimplemented!()
+        }
     }
 
     impl ServerContext for TestHost {
@@ -819,6 +822,11 @@ mod tests {
 
         fn revoke_batches(&mut self, owner: &BatchOwner) -> usize {
             self.seen.push(owner.plugin_name().to_owned());
+            0
+        }
+
+        fn revoke_plugin_batches(&mut self, plugin: &str) -> usize {
+            self.seen.push(plugin.to_owned());
             0
         }
     }

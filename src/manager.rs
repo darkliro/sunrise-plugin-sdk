@@ -113,7 +113,9 @@ impl<'a> PluginContext<'a> {
 
     /// Handle whose queued submissions are withdrawn when this plugin is disabled.
     pub fn folia_handle(&self) -> FoliaSchedulerHandle {
-        self.server.folia_handle().owned_by(self.plugin_name)
+        self.server
+            .folia_handle()
+            .owned_by(self.plugin_name, self.generation)
     }
 
     pub fn event_owner(&self) -> EventOwner<'a> {
@@ -1461,6 +1463,90 @@ mod tests {
         host.advance_folia(2);
         assert_eq!(retired_hits.load(Ordering::SeqCst), 0);
         assert_eq!(sibling_hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_folia_handle_rejects_submissions_after_disable_and_reload() -> SdkResult<()> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use crate::error::ScheduleError;
+        use crate::folia::{FoliaSchedulerHandle, FoliaTaskTarget};
+
+        struct CapturePlugin {
+            meta: PluginMeta,
+            latest: Arc<Mutex<Option<FoliaSchedulerHandle>>>,
+        }
+
+        impl Plugin for CapturePlugin {
+            fn meta(&self) -> &PluginMeta {
+                &self.meta
+            }
+
+            fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+                let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+                *latest = Some(ctx.folia_handle());
+                Ok(())
+            }
+        }
+
+        let latest = Arc::new(Mutex::new(None));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(CapturePlugin {
+            meta: PluginMeta::new("captured", "1.0.0")
+                .with_api_version(ApiVersion::new(7, 0)),
+            latest: Arc::clone(&latest),
+        }))?;
+
+        let mut host = LiveServerHost::new();
+        let hits = Arc::new(AtomicU32::new(0));
+        let submit = |handle: &FoliaSchedulerHandle, hits: &Arc<AtomicU32>| {
+            let task_hits = Arc::clone(hits);
+            handle.submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    task_hits.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        };
+
+        manager.enable_plugin("captured", &mut host)?;
+        let before_disable = match latest.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            Some(handle) => handle,
+            None => panic!("enable captures a handle"),
+        };
+        submit(&before_disable, &hits)?;
+
+        manager.disable_plugin("captured", &mut host)?;
+        assert!(matches!(
+            submit(&before_disable, &hits),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+
+        manager.enable_plugin("captured", &mut host)?;
+        let before_reload = match latest.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            Some(handle) => handle,
+            None => panic!("re-enable captures a fresh handle"),
+        };
+        assert!(matches!(
+            submit(&before_disable, &hits),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        submit(&before_reload, &hits)?;
+
+        manager.reload_plugin("captured", &mut host)?;
+        assert!(matches!(
+            submit(&before_reload, &hits),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        let after_reload = match latest.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            Some(handle) => handle,
+            None => panic!("reload captures a fresh handle"),
+        };
+        submit(&after_reload, &hits)?;
+
+        host.advance_folia(1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

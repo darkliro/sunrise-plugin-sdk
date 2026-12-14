@@ -1997,6 +1997,39 @@ mod tests {
     }
 
     #[test]
+    fn revoke_plugin_batches_revokes_every_generation() -> SdkResult<()> {
+        let area = region((0, 64, 0), (3, 64, 3));
+        let mut host = host_with(&area, &[(0, 0)], |_| {});
+        let old = owner("worldedit");
+        let new = owner("worldedit");
+        let old_batch = host
+            .open_batch(&old, area.clone(), BatchOptions::default())
+            .expect("opens");
+        let new_batch = host
+            .open_batch(
+                &new,
+                region((10, 64, 0), (13, 64, 3)),
+                BatchOptions::default(),
+            )
+            .expect("opens");
+        assert_eq!(host.revoke_plugin_batches("worldedit"), 2);
+        let mut old_batch = old_batch;
+        let mut new_batch = new_batch;
+        assert!(old_batch.set_block(BlockPos::new(0, 64, 0), stone()).is_err());
+        assert!(new_batch.set_block(BlockPos::new(10, 64, 0), stone()).is_err());
+        assert!(matches!(
+            host.flush_batch(&old, old_batch),
+            Err(SdkError::PluginError(_))
+        ));
+        assert!(matches!(
+            host.flush_batch(&new, new_batch),
+            Err(SdkError::PluginError(_))
+        ));
+        assert_eq!(host.revoke_plugin_batches("worldedit"), 0);
+        Ok(())
+    }
+
+    #[test]
     fn staging_outside_the_region_is_refused_without_growing_the_buffer() {
         let area = region((0, 64, 0), (3, 64, 3));
         let mut host = host_with(&area, &[(0, 0)], |_| {});

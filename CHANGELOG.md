@@ -13,9 +13,15 @@ Release claim: "every capability seam is real in 7.0: world lifecycle and chunk 
 inventory transactions, and network channels are owner-bound and generation-checked, and owned
 tokens stay valid across lifecycle hooks until the plugin is disabled or reloaded."
 
+### Release Gate & Scope
+
+Corpus coverage progressed `71.00% → 74.85%` (`64,422/86,066` call sites), `16/16` consumers
+migrated, and `M11-live Stage A` passed `5/5`. `Stage B` real-host bot soak has not been run yet;
+holograms/TextDisplay and the new particle/sound APIs are deferred to `7.1`.
+
 ### Changed (breaking)
 
-- **Every owner token is owned and generation-tagged.** `SchedulerOwner` and `FoliaOwner` lose
+- **The seven capability/scheduler owner tokens (`SchedulerOwner`, `FoliaOwner`, `BatchOwner`, `ChunkTicketOwner`, `DisplayOwner`, `InventoryTxOwner`, `NetworkOwner`) are owned and generation-tagged; `CommandOwner`, `EventOwner`, and `ServiceOwner` remain borrowed lifecycle tokens.** `SchedulerOwner` and `FoliaOwner` lose
   their lifetime and become `Clone + Send + Sync + 'static`; `BatchOwner` gains a generation; new
   `ChunkTicketOwner`, `DisplayOwner`, `InventoryTxOwner`, and `NetworkOwner` tokens join them.
   Constructors remain `pub(crate)`, and no token type is exported from the prelude. Scheduler,
@@ -25,6 +31,9 @@ tokens stay valid across lifecycle hooks until the plugin is disabled or reloade
   `revoke_plugin_generations(name)`; `PluginManager::cleanup_plugin` is public. Tokens from a
   revoked generation fail with `ScheduleError::OwnerRevoked`/`TxError::OwnerRevoked`, and queued
   work from that generation is drained without running.
+- **`BatchHost` gains required `revoke_plugin_batches(plugin)`.** Hosts implementing the batch
+  capability must revoke every open batch and generation for `plugin`, not only a freshly minted
+  owner token.
 - **`ServerContext` gains required accessors.** `chunk_world_host`, `display_host`,
   `inventory_tx_host`, `network_host`, `player_by_entity`, `is_primary_thread`, and `tick_phase`
   have no default bodies; every host answers explicitly. `TickPhase` is a new non-exhaustive enum

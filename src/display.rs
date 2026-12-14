@@ -687,7 +687,7 @@ impl DisplayHost for DisplayEngine {
             self.active_sidebar.remove(&player);
         }
         self.clear_sidebar_player(player);
-        self.try_emit(DisplayPacket::ResetSidebar { player }, true);
+        self.try_emit(DisplayPacket::ResetSidebar { player }, false);
         Ok(())
     }
 
@@ -755,7 +755,7 @@ impl DisplayHost for DisplayEngine {
             DisplayPacket::RemoveTeam {
                 name: name.to_owned(),
             },
-            true,
+            false,
         );
         Ok(())
     }
@@ -813,7 +813,7 @@ impl DisplayHost for DisplayEngine {
         }
         self.boss_bars.remove(&handle);
         self.clear_boss_bar(handle);
-        self.try_emit(DisplayPacket::RemoveBossBar { handle }, true);
+        self.try_emit(DisplayPacket::RemoveBossBar { handle }, false);
         Ok(())
     }
 
@@ -1216,6 +1216,75 @@ mod tests {
         );
         assert!(engine.active_sidebar(p).is_none());
         assert_eq!(engine.cleanup_player(p), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_removals_respect_byte_budget_while_teardown_forces_resets() -> SdkResult<()> {
+        let budget = PacketBudget {
+            bytes_per_second: 28,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = DisplayEngine::with_budget(budget.clone());
+        let owner = DisplayOwner::new("plugin-a");
+        let p = player(1);
+        let sidebar = engine.set_sidebar(&owner, p, &text("t"), &[text("a")])?;
+        assert_eq!(engine.packets().len(), 1);
+        let used = engine.bytes_used_in_window();
+        engine.remove_sidebar(&owner, sidebar)?;
+        assert_eq!(engine.packets().len(), 1);
+        assert_eq!(engine.bytes_used_in_window(), used);
+        assert!(matches!(
+            engine.remove_sidebar(&owner, sidebar),
+            Err(SdkError::InvalidArgument(_))
+        ));
+
+        let mut engine = DisplayEngine::with_budget(budget.clone());
+        let owner = DisplayOwner::new("plugin-b");
+        engine.set_team(&owner, TeamSpec::new("t"))?;
+        assert_eq!(engine.packets().len(), 1);
+        let used = engine.bytes_used_in_window();
+        engine.remove_team(&owner, "t")?;
+        assert_eq!(engine.packets().len(), 1);
+        assert_eq!(engine.bytes_used_in_window(), used);
+
+        let boss_budget = PacketBudget {
+            bytes_per_second: 24,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = DisplayEngine::with_budget(boss_budget);
+        let owner = DisplayOwner::new("plugin-c");
+        let handle = engine.create_boss_bar(&owner, &bar("b"))?;
+        assert_eq!(engine.packets().len(), 1);
+        let used = engine.bytes_used_in_window();
+        engine.remove_boss_bar(&owner, handle)?;
+        assert_eq!(engine.packets().len(), 1);
+        assert_eq!(engine.bytes_used_in_window(), used);
+
+        let zero = PacketBudget {
+            bytes_per_second: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = DisplayEngine::with_budget(zero.clone());
+        let owner = DisplayOwner::new("plugin-d");
+        let p = player(2);
+        engine.set_sidebar(&owner, p, &text("t"), &[text("a")])?;
+        engine.set_team(&owner, TeamSpec::new("team-d"))?;
+        let handle = engine.create_boss_bar(&owner, &bar("boss"))?;
+        engine.take_packets();
+        assert_eq!(engine.cleanup_plugin("plugin-d"), 3);
+        assert_eq!(engine.take_packets().len(), 3);
+        assert!(engine.boss_bar(handle).is_none());
+
+        let mut engine = DisplayEngine::with_budget(zero);
+        let owner = DisplayOwner::new("plugin-e");
+        engine.set_sidebar(&owner, p, &text("t"), &[text("a")])?;
+        engine.show_boss_bar(p, &bar("shim"))?;
+        engine.take_packets();
+        assert_eq!(engine.cleanup_player(p), 2);
+        assert_eq!(engine.take_packets().len(), 2);
         Ok(())
     }
 }

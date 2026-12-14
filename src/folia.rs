@@ -113,6 +113,7 @@ pub struct PendingFoliaTask {
     id: FoliaTaskId,
     target: FoliaTaskTarget,
     owner: Option<String>,
+    generation: Option<u64>,
     task: OnceTask,
 }
 
@@ -129,6 +130,10 @@ impl PendingFoliaTask {
         self.owner.as_deref()
     }
 
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
     pub fn run(self, ctx: &mut dyn ServerContext) {
         (self.task)(ctx);
     }
@@ -137,6 +142,7 @@ impl PendingFoliaTask {
 struct FoliaHandleInner {
     next_id: Arc<AtomicU64>,
     queue: Mutex<VecDeque<PendingFoliaTask>>,
+    revoked_before: Mutex<BTreeMap<String, u64>>,
 }
 
 /// Cheap, cloneable handle for submitting Folia work from contexts that cannot hold a
@@ -156,6 +162,7 @@ struct FoliaHandleInner {
 pub struct FoliaSchedulerHandle {
     inner: Arc<FoliaHandleInner>,
     owner: Option<String>,
+    generation: Option<u64>,
 }
 
 impl Default for FoliaSchedulerHandle {
@@ -174,20 +181,35 @@ impl FoliaSchedulerHandle {
             inner: Arc::new(FoliaHandleInner {
                 next_id,
                 queue: Mutex::new(VecDeque::new()),
+                revoked_before: Mutex::new(BTreeMap::new()),
             }),
             owner: None,
+            generation: None,
         }
     }
 
-    /// Handle whose submissions are attributed to `plugin` for cancellation on disable.
-    pub(crate) fn owned_by(&self, plugin: &str) -> Self {
+    /// Handle whose submissions are attributed to `plugin` and `generation` for revocation on
+    /// disable.
+    pub(crate) fn owned_by(&self, plugin: &str, generation: u64) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             owner: Some(plugin.to_owned()),
+            generation: Some(generation),
         }
     }
 
+    fn is_generation_revoked(&self, plugin: &str, generation: u64) -> bool {
+        lock_revocations(&self.inner.revoked_before)
+            .get(plugin)
+            .is_some_and(|cutoff| generation <= *cutoff)
+    }
+
     pub fn submit(&self, target: FoliaTaskTarget, task: OnceTask) -> SdkResult<FoliaTaskId> {
+        if let (Some(plugin), Some(generation)) = (self.owner.as_deref(), self.generation)
+            && self.is_generation_revoked(plugin, generation)
+        {
+            return Err(SdkError::Schedule(ScheduleError::OwnerRevoked));
+        }
         let mut queue = lock_queue(&self.inner.queue);
         let pending = queue
             .iter()
@@ -204,6 +226,7 @@ impl FoliaSchedulerHandle {
             id,
             target,
             owner: self.owner.clone(),
+            generation: self.generation,
             task,
         });
         Ok(id)
@@ -261,6 +284,15 @@ fn lock_queue(
     queue: &Mutex<VecDeque<PendingFoliaTask>>,
 ) -> std::sync::MutexGuard<'_, VecDeque<PendingFoliaTask>> {
     match queue.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_revocations(
+    revoked: &Mutex<BTreeMap<String, u64>>,
+) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+    match revoked.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -437,13 +469,21 @@ pub(crate) struct TickTask {
 
 pub(crate) struct PendingRetiredTask {
     pub(crate) plugin: String,
-    generation: u64,
+    pub(crate) generation: u64,
     pub(crate) task: OnceTask,
 }
 
 impl TickTask {
     pub(crate) const fn target(&self) -> &TickTaskTarget {
         &self.target
+    }
+
+    pub(crate) fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -467,7 +507,6 @@ pub struct TestFoliaScheduler {
     running: BTreeSet<FoliaTaskId>,
     retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
     pending_retired: Vec<PendingRetiredTask>,
-    revoked_before: BTreeMap<String, u64>,
     budget: BudgetTracker,
 }
 
@@ -492,7 +531,6 @@ impl TestFoliaScheduler {
             running: BTreeSet::new(),
             retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
             pending_retired: Vec::new(),
-            revoked_before: BTreeMap::new(),
             budget: BudgetTracker::new(TickBudget::default()),
         }
     }
@@ -581,11 +619,16 @@ impl TestFoliaScheduler {
         Ok(())
     }
 
-    fn generation_valid(&self, plugin: &str, generation: u64) -> bool {
-        !self
-            .revoked_before
-            .get(plugin)
-            .is_some_and(|cutoff| generation <= *cutoff)
+    pub(crate) fn generation_valid(&self, plugin: &str, generation: u64) -> bool {
+        !self.handle.is_generation_revoked(plugin, generation)
+    }
+
+    pub(crate) fn record_run(&mut self, plugin: &str, elapsed: Duration) {
+        self.budget.record_run(plugin, elapsed);
+    }
+
+    pub(crate) fn record_skip(&mut self, plugin: &str) {
+        self.budget.record_skip(plugin);
     }
 
     fn ensure_owner(&self, owner: &FoliaOwner) -> SdkResult<()> {
@@ -716,7 +759,7 @@ impl TestFoliaScheduler {
 
     /// Host-only: drops every task owned by `plugin` across tick, async, retired, and queued work.
     pub fn cancel_all_for_plugin(&mut self, plugin: &str) -> usize {
-        self.revoked_before
+        lock_revocations(&self.handle.inner.revoked_before)
             .insert(plugin.to_owned(), owner_generation_ceiling());
         let tick = self
             .tick_tasks
@@ -889,7 +932,7 @@ impl TestFoliaScheduler {
         }
     }
 
-    fn defer_tick_task(&mut self, id: FoliaTaskId, mut task: TickTask, now: u64) {
+    pub(crate) fn defer_tick_task(&mut self, id: FoliaTaskId, mut task: TickTask, now: u64) {
         task.next_run_tick = now;
         self.states.insert(id, TaskExecutionState::Idle);
         self.running.remove(&id);
@@ -1002,8 +1045,18 @@ impl TestFoliaScheduler {
         }
     }
 
-    /// Whether a submitted task still targets a live entity, shared with hosts that tick manually.
+    pub(crate) fn defer_retired(&mut self, entry: PendingRetiredTask) {
+        self.pending_retired.push(entry);
+    }
+
+    /// Whether a submitted task is still owned by a non-revoked generation and targets a live entity,
+    /// shared with hosts that tick manually.
     pub(crate) fn admits_submitted(&self, task: &PendingFoliaTask) -> bool {
+        if let (Some(plugin), Some(generation)) = (task.owner(), task.generation())
+            && !self.generation_valid(plugin, generation)
+        {
+            return false;
+        }
         match task.target() {
             FoliaTaskTarget::Entity(entity) => !self.is_retired(*entity),
             _ => true,
@@ -1049,7 +1102,7 @@ impl TestFoliaScheduler {
             self.running.insert(id);
             // The callback only sees `&FoliaSchedulerHandle`; a local owner-bound clone makes its
             // submissions belong to the plugin that scheduled the task (cap + cancellation).
-            let owned = self.handle.owned_by(&task.plugin);
+            let owned = self.handle.owned_by(&task.plugin, task.generation);
             match task.callback {
                 AsyncTaskCallback::Once(cb) => {
                     let _ = catch_unwind(AssertUnwindSafe(|| cb(&owned)));
@@ -1711,7 +1764,9 @@ mod tests {
         let mut host = LiveServerHost::new();
         let submitted_hits = Arc::new(AtomicU32::new(0));
         let scheduled_hits = Arc::new(AtomicU32::new(0));
-        let handle = sched.folia_handle().owned_by("demo");
+        let handle = sched
+            .folia_handle()
+            .owned_by("demo", FoliaOwner::new("demo").generation());
 
         let hits = Arc::clone(&submitted_hits);
         let submitted = handle.submit(
@@ -1941,7 +1996,7 @@ mod tests {
         GlobalRegionScheduler::run(&mut sched, &FoliaOwner::new("demo"), Box::new(|_ctx| {}))?;
         sched
             .folia_handle()
-            .owned_by("demo")
+            .owned_by("demo", FoliaOwner::new("demo").generation())
             .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
 
         assert_eq!(sched.cancel_all_for_plugin("demo"), 3);
@@ -1956,7 +2011,7 @@ mod tests {
     #[test]
     fn handle_submit_cap_is_enforced_per_plugin() -> SdkResult<()> {
         let handle = FoliaSchedulerHandle::new();
-        let hog = handle.owned_by("hog");
+        let hog = handle.owned_by("hog", FoliaOwner::new("hog").generation());
         assert_eq!(FoliaOwner::new("hog").plugin_name(), "hog");
         for _ in 0..MAX_PENDING_TASKS {
             hog.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
@@ -1966,7 +2021,7 @@ mod tests {
             Err(SdkError::Schedule(ScheduleError::QueueFull { .. }))
         ));
         handle
-            .owned_by("other")
+            .owned_by("other", FoliaOwner::new("other").generation())
             .submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
         handle.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {}))?;
         Ok(())
@@ -2215,7 +2270,7 @@ mod tests {
         let h = Arc::clone(&hot_submitted);
         sched
             .folia_handle()
-            .owned_by("hot")
+            .owned_by("hot", hot.generation())
             .submit(
                 FoliaTaskTarget::Global,
                 Box::new(move |_| {
@@ -2225,7 +2280,7 @@ mod tests {
         let c = Arc::clone(&cool_submitted);
         sched
             .folia_handle()
-            .owned_by("cool")
+            .owned_by("cool", cool.generation())
             .submit(
                 FoliaTaskTarget::Global,
                 Box::new(move |_| {

@@ -16,6 +16,8 @@ Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.
 
 Release claim for 7.0: "every capability seam is real in 7.0: world lifecycle and chunk tickets, display, inventory transactions, and network channels are owner-bound and generation-checked, and owned tokens stay valid across lifecycle hooks until the plugin is disabled or reloaded."
 
+**7.0.0 Release Gate & Scope.** Corpus coverage progressed `71.00% → 74.85%` (`64,422/86,066` call sites), `16/16` consumers migrated, and `M11-live Stage A` passed `5/5`. `Stage B` real-host bot soak has not been run yet; holograms/TextDisplay and the new particle/sound APIs are deferred to `7.1`.
+
 ## Design philosophy
 
 **Zero-dependency core.** The only optional dependency is `serde`. Everything else — component text, Brigadier-like command arguments, inventories, PDC, scheduler queues, the mock server — lives in this crate, so a plugin can be built and tested without dragging in a server build.

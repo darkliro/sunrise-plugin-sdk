@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
 use crate::capabilities::BatchHost;
@@ -452,14 +452,41 @@ impl LiveServerHost {
         let (now, retired, due_tasks) = self.runtime.folia.drain_due_tick_tasks();
 
         for entry in retired {
+            if !self
+                .runtime
+                .folia
+                .generation_valid(&entry.plugin, entry.generation)
+            {
+                continue;
+            }
+            if self.runtime.folia.is_over_budget(&entry.plugin) {
+                self.runtime.folia.record_skip(&entry.plugin);
+                self.runtime.folia.defer_retired(entry);
+                continue;
+            }
+            let plugin = entry.plugin.clone();
+            let started = Instant::now();
             let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(self)));
+            self.runtime.folia.record_run(&plugin, started.elapsed());
         }
 
         for (id, mut task) in due_tasks {
+            let plugin = task.plugin().to_owned();
+            if !self.runtime.folia.generation_valid(&plugin, task.generation()) {
+                self.runtime.folia.clear_task(id);
+                continue;
+            }
+            if self.runtime.folia.is_over_budget(&plugin) {
+                self.runtime.folia.record_skip(&plugin);
+                self.runtime.folia.defer_tick_task(id, task, now);
+                continue;
+            }
             if self.runtime.folia.is_retired_target(task.target()) {
                 self.runtime.folia.clear_task(id);
                 if let Some(cb) = TestFoliaScheduler::take_retired_callback(task) {
+                    let started = Instant::now();
                     let _ = catch_unwind(AssertUnwindSafe(|| cb(self)));
+                    self.runtime.folia.record_run(&plugin, started.elapsed());
                 }
                 continue;
             }
@@ -469,13 +496,17 @@ impl LiveServerHost {
             }
             match task.callback {
                 TickTaskCallback::Once(cb) => {
+                    let started = Instant::now();
                     let _ = catch_unwind(AssertUnwindSafe(|| cb(self)));
+                    self.runtime.folia.record_run(&plugin, started.elapsed());
                     self.runtime.folia.finish_once_task(id);
                 }
                 TickTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
+                    let started = Instant::now();
                     let panicked =
                         catch_unwind(AssertUnwindSafe(|| cb(self, &mut handle))).is_err();
+                    self.runtime.folia.record_run(&plugin, started.elapsed());
                     if panicked {
                         self.runtime.folia.clear_task(id);
                     } else {
@@ -488,8 +519,10 @@ impl LiveServerHost {
             }
         }
 
+        let mut deferred = Vec::new();
         for task in submitted {
             let id = task.id();
+            let plugin = task.owner().map(str::to_owned);
             if !self.runtime.folia.admits_submitted(&task) {
                 self.runtime.folia.cancel_submitted(id);
                 continue;
@@ -498,9 +531,27 @@ impl LiveServerHost {
                 self.runtime.folia.clear_task(id);
                 continue;
             }
+            if let Some(plugin) = plugin.as_deref()
+                && self.runtime.folia.is_over_budget(plugin)
+            {
+                self.runtime.folia.record_skip(plugin);
+                self.runtime.folia.clear_task(id);
+                deferred.push(task);
+                continue;
+            }
             self.runtime.folia.begin_submitted(id);
+            let started = Instant::now();
             let _ = catch_unwind(AssertUnwindSafe(|| task.run(self)));
+            if let Some(plugin) = plugin.as_deref() {
+                self.runtime.folia.record_run(plugin, started.elapsed());
+            }
             self.runtime.folia.finish_once_task(id);
+        }
+        if !deferred.is_empty() {
+            self.runtime
+                .folia
+                .folia_handle()
+                .requeue_front(deferred);
         }
 
         self.runtime.folia.finish_batch();
@@ -1434,6 +1485,93 @@ mod tests {
                 && plugin == "victim"
                 && message.contains("contained handler panic")
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn live_server_host_tick_folia_enforces_tick_budget_and_telemetry() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        host.folia_mut().set_tick_budget(crate::folia::TickBudget::new(
+            Duration::from_micros(500),
+            Duration::from_millis(1),
+        ));
+        let hot = FoliaOwner::new("hot");
+        let cool = FoliaOwner::new("cool");
+        let hot_hits = Arc::new(AtomicU32::new(0));
+        let hot_second_hits = Arc::new(AtomicU32::new(0));
+        let cool_hits = Arc::new(AtomicU32::new(0));
+        let hot_submitted = Arc::new(AtomicU32::new(0));
+        let cool_submitted = Arc::new(AtomicU32::new(0));
+
+        let h = Arc::clone(&hot_hits);
+        GlobalRegionScheduler::run_delayed(
+            &mut host,
+            &hot,
+            1,
+            Box::new(move |_| {
+                std::thread::sleep(Duration::from_millis(3));
+                h.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        let h = Arc::clone(&hot_second_hits);
+        GlobalRegionScheduler::run_delayed(
+            &mut host,
+            &hot,
+            1,
+            Box::new(move |_| {
+                h.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+        let c = Arc::clone(&cool_hits);
+        GlobalRegionScheduler::run_delayed(
+            &mut host,
+            &cool,
+            1,
+            Box::new(move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+
+        let h = Arc::clone(&hot_submitted);
+        host.folia()
+            .folia_handle()
+            .owned_by("hot", hot.generation())
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    h.fetch_add(1, Ordering::SeqCst);
+                }),
+            )?;
+        let c = Arc::clone(&cool_submitted);
+        host.folia()
+            .folia_handle()
+            .owned_by("cool", cool.generation())
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }),
+            )?;
+
+        host.tick_folia();
+        assert_eq!(hot_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_second_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(cool_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_submitted.load(Ordering::SeqCst), 0);
+        assert_eq!(cool_submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(host.folia().folia_handle().pending_len(), 1);
+        assert!(host.folia().is_over_budget("hot"));
+        let telemetry = host.folia().tick_budget_telemetry("hot");
+        assert_eq!(telemetry.hard_overruns, 1);
+        assert_eq!(telemetry.soft_overruns, 1);
+        assert_eq!(telemetry.skipped_tasks, 2);
+        assert!(telemetry.max_tick_nanos >= Duration::from_millis(1).as_nanos() as u64);
+
+        host.tick_folia();
+        assert_eq!(hot_second_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(host.folia().folia_handle().pending_len(), 0);
+        assert!(!host.folia().is_over_budget("hot"));
         Ok(())
     }
 
