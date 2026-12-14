@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::attribute::{Attribute, AttributeInstance};
 use crate::component::Component;
 use crate::error::SdkResult;
 use crate::identity::PlayerId;
 use crate::item::ItemStack;
 use crate::pdc::{NamespacedKey, PersistentDataContainer};
+use crate::potion::{PotionEffect, PotionEffectType};
 use crate::spatial::{Location, Vec3};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -412,6 +414,42 @@ pub trait Entity {
     fn set_persistent_data(&mut self, _data: Option<Vec<u8>>) -> bool {
         false
     }
+
+    fn is_glowing(&self) -> bool {
+        false
+    }
+
+    fn set_glowing(&mut self, _glowing: bool) {}
+
+    fn is_invulnerable(&self) -> bool {
+        false
+    }
+
+    fn set_invulnerable(&mut self, _invulnerable: bool) {}
+
+    fn is_silent(&self) -> bool {
+        false
+    }
+
+    fn set_silent(&mut self, _silent: bool) {}
+
+    fn has_gravity(&self) -> bool {
+        true
+    }
+
+    fn set_gravity(&mut self, _gravity: bool) {}
+
+    fn is_custom_name_visible(&self) -> bool {
+        self.custom_name().is_some()
+    }
+
+    fn set_custom_name_visible(&mut self, _visible: bool) {}
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+
+    fn set_persistent(&mut self, _persistent: bool) {}
 }
 
 pub trait LivingEntity: Entity {
@@ -420,6 +458,22 @@ pub trait LivingEntity: Entity {
     fn damage(&mut self, amount: f64) -> SdkResult<()>;
     fn ai_enabled(&self) -> bool;
     fn set_ai_enabled(&mut self, enabled: bool);
+
+    fn attribute(&self, _attr: Attribute) -> Option<&AttributeInstance> {
+        None
+    }
+
+    fn attribute_mut(&mut self, _attr: Attribute) -> Option<&mut AttributeInstance> {
+        None
+    }
+
+    fn potion_effects(&self) -> &[PotionEffect] {
+        &[]
+    }
+
+    fn add_potion_effect(&mut self, _effect: PotionEffect) {}
+
+    fn remove_potion_effect(&mut self, _kind: &PotionEffectType) {}
 }
 
 #[cfg(test)]

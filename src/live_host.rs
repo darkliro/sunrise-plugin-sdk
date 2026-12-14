@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -5,13 +6,16 @@ use std::time::Duration;
 
 use crate::admin::{BanList, BanType, OperatorList, Whitelist};
 use crate::capabilities::BatchHost;
+use crate::chunk_world::{
+    ChunkTicketId, ChunkTicketOwner, ChunkWorldHost, PregenJobId, PregenRequest, PregenStatus,
+    WorldCreateOptions,
+};
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::ConfigStore;
+use crate::display::DisplayHost;
 use crate::entity::EntityId;
-#[cfg(test)]
-use crate::error::SdkError;
-use crate::error::SdkResult;
+use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::event::{Cancellable, EventBus, EventOwner, EventPriority, FaultRecord, SubscriptionId};
 use crate::feedback::{BossBar, FeedbackSink, Particle, RecordingFeedbackSink, Sound, Title};
 use crate::folia::{
@@ -20,16 +24,20 @@ use crate::folia::{
     RegionScheduler, RepeatingTask, TestFoliaScheduler, TickTaskCallback,
 };
 use crate::identity::{PlayerId, PlayerRef, WorldId};
+use crate::inventory_tx::InventoryTxHost;
 use crate::lifecycle::{LifecycleEventManager, PluginLogger};
 use crate::manager::PluginManager;
+use crate::network::NetworkHost;
 use crate::permission::PermissionProvider;
 use crate::player::{OfflinePlayer, Player};
-use crate::plugin::{ServiceOwner, ServiceRegistry};
+use crate::plugin::{ServiceOwner, ServiceRegistry, owner_generation_ceiling};
 use crate::recipe::RecipeRegistry;
 use crate::scoreboard::Scoreboard;
-use crate::server::{CommandHost, DynScheduler, MockServer, PluginHost, Server, ServerContext};
+use crate::server::{
+    CommandHost, DynScheduler, MockServer, PluginHost, Server, ServerContext, TickPhase,
+};
 use crate::spatial::{ChunkPos, Location};
-use crate::world::{ContainerWorld, World};
+use crate::world::{ContainerWorld, MockWorld, World, WorldUuid};
 
 pub trait LiveServerBackend:
     Server + FeedbackSink + GlobalRegionScheduler + RegionScheduler + EntityScheduler + AsyncScheduler
@@ -214,6 +222,9 @@ pub struct LiveServerHost {
     /// `None` forwards the `MockServer`'s recorder, so a default host behaves exactly as it did
     /// before injection existed. `Some` replaces only what `ServerContext::logger` returns.
     logger: Option<Arc<dyn PluginLogger>>,
+    revoked_before: BTreeMap<String, u64>,
+    chunk_tickets: BTreeMap<ChunkTicketId, (String, u64, WorldId, crate::spatial::ChunkPos)>,
+    next_chunk_ticket: u64,
 }
 
 impl Default for LiveServerHost {
@@ -239,6 +250,9 @@ impl LiveServerHost {
             feedback: RecordingFeedbackSink::new(),
             runtime,
             logger: None,
+            revoked_before: BTreeMap::new(),
+            chunk_tickets: BTreeMap::new(),
+            next_chunk_ticket: 1,
         }
     }
 
@@ -326,7 +340,7 @@ impl LiveServerHost {
         ServiceOwner::new(plugin)
     }
 
-    pub fn folia_owner<'a>(&self, plugin: &'a str) -> FoliaOwner<'a> {
+    pub fn folia_owner(&self, plugin: &str) -> FoliaOwner {
         FoliaOwner::new(plugin)
     }
 
@@ -560,18 +574,23 @@ impl FeedbackSink for LiveServerHost {
     }
 
     fn show_boss_bar(&mut self, player: PlayerId, bar: &BossBar) {
+        if let Some(display) = self.display_host() {
+            if display.show_boss_bar(player, bar).is_ok() {
+                return;
+            }
+        }
         self.feedback.show_boss_bar(player, bar);
     }
 }
 
 impl GlobalRegionScheduler for LiveServerHost {
-    fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId> {
+    fn run(&mut self, owner: &FoliaOwner, task: OnceTask) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as GlobalRegionScheduler>::run(&mut self.runtime.folia, owner, task)
     }
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId> {
@@ -585,7 +604,7 @@ impl GlobalRegionScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         period: u64,
         task: RepeatingTask,
@@ -599,7 +618,7 @@ impl GlobalRegionScheduler for LiveServerHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as GlobalRegionScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
@@ -607,7 +626,7 @@ impl GlobalRegionScheduler for LiveServerHost {
 impl RegionScheduler for LiveServerHost {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         task: OnceTask,
@@ -623,7 +642,7 @@ impl RegionScheduler for LiveServerHost {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -641,7 +660,7 @@ impl RegionScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -659,7 +678,7 @@ impl RegionScheduler for LiveServerHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as RegionScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
@@ -667,7 +686,7 @@ impl RegionScheduler for LiveServerHost {
 impl EntityScheduler for LiveServerHost {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         task: OnceTask,
         retired: Option<OnceTask>,
@@ -683,7 +702,7 @@ impl EntityScheduler for LiveServerHost {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         task: OnceTask,
@@ -701,7 +720,7 @@ impl EntityScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         period: u64,
@@ -719,19 +738,19 @@ impl EntityScheduler for LiveServerHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as EntityScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
 
 impl AsyncScheduler for LiveServerHost {
-    fn run_now(&mut self, owner: FoliaOwner<'_>, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
+    fn run_now(&mut self, owner: &FoliaOwner, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as AsyncScheduler>::run_now(&mut self.runtime.folia, owner, task)
     }
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         task: AsyncOnceTask,
     ) -> SdkResult<FoliaTaskId> {
@@ -745,7 +764,7 @@ impl AsyncScheduler for LiveServerHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         period: Duration,
         task: AsyncRepeatingTask,
@@ -759,7 +778,7 @@ impl AsyncScheduler for LiveServerHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as AsyncScheduler>::cancel(&mut self.runtime.folia, owner, id)
     }
 }
@@ -793,6 +812,14 @@ impl PluginHost for LiveServerHost {
     fn cancel_plugin_tasks(&mut self, name: &str) -> usize {
         self.server.cancel_plugin_tasks(name)
     }
+
+    fn revoke_plugin_generations(&mut self, name: &str) {
+        self.revoked_before
+            .insert(name.to_owned(), owner_generation_ceiling());
+        let _ = self.server.cancel_plugin_tasks(name);
+        let _ = self.runtime.folia_mut().cancel_all_for_plugin(name);
+        self.chunk_tickets.retain(|_, entry| entry.0 != name);
+    }
 }
 
 impl ServerContext for LiveServerHost {
@@ -807,6 +834,34 @@ impl ServerContext for LiveServerHost {
         None
     }
 
+    fn chunk_world_host(&mut self) -> Option<&mut dyn ChunkWorldHost> {
+        Some(self)
+    }
+
+    fn display_host(&mut self) -> Option<&mut dyn DisplayHost> {
+        None
+    }
+
+    fn inventory_tx_host(&mut self) -> Option<&mut dyn InventoryTxHost> {
+        None
+    }
+
+    fn network_host(&mut self) -> Option<&mut dyn NetworkHost> {
+        None
+    }
+
+    fn player_by_entity(&self, id: EntityId) -> Option<PlayerId> {
+        self.server.player_by_entity(id)
+    }
+
+    fn is_primary_thread(&self) -> bool {
+        true
+    }
+
+    fn tick_phase(&self) -> TickPhase {
+        TickPhase::Idle
+    }
+
     fn with_container_world(
         &mut self,
         id: &WorldId,
@@ -817,18 +872,6 @@ impl ServerContext for LiveServerHost {
 
     fn world_ids(&self) -> Vec<WorldId> {
         self.server.world_ids()
-    }
-
-    fn create_world(&mut self, world_id: &WorldId) -> SdkResult<()> {
-        self.server.create_world(world_id)
-    }
-
-    fn unload_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
-        self.server.unload_world(world_id)
-    }
-
-    fn delete_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
-        self.server.delete_world(world_id)
     }
 
     fn online_players(&self) -> Vec<PlayerRef> {
@@ -869,7 +912,7 @@ impl ServerContext for LiveServerHost {
     }
 
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
-        &mut self.feedback
+        self
     }
 
     fn permissions(&self) -> &dyn PermissionProvider {
@@ -992,6 +1035,189 @@ impl ServerContext for LiveServerHost {
 
     fn exit_dispatch(&mut self) {
         self.runtime.exit_dispatch();
+    }
+}
+
+impl LiveServerHost {
+    fn owner_is_live(&self, plugin: &str, generation: u64) -> bool {
+        !self
+            .revoked_before
+            .get(plugin)
+            .is_some_and(|cutoff| generation <= *cutoff)
+    }
+
+    fn check_owner(&self, plugin: &str, generation: u64) -> SdkResult<()> {
+        if self.owner_is_live(plugin, generation) {
+            Ok(())
+        } else {
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        }
+    }
+}
+
+impl ChunkWorldHost for LiveServerHost {
+    fn create_world(
+        &mut self,
+        owner: &ChunkTicketOwner,
+        world_id: &WorldId,
+        options: WorldCreateOptions,
+    ) -> SdkResult<WorldUuid> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        if self.server.mock_world(world_id).is_some() {
+            return Err(SdkError::InvalidArgument(format!(
+                "world already loaded: {world_id}"
+            )));
+        }
+        let mut world = MockWorld::new(world_id.clone());
+        if let Some(uuid) = options.uuid {
+            world = world.with_uuid(uuid);
+        }
+        let uuid = world.uuid();
+        self.server.add_world(world);
+        Ok(uuid)
+    }
+
+    fn load_world(&mut self, owner: &ChunkTicketOwner, world_id: &WorldId) -> SdkResult<WorldUuid> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        if self.server.mock_world(world_id).is_some() {
+            return Err(SdkError::InvalidArgument(format!(
+                "world already loaded: {world_id}"
+            )));
+        }
+        let world = MockWorld::new(world_id.clone());
+        let uuid = world.uuid();
+        self.server.add_world(world);
+        Ok(uuid)
+    }
+
+    fn unload_world(&mut self, owner: &ChunkTicketOwner, world_id: &WorldId) -> SdkResult<bool> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        self.server.unload_world(world_id)
+    }
+
+    fn delete_world(&mut self, owner: &ChunkTicketOwner, world_id: &WorldId) -> SdkResult<bool> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        self.server.delete_world(world_id)
+    }
+
+    fn world_uuid(&self, world_id: &WorldId) -> Option<WorldUuid> {
+        self.server.mock_world(world_id).map(World::uuid)
+    }
+
+    fn world_id_by_uuid(&self, uuid: &WorldUuid) -> Option<WorldId> {
+        self.server.world_by_uuid(*uuid)
+    }
+
+    fn with_world_by_uuid(&mut self, uuid: &WorldUuid, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        let Some(id) = self.server.world_by_uuid(*uuid) else {
+            return false;
+        };
+        Server::with_world(&mut self.server, &id, f)
+    }
+
+    fn add_chunk_ticket(
+        &mut self,
+        owner: &ChunkTicketOwner,
+        world_id: &WorldId,
+        chunk: crate::spatial::ChunkPos,
+    ) -> SdkResult<ChunkTicketId> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        if self.server.mock_world(world_id).is_none() {
+            return Err(SdkError::InvalidArgument(format!(
+                "chunk world {world_id} is not loaded"
+            )));
+        }
+        let id = ChunkTicketId(self.next_chunk_ticket);
+        self.next_chunk_ticket = self.next_chunk_ticket.saturating_add(1);
+        self.chunk_tickets.insert(
+            id,
+            (
+                owner.plugin_name().to_owned(),
+                owner.generation(),
+                world_id.clone(),
+                chunk,
+            ),
+        );
+        self.server.set_chunk_loaded(world_id, chunk, true);
+        Ok(id)
+    }
+
+    fn remove_chunk_ticket(
+        &mut self,
+        owner: &ChunkTicketOwner,
+        ticket: ChunkTicketId,
+    ) -> SdkResult<()> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        let Some(entry) = self.chunk_tickets.get(&ticket) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "unknown chunk ticket {}",
+                ticket.0
+            )));
+        };
+        if entry.0 != owner.plugin_name() || entry.1 != owner.generation() {
+            return Err(SdkError::PermissionDenied {
+                node: format!("chunk ticket {}", ticket.0),
+            });
+        }
+        let Some((_, _, world, chunk)) = self.chunk_tickets.remove(&ticket) else {
+            return Ok(());
+        };
+        let still_held = self
+            .chunk_tickets
+            .values()
+            .any(|(_, _, other_world, other_chunk)| *other_world == world && *other_chunk == chunk);
+        if !still_held {
+            self.server.set_chunk_loaded(&world, chunk, false);
+        }
+        Ok(())
+    }
+
+    fn ticket_count(&self, owner: &ChunkTicketOwner) -> usize {
+        self.chunk_tickets
+            .values()
+            .filter(|(plugin, generation, _, _)| {
+                plugin == owner.plugin_name() && *generation == owner.generation()
+            })
+            .count()
+    }
+
+    fn is_chunk_generated(&self, world_id: &WorldId, chunk: crate::spatial::ChunkPos) -> bool {
+        self.server
+            .mock_world(world_id)
+            .is_some_and(|world| <MockWorld as World>::is_chunk_loaded(world, chunk))
+    }
+
+    fn loaded_chunks(&self, world_id: &WorldId) -> Vec<crate::spatial::ChunkPos> {
+        self.server
+            .mock_world(world_id)
+            .map(MockWorld::loaded_chunks)
+            .unwrap_or_default()
+    }
+
+    fn start_pregen(
+        &mut self,
+        owner: &ChunkTicketOwner,
+        _request: PregenRequest,
+    ) -> SdkResult<PregenJobId> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        Err(SdkError::Schedule(ScheduleError::Unsupported))
+    }
+
+    fn cancel_pregen(&mut self, owner: &ChunkTicketOwner, _job: PregenJobId) -> SdkResult<()> {
+        self.check_owner(owner.plugin_name(), owner.generation())?;
+        Err(SdkError::Schedule(ScheduleError::Unsupported))
+    }
+
+    fn pregen_status(&self, _job: PregenJobId) -> Option<PregenStatus> {
+        None
+    }
+
+    fn cleanup_plugin(&mut self, plugin: &str) -> usize {
+        self.revoked_before
+            .insert(plugin.to_owned(), owner_generation_ceiling());
+        let before = self.chunk_tickets.len();
+        self.chunk_tickets.retain(|_, entry| entry.0 != plugin);
+        before - self.chunk_tickets.len()
     }
 }
 
@@ -1225,7 +1451,7 @@ mod tests {
 
         GlobalRegionScheduler::run(
             &mut host,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             Box::new(|ctx| {
                 let mut ping = Ping { count: 0 };
                 let _ = dispatch_event_observe(ctx, &mut ping);
@@ -1281,7 +1507,7 @@ mod tests {
             let ctx: &mut dyn ServerContext = &mut host;
             let owner = SchedulerOwner::new("demo");
             ctx.scheduler_mut().schedule_without_server(
-                owner,
+                &owner,
                 TaskSchedule::Repeating {
                     delay: 1,
                     period: 1,
@@ -1297,7 +1523,7 @@ mod tests {
         assert_eq!(host.tick_scheduler(2), 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        ServerContext::scheduler_mut(&mut host).cancel(SchedulerOwner::new("demo"), id)?;
+        ServerContext::scheduler_mut(&mut host).cancel(&SchedulerOwner::new("demo"), id)?;
         assert_eq!(host.tick_scheduler(3), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         Ok(())
@@ -1311,28 +1537,62 @@ mod tests {
         host.server_mut()
             .add_world(MockWorld::new(overworld.clone()));
 
-        ServerContext::create_world(&mut host, &nether)?;
+        let owner = host.plugin_context("demo").chunk_ticket_owner();
+        let world = host
+            .chunk_world_host()
+            .ok_or_else(|| SdkError::Unsupported("chunk".to_owned()))?;
+        world.create_world(&owner, &nether, WorldCreateOptions::new())?;
         assert!(host.server().mock_world(&nether).is_some());
         assert_eq!(
             ServerContext::world_ids(&host),
             vec![nether.clone(), overworld.clone()]
         );
         assert!(matches!(
-            ServerContext::create_world(&mut host, &nether),
-            Err(SdkError::InvalidArgument(_))
+            host.chunk_world_host().map(|w| w.create_world(
+                &owner,
+                &nether,
+                WorldCreateOptions::new()
+            )),
+            Some(Err(SdkError::InvalidArgument(_)))
         ));
 
-        assert!(ServerContext::unload_world(&mut host, &nether)?);
+        assert!(
+            host.chunk_world_host()
+                .map(|w| w.unload_world(&owner, &nether))
+                .unwrap_or_else(|| Err(SdkError::Unsupported("chunk".to_owned())))?
+        );
         assert!(host.server().mock_world(&nether).is_none());
-        assert!(!ServerContext::unload_world(&mut host, &nether)?);
-        assert!(!ServerContext::unload_world(&mut host, &overworld)?);
+        assert!(
+            !host
+                .chunk_world_host()
+                .map(|w| w.unload_world(&owner, &nether))
+                .unwrap_or_else(|| Err(SdkError::Unsupported("chunk".to_owned())))?
+        );
+        assert!(
+            !host
+                .chunk_world_host()
+                .map(|w| w.unload_world(&owner, &overworld))
+                .unwrap_or_else(|| Err(SdkError::Unsupported("chunk".to_owned())))?
+        );
 
-        ServerContext::create_world(&mut host, &nether)?;
-        assert!(ServerContext::delete_world(&mut host, &nether)?);
-        assert!(!ServerContext::delete_world(&mut host, &nether)?);
+        host.chunk_world_host()
+            .map(|w| w.create_world(&owner, &nether, WorldCreateOptions::new()))
+            .unwrap_or_else(|| Err(SdkError::Unsupported("chunk".to_owned())))?;
+        assert!(
+            host.chunk_world_host()
+                .map(|w| w.delete_world(&owner, &nether))
+                .unwrap_or_else(|| Err(SdkError::Unsupported("chunk".to_owned())))?
+        );
+        assert!(
+            !host
+                .chunk_world_host()
+                .map(|w| w.delete_world(&owner, &nether))
+                .unwrap_or_else(|| Err(SdkError::Unsupported("chunk".to_owned())))?
+        );
         assert!(matches!(
-            ServerContext::delete_world(&mut host, &overworld),
-            Err(SdkError::InvalidArgument(_))
+            host.chunk_world_host()
+                .map(|w| w.delete_world(&owner, &overworld)),
+            Some(Err(SdkError::InvalidArgument(_)))
         ));
         assert!(host.server().mock_world(&overworld).is_some());
         Ok(())
@@ -1366,7 +1626,7 @@ mod tests {
         let counted = Arc::clone(&hits);
         EntityScheduler::run_at_fixed_rate(
             &mut host,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             entity,
             1,
             1,
@@ -1412,5 +1672,20 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         host.tick_folia();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn feedback_boss_bar_falls_back_when_display_host_is_none() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        let player = PlayerId::new(42);
+        let bar = BossBar::new(
+            Component::text("Boss"),
+            crate::feedback::BossBarColor::Red,
+            crate::feedback::BossBarStyle::Progress,
+            1.0,
+        )?;
+        assert!(ServerContext::display_host(&mut host).is_none());
+        ServerContext::feedback_mut(&mut host).show_boss_bar(player, &bar);
+        assert_eq!(host.feedback().events().len(), 1);
+        Ok(())
     }
 }

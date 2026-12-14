@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,82 @@ use crate::world_services::BoundingBox;
 /// ceiling. A longer `max_distance` is accepted and clamped, never sampled past
 /// the cap.
 pub const MAX_RAY_TRACE_DISTANCE: f64 = 512.0;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct WorldUuid(pub u128);
+
+impl WorldUuid {
+    pub const fn new(raw: u128) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_be_bytes(bytes))
+    }
+
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0.to_be_bytes()
+    }
+
+    pub fn parse_str(input: &str) -> SdkResult<Self> {
+        PlayerId::parse_str(input).map(|id| Self(id.as_u128()))
+    }
+
+    /// Deterministic UUID for hosts that do not persist an assigned one.
+    pub fn for_world_id(id: &WorldId) -> Self {
+        let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        for byte in id.key().bytes() {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self(hash)
+    }
+}
+
+impl fmt::Display for WorldUuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        PlayerId::new(self.0).fmt(f)
+    }
+}
+
+impl std::str::FromStr for WorldUuid {
+    type Err = SdkError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+
+impl From<u128> for WorldUuid {
+    fn from(raw: u128) -> Self {
+        Self(raw)
+    }
+}
+
+impl From<WorldUuid> for u128 {
+    fn from(id: WorldUuid) -> Self {
+        id.0
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for WorldUuid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for WorldUuid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -77,7 +154,14 @@ struct MockEntity {
     ai_enabled: bool,
     pdc: PersistentDataContainer,
     custom_name: Option<Component>,
+    custom_name_visible: bool,
+    glowing: bool,
+    invulnerable: bool,
+    silent: bool,
+    gravity: bool,
+    persistent: bool,
     persistent_data: Option<Vec<u8>>,
+    player: Option<PlayerId>,
 }
 
 impl MockEntity {
@@ -94,7 +178,14 @@ impl MockEntity {
             ai_enabled: true,
             pdc: PersistentDataContainer::new(),
             custom_name: None,
+            custom_name_visible: true,
+            glowing: false,
+            invulnerable: false,
+            silent: false,
+            gravity: true,
+            persistent: true,
             persistent_data: None,
+            player: None,
         }
     }
 
@@ -173,6 +264,54 @@ impl Entity for MockEntity {
     fn set_persistent_data(&mut self, data: Option<Vec<u8>>) -> bool {
         self.persistent_data = data;
         true
+    }
+
+    fn is_glowing(&self) -> bool {
+        self.glowing
+    }
+
+    fn set_glowing(&mut self, glowing: bool) {
+        self.glowing = glowing;
+    }
+
+    fn is_invulnerable(&self) -> bool {
+        self.invulnerable
+    }
+
+    fn set_invulnerable(&mut self, invulnerable: bool) {
+        self.invulnerable = invulnerable;
+    }
+
+    fn is_silent(&self) -> bool {
+        self.silent
+    }
+
+    fn set_silent(&mut self, silent: bool) {
+        self.silent = silent;
+    }
+
+    fn has_gravity(&self) -> bool {
+        self.gravity
+    }
+
+    fn set_gravity(&mut self, gravity: bool) {
+        self.gravity = gravity;
+    }
+
+    fn is_custom_name_visible(&self) -> bool {
+        self.custom_name_visible
+    }
+
+    fn set_custom_name_visible(&mut self, visible: bool) {
+        self.custom_name_visible = visible;
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    fn set_persistent(&mut self, persistent: bool) {
+        self.persistent = persistent;
     }
 }
 
@@ -286,6 +425,9 @@ impl RayTraceHit {
 /// ```
 pub trait World {
     fn id(&self) -> &WorldId;
+    fn uuid(&self) -> WorldUuid {
+        WorldUuid::for_world_id(self.id())
+    }
     fn get_block(&self, pos: BlockPos) -> BlockState;
     fn set_block(&mut self, pos: BlockPos, state: BlockState) -> SdkResult<()>;
     fn highest_block_y(&self, x: i32, z: i32) -> i32;
@@ -427,6 +569,7 @@ pub trait ContainerWorld {
 #[derive(Clone, Debug)]
 pub struct MockWorld {
     id: WorldId,
+    uuid: WorldUuid,
     blocks: BTreeMap<(i32, i32, i32), BlockState>,
     /// Highest non-air `y` per column, maintained by `set_block`.
     heights: BTreeMap<(i32, i32), i32>,
@@ -449,8 +592,10 @@ pub struct MockWorld {
 
 impl MockWorld {
     pub fn new(id: WorldId) -> Self {
+        let uuid = WorldUuid::for_world_id(&id);
         Self {
             id,
+            uuid,
             blocks: BTreeMap::new(),
             heights: BTreeMap::new(),
             loaded_chunks: BTreeSet::new(),
@@ -500,6 +645,25 @@ impl MockWorld {
         }
     }
 
+    pub fn with_uuid(mut self, uuid: WorldUuid) -> Self {
+        self.uuid = uuid;
+        self
+    }
+
+    pub fn loaded_chunks(&self) -> Vec<ChunkPos> {
+        self.loaded_chunks
+            .iter()
+            .map(|&(x, z)| ChunkPos::new(x, z))
+            .collect()
+    }
+
+    pub(crate) fn player_by_entity(&self, id: EntityId) -> Option<PlayerId> {
+        self.entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .and_then(|entity| entity.player)
+    }
+
     pub fn load_chunk(&mut self, chunk: ChunkPos) {
         self.loaded_chunks.insert((chunk.x, chunk.z));
     }
@@ -530,6 +694,7 @@ impl MockWorld {
         let mut entity =
             MockEntity::from_snapshot(EntitySnapshot::new(entity_id.0, kind, location));
         entity.uuid = EntityUuid::new(player.as_u128());
+        entity.player = Some(player);
         self.entities.push(entity);
         Ok(entity_id)
     }
@@ -722,6 +887,10 @@ impl ContainerWorld for MockWorld {
 impl World for MockWorld {
     fn id(&self) -> &WorldId {
         &self.id
+    }
+
+    fn uuid(&self) -> WorldUuid {
+        self.uuid
     }
 
     fn get_block(&self, pos: BlockPos) -> BlockState {
@@ -1442,7 +1611,7 @@ mod tests {
             let counted = Arc::clone(hits);
             EntityScheduler::run_at_fixed_rate(
                 &mut host,
-                FoliaOwner::new("demo"),
+                &FoliaOwner::new("demo"),
                 entity,
                 1,
                 1,
@@ -1533,7 +1702,7 @@ mod tests {
             let counted = Arc::clone(hits);
             EntityScheduler::run_at_fixed_rate(
                 &mut host,
-                FoliaOwner::new("demo"),
+                &FoliaOwner::new("demo"),
                 entity,
                 1,
                 1,

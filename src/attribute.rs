@@ -91,6 +91,44 @@ impl Attribute {
         }
     }
 
+    pub fn from_key(key: &NamespacedKey) -> Option<Self> {
+        let name = key.key();
+        let candidates = [
+            Self::MaxHealth,
+            Self::FollowRange,
+            Self::KnockbackResistance,
+            Self::MovementSpeed,
+            Self::FlyingSpeed,
+            Self::AttackDamage,
+            Self::AttackKnockback,
+            Self::AttackSpeed,
+            Self::Armor,
+            Self::ArmorToughness,
+            Self::Luck,
+            Self::Scale,
+            Self::StepHeight,
+            Self::Gravity,
+            Self::SafeFallDistance,
+            Self::FallDamageMultiplier,
+            Self::BlockInteractionRange,
+            Self::EntityInteractionRange,
+            Self::BlockBreakSpeed,
+            Self::MiningEfficiency,
+            Self::OxygenBonus,
+            Self::WaterMovementEfficiency,
+            Self::SubmergedMiningSpeed,
+            Self::SneakingSpeed,
+            Self::SweepingDamageRatio,
+            Self::BurningTime,
+            Self::ExplosionKnockbackResistance,
+            Self::MovementEfficiency,
+            Self::JumpStrength,
+        ];
+        candidates
+            .into_iter()
+            .find(|attribute| attribute.key().key() == name)
+    }
+
     pub const fn default_base_value(self) -> f64 {
         match self {
             Self::MaxHealth => 20.0,

@@ -47,7 +47,6 @@
 //! accessors and must never gate behaviour: call the accessor instead. There is no hand-written
 //! list to edit, so a host cannot advertise a capability it does not implement.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{SdkError, SdkResult};
@@ -57,32 +56,26 @@ use crate::spatial::BlockPos;
 use crate::world::BlockState;
 use crate::world_services::BoundingBox;
 
-/// Owner token for one plugin's batches, minted by
-/// [`PluginContext::batch_owner`](crate::manager::PluginContext::batch_owner).
-///
-/// Owns its plugin name and is `Clone + 'static`, so a caller can store it and keep using it after
-/// the [`PluginContext`](crate::manager::PluginContext) that minted it is gone. That is what lets a
-/// command handler (a WorldEdit paste) or a scheduled run (a Chunky pre-generation) open, flush and
-/// revoke batches. The constructor stays crate-private, mirroring
-/// [`SchedulerOwner`](crate::scheduler::SchedulerOwner): a plugin can only name itself, so it
-/// cannot flush or revoke a batch another plugin opened.
-#[derive(Clone, Debug)]
-pub struct BatchOwner {
-    plugin: Arc<str>,
-}
-
-impl BatchOwner {
-    pub(crate) fn new(plugin: &str) -> Self {
-        Self {
-            plugin: Arc::from(plugin),
-        }
-    }
-
-    /// Name of the plugin this token was minted for.
-    pub fn plugin_name(&self) -> &str {
-        &self.plugin
-    }
-}
+crate::plugin::define_owned_owner!(
+    /// Owned, generation-tagged batch token; only
+    /// [`PluginContext`](crate::manager::PluginContext) mints one.
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::capabilities::BatchOwner;
+    /// let _ = BatchOwner::new("rogue");
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::capabilities::BatchOwner;
+    /// let _ = BatchOwner::default();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    /// fn takes(_: BatchOwner) {}
+    /// ```
+    BatchOwner
+);
 
 /// The block extent one batch may touch, in one world.
 ///
@@ -242,6 +235,11 @@ pub trait BatchHost {
     /// [`PluginHost::cancel_plugin_tasks`](crate::server::PluginHost::cancel_plugin_tasks). A later
     /// flush of a revoked handle fails; the world is untouched.
     fn revoke_batches(&mut self, owner: &BatchOwner) -> usize;
+
+    /// Host-side teardown: releases every batch held by any generation of `plugin`.
+    fn revoke_plugin_batches(&mut self, plugin: &str) -> usize {
+        self.revoke_batches(&BatchOwner::new(plugin))
+    }
 }
 
 /// Names of the optional capabilities `host` answers, derived by probing the typed accessors.
@@ -254,6 +252,18 @@ pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     let mut names = Vec::new();
     if host.batch_host().is_some() {
         names.push("batch");
+    }
+    if host.chunk_world_host().is_some() {
+        names.push("chunk_world");
+    }
+    if host.display_host().is_some() {
+        names.push("display");
+    }
+    if host.inventory_tx_host().is_some() {
+        names.push("inventory_tx");
+    }
+    if host.network_host().is_some() {
+        names.push("network");
     }
     names
 }
@@ -307,6 +317,226 @@ mod tests {
     /// A host that answers `batch_host` from a field, so the diagnostics view can be flipped.
     struct TestHost {
         batch: Option<TestBatchHost>,
+        seams: bool,
+        dummy: SeamDummy,
+    }
+
+    struct SeamDummy;
+
+    impl crate::chunk_world::ChunkWorldHost for SeamDummy {
+        fn create_world(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: &WorldId,
+            _: crate::chunk_world::WorldCreateOptions,
+        ) -> SdkResult<crate::world::WorldUuid> {
+            unimplemented!()
+        }
+        fn load_world(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: &WorldId,
+        ) -> SdkResult<crate::world::WorldUuid> {
+            unimplemented!()
+        }
+        fn unload_world(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: &WorldId,
+        ) -> SdkResult<bool> {
+            unimplemented!()
+        }
+        fn delete_world(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: &WorldId,
+        ) -> SdkResult<bool> {
+            unimplemented!()
+        }
+        fn world_uuid(&self, _: &WorldId) -> Option<crate::world::WorldUuid> {
+            unimplemented!()
+        }
+        fn world_id_by_uuid(&self, _: &crate::world::WorldUuid) -> Option<WorldId> {
+            unimplemented!()
+        }
+        fn with_world_by_uuid(
+            &mut self,
+            _: &crate::world::WorldUuid,
+            _: &mut dyn FnMut(&mut dyn World),
+        ) -> bool {
+            unimplemented!()
+        }
+        fn add_chunk_ticket(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: &WorldId,
+            _: crate::spatial::ChunkPos,
+        ) -> SdkResult<crate::chunk_world::ChunkTicketId> {
+            unimplemented!()
+        }
+        fn remove_chunk_ticket(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: crate::chunk_world::ChunkTicketId,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn ticket_count(&self, _: &crate::chunk_world::ChunkTicketOwner) -> usize {
+            0
+        }
+        fn is_chunk_generated(&self, _: &WorldId, _: crate::spatial::ChunkPos) -> bool {
+            false
+        }
+        fn loaded_chunks(&self, _: &WorldId) -> Vec<crate::spatial::ChunkPos> {
+            Vec::new()
+        }
+        fn start_pregen(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: crate::chunk_world::PregenRequest,
+        ) -> SdkResult<crate::chunk_world::PregenJobId> {
+            unimplemented!()
+        }
+        fn cancel_pregen(
+            &mut self,
+            _: &crate::chunk_world::ChunkTicketOwner,
+            _: crate::chunk_world::PregenJobId,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn pregen_status(
+            &self,
+            _: crate::chunk_world::PregenJobId,
+        ) -> Option<crate::chunk_world::PregenStatus> {
+            None
+        }
+        fn cleanup_plugin(&mut self, _: &str) -> usize {
+            0
+        }
+    }
+
+    impl crate::display::DisplayHost for SeamDummy {
+        fn packet_budget(&self) -> &crate::display::PacketBudget {
+            unimplemented!()
+        }
+        fn set_sidebar(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: PlayerId,
+            _: &Component,
+            _: &[Component],
+        ) -> SdkResult<crate::display::SidebarHandle> {
+            unimplemented!()
+        }
+        fn update_sidebar(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: crate::display::SidebarHandle,
+            _: &Component,
+            _: &[Component],
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn remove_sidebar(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: crate::display::SidebarHandle,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn set_team(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: crate::display::TeamSpec,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn remove_team(&mut self, _: &crate::display::DisplayOwner, _: &str) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn create_boss_bar(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: &crate::feedback::BossBar,
+        ) -> SdkResult<crate::display::BossBarHandle> {
+            unimplemented!()
+        }
+        fn update_boss_bar(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: crate::display::BossBarHandle,
+            _: &crate::feedback::BossBar,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn remove_boss_bar(
+            &mut self,
+            _: &crate::display::DisplayOwner,
+            _: crate::display::BossBarHandle,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn show_boss_bar(&mut self, _: PlayerId, _: &crate::feedback::BossBar) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn cleanup_plugin(&mut self, _: &str) -> usize {
+            0
+        }
+        fn cleanup_player(&mut self, _: PlayerId) -> usize {
+            0
+        }
+    }
+
+    impl crate::inventory_tx::InventoryTxHost for SeamDummy {
+        fn begin_transaction(
+            &mut self,
+            _: &crate::inventory_tx::InventoryTxOwner,
+        ) -> Result<Box<dyn crate::inventory_tx::InventoryTx>, crate::inventory_tx::TxError>
+        {
+            unimplemented!()
+        }
+        fn transaction_count(&self, _: &crate::inventory_tx::InventoryTxOwner) -> usize {
+            0
+        }
+        fn abort_plugin_transactions(&mut self, _: &str) -> usize {
+            0
+        }
+        fn on_player_disconnect(&mut self, _: PlayerId) -> usize {
+            0
+        }
+    }
+
+    impl crate::network::NetworkHost for SeamDummy {
+        fn register_channel(&mut self, _: &crate::network::NetworkOwner, _: &str) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn unregister_channel(
+            &mut self,
+            _: &crate::network::NetworkOwner,
+            _: &str,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn send_plugin_message(
+            &mut self,
+            _: &crate::network::NetworkOwner,
+            _: PlayerId,
+            _: &str,
+            _: &[u8],
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn transfer_player(
+            &mut self,
+            _: &crate::network::NetworkOwner,
+            _: PlayerId,
+            _: &str,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn unregister_plugin_channels(&mut self, _: &str) -> usize {
+            0
+        }
     }
 
     struct TestBatchHost;
@@ -337,6 +567,34 @@ mod tests {
     impl ServerContext for TestHost {
         fn batch_host(&mut self) -> Option<&mut dyn BatchHost> {
             self.batch.as_mut().map(|host| host as &mut dyn BatchHost)
+        }
+
+        fn chunk_world_host(&mut self) -> Option<&mut dyn crate::chunk_world::ChunkWorldHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn display_host(&mut self) -> Option<&mut dyn crate::display::DisplayHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn inventory_tx_host(&mut self) -> Option<&mut dyn crate::inventory_tx::InventoryTxHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn network_host(&mut self) -> Option<&mut dyn crate::network::NetworkHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn player_by_entity(&self, _id: crate::entity::EntityId) -> Option<PlayerId> {
+            None
+        }
+
+        fn is_primary_thread(&self) -> bool {
+            true
+        }
+
+        fn tick_phase(&self) -> crate::server::TickPhase {
+            crate::server::TickPhase::Idle
         }
 
         fn with_world(&mut self, _id: &WorldId, _f: &mut dyn FnMut(&mut dyn World)) -> bool {
@@ -599,15 +857,31 @@ mod tests {
 
     #[test]
     fn capabilities_view_follows_the_accessor() -> SdkResult<()> {
-        let mut without = TestHost { batch: None };
+        let mut without = TestHost {
+            batch: None,
+            seams: false,
+            dummy: SeamDummy,
+        };
         assert!(capabilities(&mut without).is_empty());
 
         let mut with = TestHost {
             batch: Some(TestBatchHost),
+            seams: false,
+            dummy: SeamDummy,
         };
         let view = capabilities(&mut with);
         assert_eq!(view.len(), 1);
         assert_eq!(view[0], "batch");
+
+        let mut all = TestHost {
+            batch: Some(TestBatchHost),
+            seams: true,
+            dummy: SeamDummy,
+        };
+        assert_eq!(
+            capabilities(&mut all),
+            vec!["batch", "chunk_world", "display", "inventory_tx", "network"]
+        );
         Ok(())
     }
 
@@ -699,6 +973,413 @@ mod tests {
         assert_eq!(report.applied, 0);
         assert_eq!(host.seen.len(), 2);
         assert!(host.seen.iter().all(|seen| seen == "worldedit"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wave0_contracts {
+    use std::path::Path;
+
+    use super::BatchHost;
+    use crate::admin::BanList;
+    use crate::chunk_world::{ChunkTicketOwner, WorldCreateOptions};
+    use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
+    use crate::component::Component;
+    use crate::config::ConfigStore;
+    use crate::display::DisplayOwner;
+    use crate::error::{ScheduleError, SdkError, SdkResult};
+    use crate::event::EventBus;
+    use crate::feedback::FeedbackSink;
+    use crate::folia::{
+        AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaOwner,
+        FoliaSchedulerHandle, FoliaTaskId, GlobalRegionScheduler, MAX_PENDING_TASKS, OnceTask,
+        RegionScheduler, RepeatingTask, TestFoliaScheduler,
+    };
+    use crate::identity::{PlayerId, PlayerRef, WorldId};
+    use crate::inventory_tx::{InventoryTxHost, InventoryTxOwner};
+    use crate::lifecycle::PluginLogger;
+    use crate::live_host::LiveServerHost;
+    use crate::manager::{Plugin, PluginContext, PluginManager, PluginState};
+    use crate::network::{NetworkHost, NetworkOwner};
+    use crate::permission::PermissionProvider;
+    use crate::player::{OfflinePlayer, Player};
+    use crate::plugin::{ApiVersion, ServiceRegistry, ThreadingMode};
+    use crate::recipe::RecipeRegistry;
+    use crate::scheduler::{Scheduler, SchedulerOwner, TaskHandle, TaskSchedule, TestScheduler};
+    use crate::scoreboard::Scoreboard;
+    use crate::server::{CommandHost, DynScheduler, ServerContext, TickPhase};
+    use crate::spatial::BlockPos;
+    use crate::world::{BlockState, World};
+
+    struct UnusedHost;
+
+    impl ServerContext for UnusedHost {
+        fn with_world(&mut self, _: &WorldId, _: &mut dyn FnMut(&mut dyn World)) -> bool {
+            false
+        }
+        fn batch_host(&mut self) -> Option<&mut dyn BatchHost> {
+            None
+        }
+        fn chunk_world_host(&mut self) -> Option<&mut dyn crate::chunk_world::ChunkWorldHost> {
+            None
+        }
+        fn display_host(&mut self) -> Option<&mut dyn crate::display::DisplayHost> {
+            None
+        }
+        fn inventory_tx_host(&mut self) -> Option<&mut dyn InventoryTxHost> {
+            None
+        }
+        fn network_host(&mut self) -> Option<&mut dyn NetworkHost> {
+            None
+        }
+        fn player_by_entity(&self, _: crate::entity::EntityId) -> Option<PlayerId> {
+            None
+        }
+        fn is_primary_thread(&self) -> bool {
+            true
+        }
+        fn tick_phase(&self) -> TickPhase {
+            TickPhase::Idle
+        }
+        fn world_ids(&self) -> Vec<WorldId> {
+            Vec::new()
+        }
+        fn online_players(&self) -> Vec<PlayerRef> {
+            Vec::new()
+        }
+        fn with_player(&mut self, _: PlayerId, _: &mut dyn FnMut(&mut dyn Player)) -> bool {
+            false
+        }
+        fn player_by_name(&self, _: &str) -> Option<PlayerId> {
+            None
+        }
+        fn online_player_ids(&self) -> Vec<PlayerId> {
+            Vec::new()
+        }
+        fn offline_player(&self, _: PlayerId) -> Option<&dyn OfflinePlayer> {
+            None
+        }
+        fn offline_player_by_name(&self, _: &str) -> Option<&dyn OfflinePlayer> {
+            None
+        }
+        fn broadcast(&mut self, _: &Component) {}
+        fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
+            unimplemented!()
+        }
+        fn permissions(&self) -> &dyn PermissionProvider {
+            unimplemented!()
+        }
+        fn permissions_mut(&mut self) -> &mut dyn PermissionProvider {
+            unimplemented!()
+        }
+        fn config(&self) -> &dyn ConfigStore {
+            unimplemented!()
+        }
+        fn logger(&self) -> &dyn PluginLogger {
+            unimplemented!()
+        }
+        fn data_dir(&self) -> &Path {
+            Path::new(".")
+        }
+        fn folia_handle(&self) -> FoliaSchedulerHandle {
+            FoliaSchedulerHandle::new()
+        }
+        fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
+            unimplemented!()
+        }
+        fn services(&self) -> &ServiceRegistry {
+            unimplemented!()
+        }
+        fn services_mut(&mut self) -> &mut ServiceRegistry {
+            unimplemented!()
+        }
+        fn scoreboard(&self) -> &Scoreboard {
+            unimplemented!()
+        }
+        fn scoreboard_mut(&mut self) -> &mut Scoreboard {
+            unimplemented!()
+        }
+        fn ban_list_mut(&mut self) -> &mut BanList {
+            unimplemented!()
+        }
+        fn whitelist_mut(&mut self) -> &mut crate::admin::Whitelist {
+            unimplemented!()
+        }
+        fn operators_mut(&mut self) -> &mut crate::admin::OperatorList {
+            unimplemented!()
+        }
+        fn register_command(
+            &mut self,
+            _: CommandOwner<'_>,
+            _: CommandSpec,
+            _: CommandHandler,
+        ) -> SdkResult<()> {
+            Ok(())
+        }
+        fn register_command_with_completer(
+            &mut self,
+            _: CommandOwner<'_>,
+            _: CommandSpec,
+            _: CommandHandler,
+            _: TabCompleter,
+        ) -> SdkResult<()> {
+            Ok(())
+        }
+        fn recipes_mut(&mut self) -> &mut RecipeRegistry {
+            unimplemented!()
+        }
+        fn event_bus(&self) -> &EventBus {
+            unimplemented!()
+        }
+        fn event_bus_mut(&mut self) -> &mut EventBus {
+            unimplemented!()
+        }
+        fn global_scheduler_mut(&mut self) -> &mut dyn GlobalRegionScheduler {
+            unimplemented!()
+        }
+        fn region_scheduler_mut(&mut self) -> &mut dyn RegionScheduler {
+            unimplemented!()
+        }
+        fn entity_scheduler_mut(&mut self) -> &mut dyn EntityScheduler {
+            unimplemented!()
+        }
+        fn async_scheduler_mut(&mut self) -> &mut dyn AsyncScheduler {
+            unimplemented!()
+        }
+        fn dispatch_depth(&self) -> usize {
+            0
+        }
+        fn enter_dispatch(&mut self) -> SdkResult<()> {
+            Ok(())
+        }
+        fn exit_dispatch(&mut self) {}
+    }
+
+    impl CommandHost for UnusedHost {
+        fn commands_mut(&mut self) -> &mut crate::command::CommandDispatcher {
+            unimplemented!()
+        }
+    }
+
+    struct TokenSink {
+        scheduler: SchedulerOwner,
+        folia: FoliaOwner,
+        chunk: ChunkTicketOwner,
+        display: DisplayOwner,
+        inventory: InventoryTxOwner,
+        network: NetworkOwner,
+    }
+
+    struct TokenPlugin {
+        meta: crate::plugin::PluginMeta,
+        tokens: std::sync::Arc<std::sync::Mutex<Option<TokenSink>>>,
+        disables: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Plugin for TokenPlugin {
+        fn meta(&self) -> &crate::plugin::PluginMeta {
+            &self.meta
+        }
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            *self.tokens.lock().unwrap_or_else(|e| e.into_inner()) = Some(TokenSink {
+                scheduler: ctx.scheduler_owner(),
+                folia: ctx.folia_owner(),
+                chunk: ctx.chunk_ticket_owner(),
+                display: ctx.display_owner(),
+                inventory: ctx.inventory_tx_owner(),
+                network: ctx.network_owner(),
+            });
+            Ok(())
+        }
+        fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            self.disables
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn all_owner_tokens_are_owned_clone_static_send_sync() {
+        fn assert_owner<T: Clone + Send + Sync + 'static>() {}
+        assert_owner::<SchedulerOwner>();
+        assert_owner::<FoliaOwner>();
+        assert_owner::<crate::capabilities::BatchOwner>();
+        assert_owner::<ChunkTicketOwner>();
+        assert_owner::<DisplayOwner>();
+        assert_owner::<InventoryTxOwner>();
+        assert_owner::<NetworkOwner>();
+    }
+
+    #[test]
+    fn stale_generation_is_rejected_and_fresh_generation_works() -> SdkResult<()> {
+        let mut scheduler = TestScheduler::new();
+        let old = SchedulerOwner::new("alpha");
+        let old_id = Scheduler::schedule_without_server(
+            &mut scheduler,
+            &old,
+            TaskSchedule::Delayed(5),
+            Box::new(|_: &mut TaskHandle| {}),
+        )?;
+        scheduler.cancel_plugin_tasks("alpha");
+        assert_eq!(
+            Scheduler::cancel(&mut scheduler, &old, old_id),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        );
+        assert!(matches!(
+            Scheduler::schedule_without_server(
+                &mut scheduler,
+                &old,
+                TaskSchedule::Immediate,
+                Box::new(|_| {})
+            ),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        let fresh = SchedulerOwner::new("alpha");
+        Scheduler::schedule_without_server(
+            &mut scheduler,
+            &fresh,
+            TaskSchedule::Immediate,
+            Box::new(|_| {}),
+        )?;
+
+        let mut folia = TestFoliaScheduler::new();
+        let old = FoliaOwner::new("alpha");
+        let old_id = GlobalRegionScheduler::run(&mut folia, &old, Box::new(|_| {}))?;
+        assert_eq!(folia.cancel_all_for_plugin("alpha"), 1);
+        assert!(matches!(
+            GlobalRegionScheduler::cancel(&mut folia, &old, old_id),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        assert!(matches!(
+            GlobalRegionScheduler::run(&mut folia, &old, Box::new(|_| {})),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        let fresh = FoliaOwner::new("alpha");
+        GlobalRegionScheduler::run(&mut folia, &fresh, Box::new(|_| {}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn queue_full_is_the_typed_schedule_error() -> SdkResult<()> {
+        let mut folia = TestFoliaScheduler::new();
+        let owner = FoliaOwner::new("hog");
+        for _ in 0..MAX_PENDING_TASKS {
+            GlobalRegionScheduler::run(&mut folia, &owner, Box::new(|_| {}))?;
+        }
+        assert!(matches!(
+            GlobalRegionScheduler::run(&mut folia, &owner, Box::new(|_| {})),
+            Err(SdkError::Schedule(ScheduleError::QueueFull { pending, cap }))
+                if pending == MAX_PENDING_TASKS && cap == MAX_PENDING_TASKS
+        ));
+        let _ = (
+            Box::new(|_: &mut dyn ServerContext| {}) as OnceTask,
+            Box::new(|_: &mut dyn ServerContext, _: &mut crate::folia::FoliaTaskHandle| {})
+                as RepeatingTask,
+            Box::new(|_: &FoliaSchedulerHandle| {}) as AsyncOnceTask,
+            Box::new(|_: &mut crate::folia::FoliaTaskHandle, _: &FoliaSchedulerHandle| {})
+                as AsyncRepeatingTask,
+            FoliaTaskId(0),
+            BlockState::air(),
+            BlockPos::new(0, 0, 0),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manager_double_disable_is_idempotent_and_stale_tokens_reject() -> SdkResult<()> {
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let disables = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(TokenPlugin {
+            meta: crate::plugin::PluginMeta::new("alpha", "1.0.0")
+                .with_api_version(ApiVersion::new(7, 0))
+                .with_threading(ThreadingMode::Serialized),
+            tokens: std::sync::Arc::clone(&tokens),
+            disables: std::sync::Arc::clone(&disables),
+        }))?;
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+        let old = tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("tokens");
+        manager.disable_plugin("alpha", &mut host)?;
+        manager.disable_plugin("alpha", &mut host)?;
+        assert_eq!(disables.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(manager.state("alpha"), Some(&PluginState::Disabled));
+
+        // Old-generation tokens are rejected across every seam.
+        assert!(matches!(
+            host.scheduler_mut().schedule_without_server(
+                &old.scheduler,
+                TaskSchedule::Immediate,
+                Box::new(|_| {})
+            ),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        assert!(matches!(
+            GlobalRegionScheduler::run(
+                host.runtime_mut().folia_mut(),
+                &old.folia,
+                Box::new(|_| {})
+            ),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        assert!(matches!(
+            host.chunk_world_host()
+                .ok_or_else(|| SdkError::Unsupported("chunk".to_owned()))?
+                .create_world(
+                    &old.chunk,
+                    &WorldId::new("old-world")?,
+                    WorldCreateOptions::new()
+                ),
+            Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_generation_reenable_mints_usable_tokens() -> SdkResult<()> {
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let disables = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(TokenPlugin {
+            meta: crate::plugin::PluginMeta::new("alpha", "1.0.0")
+                .with_api_version(ApiVersion::new(7, 0)),
+            tokens: std::sync::Arc::clone(&tokens),
+            disables: std::sync::Arc::clone(&disables),
+        }))?;
+        let mut host = LiveServerHost::new();
+        manager.enable_all(&mut host)?;
+        let old = tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("tokens");
+        manager.disable_plugin("alpha", &mut host)?;
+        manager.enable_plugin("alpha", &mut host)?;
+        let fresh = tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("tokens");
+        let _ = (old.display, old.inventory, old.network, old.folia);
+        host.scheduler_mut().schedule_without_server(
+            &fresh.scheduler,
+            TaskSchedule::Immediate,
+            Box::new(|_| {}),
+        )?;
+        host.chunk_world_host()
+            .ok_or_else(|| SdkError::Unsupported("chunk".to_owned()))?
+            .create_world(
+                &fresh.chunk,
+                &WorldId::new("fresh-world")?,
+                WorldCreateOptions::new(),
+            )?;
+        assert_eq!(manager.state("alpha"), Some(&PluginState::Enabled));
+        let _ = UnusedHost;
         Ok(())
     }
 }

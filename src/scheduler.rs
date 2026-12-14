@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::error::{SdkError, SdkResult};
+use crate::error::{ScheduleError, SdkError, SdkResult};
+use crate::plugin::owner_generation_ceiling;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -28,57 +29,26 @@ pub enum TaskSchedule {
     Repeating { delay: u64, period: u64 },
 }
 
-/// Unforgeable scheduler-registration owner; only [`PluginContext`](crate::manager::PluginContext)
-/// mints one, so a plugin can schedule or cancel only under its own name.
-///
-/// The token is deliberately absent from the prelude, so plugin code that only imports
-/// `sunrise_plugin_sdk::prelude::*` cannot even name the type:
-///
-/// ```compile_fail
-/// use sunrise_plugin_sdk::prelude::*;
-///
-/// let owner: SchedulerOwner<'_> = todo!();
-/// ```
-///
-/// Naming its module path does not help either: the constructor is crate-private, and there is
-/// no `Default` or `From` to build one.
-///
-/// ```compile_fail
-/// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
-///
-/// let owner = SchedulerOwner::new("victim");
-/// ```
-///
-/// ```compile_fail
-/// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
-///
-/// let owner = SchedulerOwner::from("victim");
-/// ```
-///
-/// ```compile_fail
-/// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
-///
-/// let owner = SchedulerOwner::default();
-/// ```
-#[derive(Clone, Copy)]
-pub struct SchedulerOwner<'a> {
-    plugin: &'a str,
-}
-
-impl<'a> SchedulerOwner<'a> {
-    pub(crate) const fn new(plugin: &'a str) -> Self {
-        Self { plugin }
-    }
-
-    /// Name of the plugin this token was minted for.
-    pub const fn plugin_name(&self) -> &'a str {
-        self.plugin
-    }
-
-    pub(crate) const fn plugin(&self) -> &'a str {
-        self.plugin
-    }
-}
+crate::plugin::define_owned_owner!(
+    /// Owned, generation-tagged scheduler token; only [`PluginContext`](crate::manager::PluginContext)
+    /// mints one, and mutating calls borrow it.
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
+    /// let _ = SchedulerOwner::new("rogue");
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
+    /// let _ = SchedulerOwner::default();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    /// fn takes(_: SchedulerOwner) {}
+    /// ```
+    SchedulerOwner
+);
 
 #[derive(Debug)]
 pub struct TaskHandle {
@@ -142,7 +112,7 @@ pub trait Scheduler {
     /// would be a real API change, not a rename, and is deferred.
     fn schedule_without_server(
         &mut self,
-        owner: SchedulerOwner<'_>,
+        owner: &SchedulerOwner,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
@@ -151,7 +121,7 @@ pub trait Scheduler {
     ///
     /// Implementations must honour the same ownership for [`TaskHandle::cancel`]: a callback may
     /// only reach tasks of its own plugin, because a `TaskId` is a guessable counter.
-    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: &SchedulerOwner, id: TaskId) -> SdkResult<()>;
 
     fn is_scheduled(&self, id: TaskId) -> bool;
 
@@ -169,6 +139,7 @@ pub struct TestScheduler {
     current_tick: u64,
     next_id: u64,
     tasks: BTreeMap<TaskId, ScheduledTask>,
+    revoked_before: BTreeMap<String, u64>,
 }
 
 impl Default for TestScheduler {
@@ -183,7 +154,19 @@ impl TestScheduler {
             current_tick: 0,
             next_id: 1,
             tasks: BTreeMap::new(),
+            revoked_before: BTreeMap::new(),
         }
+    }
+
+    fn ensure_owner(&self, owner: &SchedulerOwner) -> SdkResult<()> {
+        if self
+            .revoked_before
+            .get(owner.plugin())
+            .is_some_and(|cutoff| owner.generation() <= *cutoff)
+        {
+            return Err(SdkError::Schedule(ScheduleError::OwnerRevoked));
+        }
+        Ok(())
     }
 
     pub fn tick(&mut self) {
@@ -249,6 +232,8 @@ impl TestScheduler {
     /// removed. Mirrors [`TestFoliaScheduler::cancel_all_for_plugin`](crate::folia::TestFoliaScheduler::cancel_all_for_plugin);
     /// plugins cancel their own work through [`Scheduler::cancel`] with a [`SchedulerOwner`].
     pub fn cancel_plugin_tasks(&mut self, plugin: &str) -> usize {
+        self.revoked_before
+            .insert(plugin.to_owned(), owner_generation_ceiling());
         let before = self.tasks.len();
         self.tasks.retain(|_, task| task.plugin != plugin);
         before - self.tasks.len()
@@ -258,10 +243,11 @@ impl TestScheduler {
 impl Scheduler for TestScheduler {
     fn schedule_without_server(
         &mut self,
-        owner: SchedulerOwner<'_>,
+        owner: &SchedulerOwner,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
+        self.ensure_owner(owner)?;
         let (next_run_tick, period) = match schedule {
             TaskSchedule::Immediate => (self.current_tick, None),
             TaskSchedule::Delayed(delay) => (self.current_tick.saturating_add(delay), None),
@@ -291,7 +277,8 @@ impl Scheduler for TestScheduler {
         Ok(id)
     }
 
-    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &SchedulerOwner, id: TaskId) -> SdkResult<()> {
+        self.ensure_owner(owner)?;
         match self.tasks.get(&id) {
             Some(task) if task.plugin == owner.plugin() => {
                 self.tasks.remove(&id);
@@ -333,13 +320,13 @@ mod tests {
 
         let log1 = Arc::clone(&log);
         let id1 = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(move |_| push_log(&log1, "first")),
         );
         let log2 = Arc::clone(&log);
         let id2 = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(move |_| push_log(&log2, "second")),
         );
@@ -371,7 +358,7 @@ mod tests {
 
         let c = Arc::clone(&count);
         let Ok(id) = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Delayed(4),
             Box::new(move |_| {
                 if let Ok(mut g) = c.lock() {
@@ -403,7 +390,7 @@ mod tests {
 
         let r = Arc::clone(&runs);
         let Ok(id) = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 2,
                 period: 3,
@@ -432,7 +419,7 @@ mod tests {
     fn repeating_period_zero_is_rejected() {
         let mut sched = TestScheduler::new();
         let res = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 0,
@@ -450,7 +437,7 @@ mod tests {
 
         let inv = Arc::clone(&invocations);
         let Ok(id) = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -484,7 +471,7 @@ mod tests {
         let a_runs_c = Arc::clone(&a_runs);
         let b_slot_c = Arc::clone(&b_slot);
         let Ok(id_a) = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -506,7 +493,7 @@ mod tests {
 
         let b_runs_c = Arc::clone(&b_runs);
         let Ok(id_b) = sched.schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -536,34 +523,34 @@ mod tests {
         let mut sched = TestScheduler::new();
 
         let Ok(id1) = sched.schedule_without_server(
-            SchedulerOwner::new("alpha"),
+            &SchedulerOwner::new("alpha"),
             TaskSchedule::Delayed(10),
             Box::new(|_| {}),
         ) else {
             panic!("expected schedule ok");
         };
         let Ok(id2) = sched.schedule_without_server(
-            SchedulerOwner::new("alpha"),
+            &SchedulerOwner::new("alpha"),
             TaskSchedule::Delayed(10),
             Box::new(|_| {}),
         ) else {
             panic!("expected schedule ok");
         };
         let Ok(id3) = sched.schedule_without_server(
-            SchedulerOwner::new("beta"),
+            &SchedulerOwner::new("beta"),
             TaskSchedule::Delayed(10),
             Box::new(|_| {}),
         ) else {
             panic!("expected schedule ok");
         };
 
-        assert_eq!(sched.cancel(SchedulerOwner::new("alpha"), id1), Ok(()));
+        assert_eq!(sched.cancel(&SchedulerOwner::new("alpha"), id1), Ok(()));
         assert_eq!(
-            sched.cancel(SchedulerOwner::new("alpha"), id1),
+            sched.cancel(&SchedulerOwner::new("alpha"), id1),
             Err(SdkError::TaskNotFound(id1.0))
         );
         assert_eq!(
-            sched.cancel(SchedulerOwner::new("alpha"), TaskId(999)),
+            sched.cancel(&SchedulerOwner::new("alpha"), TaskId(999)),
             Err(SdkError::TaskNotFound(999))
         );
 
@@ -584,7 +571,7 @@ mod tests {
         let invocations = Arc::new(Mutex::new(0_u32));
         let invocations_cb = Arc::clone(&invocations);
         let task_id = scheduler.schedule_without_server(
-            SchedulerOwner::new("oracle"),
+            &SchedulerOwner::new("oracle"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -611,7 +598,7 @@ mod tests {
         let b_after_cb = Arc::clone(&b_after_cancel);
         let b_cancelled_cb = Arc::clone(&b_cancelled);
         let task_b = sibling_scheduler.schedule_without_server(
-            SchedulerOwner::new("oracle"),
+            &SchedulerOwner::new("oracle"),
             TaskSchedule::Repeating {
                 delay: 1,
                 period: 1,
@@ -628,7 +615,7 @@ mod tests {
         let a_count_cb = Arc::clone(&a_count);
         let b_cancelled_a = Arc::clone(&b_cancelled);
         sibling_scheduler.schedule_without_server(
-            SchedulerOwner::new("oracle"),
+            &SchedulerOwner::new("oracle"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -657,7 +644,7 @@ mod tests {
     fn a_callback_cannot_cancel_another_plugins_task() -> SdkResult<()> {
         let mut scheduler = TestScheduler::new();
         let victim = scheduler.schedule_without_server(
-            SchedulerOwner::new("beta"),
+            &SchedulerOwner::new("beta"),
             TaskSchedule::Repeating {
                 delay: 1,
                 period: 1,
@@ -666,7 +653,7 @@ mod tests {
         )?;
 
         scheduler.schedule_without_server(
-            SchedulerOwner::new("alpha"),
+            &SchedulerOwner::new("alpha"),
             TaskSchedule::Immediate,
             Box::new(move |handle: &mut TaskHandle| handle.cancel(victim)),
         )?;
@@ -686,7 +673,7 @@ mod tests {
         let rogue = SchedulerOwner::new("rogue");
 
         let Ok(victim) =
-            sched.schedule_without_server(alpha, TaskSchedule::Delayed(10), Box::new(|_| {}))
+            sched.schedule_without_server(&alpha, TaskSchedule::Delayed(10), Box::new(|_| {}))
         else {
             panic!("expected schedule ok");
         };
@@ -694,13 +681,13 @@ mod tests {
 
         // Token-bound cancellation stops at the ownership boundary.
         assert_eq!(
-            sched.cancel(rogue, victim),
+            sched.cancel(&rogue, victim),
             Err(SdkError::TaskNotFound(victim.0))
         );
         assert!(sched.is_scheduled(victim));
 
         // The real owner still can.
-        assert_eq!(sched.cancel(alpha, victim), Ok(()));
+        assert_eq!(sched.cancel(&alpha, victim), Ok(()));
         assert!(!sched.is_scheduled(victim));
     }
 }

@@ -51,6 +51,46 @@ impl ConfigFormat {
 ///
 /// A store that maps keys onto a filesystem must apply the same rules when resolving (see
 /// [`FileConfigStore`]); scoping alone is not a substitute for validating the path.
+/// Format-agnostic scalar value for typed [`ConfigStore`] access.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ConfigValue {
+    String(String),
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+}
+
+impl From<&str> for ConfigValue {
+    fn from(value: &str) -> Self {
+        Self::String(value.to_owned())
+    }
+}
+
+impl From<String> for ConfigValue {
+    fn from(value: String) -> Self {
+        Self::String(value)
+    }
+}
+
+impl From<bool> for ConfigValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i64> for ConfigValue {
+    fn from(value: i64) -> Self {
+        Self::I64(value)
+    }
+}
+
+impl From<f64> for ConfigValue {
+    fn from(value: f64) -> Self {
+        Self::F64(value)
+    }
+}
+
 pub trait ConfigStore: Send + Sync {
     fn load_raw(&self, path: &str) -> SdkResult<Option<String>>;
 
@@ -59,6 +99,48 @@ pub trait ConfigStore: Send + Sync {
     fn exists(&self, path: &str) -> bool;
 
     fn delete(&self, path: &str) -> SdkResult<bool>;
+
+    fn get_string(&self, _path: &str) -> SdkResult<Option<String>> {
+        Err(SdkError::Unsupported(
+            "typed config access is not supported by this store".to_owned(),
+        ))
+    }
+
+    fn get_bool(&self, _path: &str) -> SdkResult<Option<bool>> {
+        Err(SdkError::Unsupported(
+            "typed config access is not supported by this store".to_owned(),
+        ))
+    }
+
+    fn get_i64(&self, _path: &str) -> SdkResult<Option<i64>> {
+        Err(SdkError::Unsupported(
+            "typed config access is not supported by this store".to_owned(),
+        ))
+    }
+
+    fn get_f64(&self, _path: &str) -> SdkResult<Option<f64>> {
+        Err(SdkError::Unsupported(
+            "typed config access is not supported by this store".to_owned(),
+        ))
+    }
+
+    fn set(&self, _path: &str, _value: ConfigValue) -> SdkResult<()> {
+        Err(SdkError::Unsupported(
+            "typed config writes are not supported by this store".to_owned(),
+        ))
+    }
+
+    fn add_default(&self, _path: &str, _value: ConfigValue) -> SdkResult<bool> {
+        Err(SdkError::Unsupported(
+            "typed config defaults are not supported by this store".to_owned(),
+        ))
+    }
+
+    fn get_keys(&self, _path: &str) -> SdkResult<Vec<String>> {
+        Err(SdkError::Unsupported(
+            "key enumeration is not supported by this store".to_owned(),
+        ))
+    }
 }
 
 /// Config-store view that prefixes every path with one plugin's namespace.
@@ -110,6 +192,40 @@ impl ConfigStore for ScopedConfigStore<'_> {
 
     fn delete(&self, path: &str) -> SdkResult<bool> {
         self.inner.delete(&self.scoped(path)?)
+    }
+
+    fn get_string(&self, path: &str) -> SdkResult<Option<String>> {
+        self.inner.get_string(&self.scoped(path)?)
+    }
+
+    fn get_bool(&self, path: &str) -> SdkResult<Option<bool>> {
+        self.inner.get_bool(&self.scoped(path)?)
+    }
+
+    fn get_i64(&self, path: &str) -> SdkResult<Option<i64>> {
+        self.inner.get_i64(&self.scoped(path)?)
+    }
+
+    fn get_f64(&self, path: &str) -> SdkResult<Option<f64>> {
+        self.inner.get_f64(&self.scoped(path)?)
+    }
+
+    fn set(&self, path: &str, value: ConfigValue) -> SdkResult<()> {
+        self.inner.set(&self.scoped(path)?, value)
+    }
+
+    fn add_default(&self, path: &str, value: ConfigValue) -> SdkResult<bool> {
+        self.inner.add_default(&self.scoped(path)?, value)
+    }
+
+    fn get_keys(&self, path: &str) -> SdkResult<Vec<String>> {
+        let scoped = self.scoped(path)?;
+        let prefix = format!("{scoped}/");
+        self.inner.get_keys(&scoped).map(|keys| {
+            keys.into_iter()
+                .map(|key| key.strip_prefix(&prefix).unwrap_or(&key).to_owned())
+                .collect()
+        })
     }
 }
 

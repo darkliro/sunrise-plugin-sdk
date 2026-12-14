@@ -1,6 +1,7 @@
 //! Concrete Paper 1.21+ event payloads grouped by domain.
 
 pub mod block;
+pub mod chunk;
 pub mod entity;
 pub mod inventory;
 pub mod misc;
@@ -13,6 +14,7 @@ pub use block::{
     BlockPistonExtendEvent, BlockPistonRetractEvent, BlockPlaceEvent, CampfireStartEvent,
     SignChangeEvent,
 };
+pub use chunk::{ChunkLoadEvent, ChunkPopulateEvent, ChunkUnloadEvent};
 pub use entity::{EntityChangeBlockEvent, EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent};
 pub use inventory::{
     InventoryClickEvent, InventoryCloseEvent, InventoryMoveItemEvent, InventoryOpenEvent,

@@ -5,18 +5,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::capabilities::BatchOwner;
+use crate::chunk_world::ChunkTicketOwner;
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::{ConfigStore, ScopedConfigStore};
+use crate::display::DisplayOwner;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{
     Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
     dispatch_event_observe,
 };
 use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
+use crate::inventory_tx::InventoryTxOwner;
 use crate::level::LevelContext;
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
-use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode};
+use crate::network::NetworkOwner;
+use crate::plugin::{
+    CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode, next_owner_generation,
+};
 use crate::scheduler::SchedulerOwner;
 use crate::server::{HOST_OWNER, PluginHost, ServerContext};
 
@@ -41,6 +47,7 @@ pub enum PluginState {
 pub struct PluginContext<'a> {
     server: &'a mut dyn ServerContext,
     plugin_name: &'a str,
+    generation: u64,
 }
 
 impl LiveServerHost {
@@ -52,9 +59,18 @@ impl LiveServerHost {
 
 impl<'a> PluginContext<'a> {
     pub(crate) fn new(server: &'a mut dyn ServerContext, plugin_name: &'a str) -> Self {
+        Self::with_generation(server, plugin_name, next_owner_generation())
+    }
+
+    fn with_generation(
+        server: &'a mut dyn ServerContext,
+        plugin_name: &'a str,
+        generation: u64,
+    ) -> Self {
         Self {
             server,
             plugin_name,
+            generation,
         }
     }
 
@@ -108,21 +124,41 @@ impl<'a> PluginContext<'a> {
         ServiceOwner::new(self.plugin_name)
     }
 
-    pub fn folia_owner(&self) -> FoliaOwner<'a> {
-        FoliaOwner::new(self.plugin_name)
+    pub fn folia_owner(&self) -> FoliaOwner {
+        FoliaOwner::with_generation(self.plugin_name, self.generation)
     }
 
     /// Owner token for [`ServerContext::scheduler_mut`];
     /// scheduling and cancellation are bound to this plugin's name.
-    pub fn scheduler_owner(&self) -> SchedulerOwner<'a> {
-        SchedulerOwner::new(self.plugin_name)
+    pub fn scheduler_owner(&self) -> SchedulerOwner {
+        SchedulerOwner::with_generation(self.plugin_name, self.generation)
     }
 
     /// Owner token for [`ServerContext::batch_host`] batches; a batch is bound to this plugin's
     /// name plus the region and options it opened. The token owns the name, so a command handler
     /// or a scheduled run can store it and use it after this context is gone.
     pub fn batch_owner(&self) -> BatchOwner {
-        BatchOwner::new(self.plugin_name)
+        BatchOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::chunk_world_host`].
+    pub fn chunk_ticket_owner(&self) -> ChunkTicketOwner {
+        ChunkTicketOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::display_host`].
+    pub fn display_owner(&self) -> DisplayOwner {
+        DisplayOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::inventory_tx_host`].
+    pub fn inventory_tx_owner(&self) -> InventoryTxOwner {
+        InventoryTxOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::network_host`].
+    pub fn network_owner(&self) -> NetworkOwner {
+        NetworkOwner::with_generation(self.plugin_name, self.generation)
     }
 
     /// Registers `service` owned by this plugin.
@@ -258,6 +294,7 @@ pub trait Plugin: Send + Sync {
 struct PluginEntry {
     plugin: Box<dyn Plugin>,
     state: PluginState,
+    generation: u64,
 }
 
 struct LoadPlan {
@@ -314,6 +351,7 @@ impl PluginManager {
             PluginEntry {
                 plugin,
                 state: PluginState::Registered,
+                generation: 0,
             },
         );
         Ok(())
@@ -472,9 +510,15 @@ impl PluginManager {
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(SdkError::PluginError(format!("plugin not found: {name}")));
         };
+        if matches!(entry.state, PluginState::Disabled | PluginState::Registered) {
+            Self::cleanup_plugin(server, name);
+            self.enable_order.retain(|n| n != name);
+            return Ok(());
+        }
+        let generation = entry.generation;
 
         let result = {
-            let mut ctx = PluginContext::new(server, name);
+            let mut ctx = PluginContext::with_generation(server, name, generation);
             catch_unwind(AssertUnwindSafe(|| entry.plugin.on_disable(&mut ctx)))
         };
         Self::cleanup_plugin(server, name);
@@ -578,8 +622,10 @@ impl PluginManager {
             }
         }
 
+        let generation = next_owner_generation();
+        entry.generation = generation;
         let load = {
-            let mut ctx = PluginContext::new(server, name);
+            let mut ctx = PluginContext::with_generation(server, name, generation);
             catch_unwind(AssertUnwindSafe(|| entry.plugin.on_load(&mut ctx)))
         };
         match load {
@@ -594,7 +640,7 @@ impl PluginManager {
         }
 
         let enable = {
-            let mut ctx = PluginContext::new(server, name);
+            let mut ctx = PluginContext::with_generation(server, name, generation);
             catch_unwind(AssertUnwindSafe(|| entry.plugin.on_enable(&mut ctx)))
         };
         match enable {
@@ -613,17 +659,39 @@ impl PluginManager {
         Ok(())
     }
 
-    fn cleanup_plugin(server: &mut dyn PluginHost, name: &str) {
+    /// Ordered, idempotent teardown for one plugin; revokes every generation of its tokens.
+    pub fn cleanup_plugin(server: &mut dyn PluginHost, name: &str) {
+        // 1. listeners
         server
             .event_bus_mut()
             .unsubscribe_plugin(EventOwner::new(name));
+        // 2. services
         server.services_mut().unregister_plugin(name);
+        // 3. scheduler and Folia tasks
         server.cancel_plugin_tasks(name);
         FoliaHost::cancel_plugin(server, name);
+        // 4. open batches
         if let Some(batches) = server.batch_host() {
-            batches.revoke_batches(&BatchOwner::new(name));
+            let _ = batches.revoke_plugin_batches(name);
+        }
+        // 5. chunk tickets and pregen jobs
+        if let Some(chunks) = server.chunk_world_host() {
+            let _ = chunks.cleanup_plugin(name);
+        }
+        // 6. display objects
+        if let Some(display) = server.display_host() {
+            let _ = display.cleanup_plugin(name);
+        }
+        // 7. open inventory transactions
+        if let Some(txs) = server.inventory_tx_host() {
+            let _ = txs.abort_plugin_transactions(name);
+        }
+        // 8. plugin network channels and commands
+        if let Some(network) = server.network_host() {
+            let _ = network.unregister_plugin_channels(name);
         }
         server.commands_mut().unregister_plugin(name);
+        server.revoke_plugin_generations(name);
     }
 
     fn set_failed(&mut self, name: &str, reason: String) {
@@ -798,7 +866,7 @@ mod tests {
                     authors: Vec::new(),
                     soft_depends: soft_depends.iter().map(|s| (*s).to_string()).collect(),
                     threading: ThreadingMode::Serialized,
-                    api_version: Some(ApiVersion::new(6, 0)),
+                    api_version: Some(ApiVersion::new(7, 0)),
                 },
                 depends: depends.iter().map(|s| (*s).to_string()).collect(),
                 log,
@@ -855,7 +923,7 @@ mod tests {
                 });
                 ctx.server()
                     .global_scheduler_mut()
-                    .run_delayed(owner, 5, Box::new(|_| {}))?;
+                    .run_delayed(&owner, 5, Box::new(|_| {}))?;
                 ctx.register_command(
                     CommandSpec::new(name.as_str()),
                     Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
@@ -954,19 +1022,19 @@ mod tests {
 
         let world = WorldId::new("overworld")?;
         let global_id = host.global_scheduler_mut().run_delayed(
-            FoliaOwner::new("core"),
+            &FoliaOwner::new("core"),
             5,
             Box::new(|_| {}),
         )?;
         let region_id = host.region_scheduler_mut().run_delayed(
-            FoliaOwner::new("core"),
+            &FoliaOwner::new("core"),
             world,
             ChunkPos::new(0, 0),
             5,
             Box::new(|_| {}),
         )?;
         let entity_id = host.entity_scheduler_mut().run_delayed(
-            FoliaOwner::new("core"),
+            &FoliaOwner::new("core"),
             EntityId::new(9),
             5,
             Box::new(|_| {}),
@@ -974,9 +1042,9 @@ mod tests {
         )?;
         let async_id = host
             .async_scheduler_mut()
-            .run_now(FoliaOwner::new("core"), Box::new(|_scheduler| {}))?;
+            .run_now(&FoliaOwner::new("core"), Box::new(|_scheduler| {}))?;
         let scheduler_id = host.scheduler_mut().schedule_without_server(
-            SchedulerOwner::new("core"),
+            &SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(|_| {}),
         )?;
@@ -1064,7 +1132,7 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(EnvPlugin {
-            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
         }))?;
 
         let mut host = LiveServerHost::new();
@@ -1119,12 +1187,12 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(ConfigPlugin {
-            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             contents: "who = \"alpha\"\n",
             seen: Arc::clone(&alpha_seen),
         }))?;
         manager.register(Box::new(ConfigPlugin {
-            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             contents: "who = \"beta\"\n",
             seen: Arc::clone(&beta_seen),
         }))?;
@@ -1200,7 +1268,7 @@ mod tests {
             Arc::new(Mutex::new((None, None)));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SharedPlugin {
-            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             observed: Arc::clone(&observed),
         }))?;
 
@@ -1257,7 +1325,7 @@ mod tests {
         let greeting = Arc::new(Mutex::new(None));
         let mut manager = PluginManager::new();
         manager.register(Box::new(HelperPlugin {
-            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             greeting: Arc::clone(&greeting),
         }))?;
 
@@ -1295,7 +1363,7 @@ mod tests {
         assert_eq!(
             manager.state("legacy"),
             Some(&PluginState::Failed(
-                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(6, 0)) to its PluginMeta"
+                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(7, 0)) to its PluginMeta"
                     .to_owned()
             ))
         );
@@ -1311,23 +1379,23 @@ mod tests {
         assert!(matches!(
             manager.enable_plugin("legacy", &mut host),
             Err(SdkError::PluginError(message))
-                if message.contains("with_api_version(ApiVersion::new(6, 0))")
+                if message.contains("with_api_version(ApiVersion::new(7, 0))")
         ));
         Ok(())
     }
 
     #[test]
-    fn host_rejects_5x_plugins_and_accepts_6_0() -> SdkResult<()> {
-        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(6, 0));
+    fn host_rejects_6x_plugins_and_accepts_7_0() -> SdkResult<()> {
+        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(7, 0));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
             RecordingPlugin::new("legacy", &[], &[], Arc::new(Mutex::new(Vec::new())))
-                .requiring_api(ApiVersion::new(5, 0)),
+                .requiring_api(ApiVersion::new(6, 0)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("current", &[], &[], Arc::new(Mutex::new(Vec::new())))
-                .requiring_api(ApiVersion::new(6, 0)),
+                .requiring_api(ApiVersion::new(7, 0)),
         ))?;
 
         let mut host = LiveServerHost::new();
@@ -1335,11 +1403,11 @@ mod tests {
         assert_eq!(manager.state("current"), Some(&PluginState::Enabled));
         let Some(PluginState::Failed(reason)) = manager.state("legacy") else {
             return Err(SdkError::PluginError(
-                "a 5.0 plugin must be refused on a 6.0 host".to_owned(),
+                "a 6.0 plugin must be refused on a 7.0 host".to_owned(),
             ));
         };
-        assert!(reason.contains("requires API 5.0"));
-        assert!(reason.contains("host provides 6.0"));
+        assert!(reason.contains("requires API 6.0"));
+        assert!(reason.contains("host provides 7.0"));
         Ok(())
     }
 
@@ -1375,11 +1443,11 @@ mod tests {
         let sibling_hits = Arc::new(AtomicU32::new(0));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             hits: Arc::clone(&retired_hits),
         }))?;
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             hits: Arc::clone(&sibling_hits),
         }))?;
 
@@ -1439,7 +1507,7 @@ mod tests {
     impl HookPlugin {
         fn new(name: &str, depends: &[&str]) -> Self {
             Self {
-                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(7, 0)),
                 depends: depends.iter().map(|dep| (*dep).to_owned()).collect(),
                 fail_enable: false,
                 panic_disable: false,
@@ -1476,7 +1544,7 @@ mod tests {
             let owner = ctx.folia_owner();
             ctx.server()
                 .global_scheduler_mut()
-                .run(owner, Box::new(|_| {}))?;
+                .run(&owner, Box::new(|_| {}))?;
             ctx.folia_handle()
                 .submit(crate::folia::FoliaTaskTarget::Global, Box::new(|_| {}))?;
             ctx.register_service(Arc::new(7u8))?;
@@ -1619,7 +1687,7 @@ mod tests {
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))
-                .requiring_api(ApiVersion::new(6, 0)),
+                .requiring_api(ApiVersion::new(7, 0)),
         ))?;
 
         let mut host = LiveServerHost::new();
@@ -1627,15 +1695,15 @@ mod tests {
         assert_eq!(enabled, vec!["compat"]);
         let Some(PluginState::Failed(reason)) = manager.state("future") else {
             return Err(SdkError::PluginError(
-                "a 4.1 plugin must be refused on a 6.0 host".to_owned(),
+                "a 4.1 plugin must be refused on a 7.0 host".to_owned(),
             ));
         };
         assert!(reason.contains("requires API 4.1"));
-        assert!(reason.contains("host provides 6.0"));
+        assert!(reason.contains("host provides 7.0"));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(6, 1)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(7, 1)),
         ))?;
         let mut host = LiveServerHost::new();
         assert!(matches!(
@@ -1698,7 +1766,7 @@ mod tests {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
             meta: PluginMeta::new("hot", "1.0.0")
-                .with_api_version(ApiVersion::new(6, 0))
+                .with_api_version(ApiVersion::new(7, 0))
                 .with_threading(ThreadingMode::Concurrent),
             log: Arc::clone(&log),
             panic_restore: false,
@@ -1721,7 +1789,7 @@ mod tests {
     fn reload_plugin_contains_a_panicking_restore() -> SdkResult<()> {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
-            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             log: Arc::new(Mutex::new(Vec::new())),
             panic_restore: true,
         }))?;
@@ -1760,7 +1828,7 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(EmitterPlugin {
-            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
             received: Arc::clone(&received),
         }))?;
 

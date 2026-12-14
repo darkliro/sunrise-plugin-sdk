@@ -406,7 +406,7 @@ fn folia_async_thread_hops_back_into_region_tick() -> SdkResult<()> {
     let hop_owner = host.folia_owner("hop");
     AsyncScheduler::run_now(
         host.folia_mut(),
-        hop_owner,
+        &hop_owner,
         Box::new(move |scheduler: &FoliaSchedulerHandle| {
             let scheduler = scheduler.clone();
             let joined = std::thread::spawn(move || {
@@ -539,7 +539,7 @@ impl Plugin for CleanupPlugin {
         let owner = ctx.folia_owner();
         let folia = Arc::clone(&self.counters);
         ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            owner,
+            &owner,
             1,
             1,
             Box::new(move |_ctx, _handle| {
@@ -549,7 +549,7 @@ impl Plugin for CleanupPlugin {
 
         let region = Arc::clone(&self.counters);
         ctx.server().region_scheduler_mut().run_at_fixed_rate(
-            owner,
+            &owner,
             WorldId::new("overworld")?,
             ChunkPos::new(0, 0),
             1,
@@ -561,7 +561,7 @@ impl Plugin for CleanupPlugin {
 
         let entity = Arc::clone(&self.counters);
         ctx.server().entity_scheduler_mut().run_at_fixed_rate(
-            owner,
+            &owner,
             EntityId::new(7),
             1,
             1,
@@ -573,7 +573,7 @@ impl Plugin for CleanupPlugin {
 
         let async_tasks = Arc::clone(&self.counters);
         ctx.server().async_scheduler_mut().run_at_fixed_rate(
-            owner,
+            &owner,
             Duration::ZERO,
             Duration::from_millis(10),
             Box::new(move |_handle, _scheduler| {
@@ -583,7 +583,7 @@ impl Plugin for CleanupPlugin {
 
         let scheduler_owner = ctx.scheduler_owner();
         ctx.server().scheduler_mut().schedule_without_server(
-            scheduler_owner,
+            &scheduler_owner,
             TaskSchedule::Repeating {
                 delay: 1,
                 period: 1,
@@ -609,7 +609,7 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     let counters = Arc::new(CleanupCounters::default());
     let mut manager = PluginManager::new();
     manager.register(Box::new(CleanupPlugin {
-        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
         counters: Arc::clone(&counters),
     }))?;
     manager.enable_all(&mut host)?;

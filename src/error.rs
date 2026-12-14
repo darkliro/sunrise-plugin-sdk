@@ -2,6 +2,34 @@ use std::fmt;
 
 pub type SdkResult<T> = Result<T, SdkError>;
 
+/// Why a scheduling request was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduleError {
+    QueueFull { pending: usize, cap: usize },
+    TickBudgetExceeded,
+    OwnerRevoked,
+    Unsupported,
+}
+
+impl fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueFull { pending, cap } => {
+                write!(
+                    f,
+                    "scheduler queue is full: {pending} pending tasks, cap {cap}"
+                )
+            }
+            Self::TickBudgetExceeded => write!(f, "plugin tick budget exceeded"),
+            Self::OwnerRevoked => write!(f, "plugin owner token was revoked"),
+            Self::Unsupported => write!(f, "scheduling is not supported by this host"),
+        }
+    }
+}
+
+impl std::error::Error for ScheduleError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SdkError {
@@ -22,7 +50,14 @@ pub enum SdkError {
     EntityNotFound(u64),
     InvalidRecipe(String),
     InvalidAttribute(String),
+    Schedule(ScheduleError),
     Unsupported(String),
+}
+
+impl From<ScheduleError> for SdkError {
+    fn from(error: ScheduleError) -> Self {
+        Self::Schedule(error)
+    }
 }
 
 impl fmt::Display for SdkError {
@@ -49,6 +84,7 @@ impl fmt::Display for SdkError {
             Self::EntityNotFound(id) => write!(f, "entity not found: {id}"),
             Self::InvalidRecipe(msg) => write!(f, "invalid recipe: {msg}"),
             Self::InvalidAttribute(msg) => write!(f, "invalid attribute: {msg}"),
+            Self::Schedule(error) => write!(f, "schedule error: {error}"),
             Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
         }
     }

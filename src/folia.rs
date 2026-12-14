@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::entity::EntityId;
-use crate::error::{SdkError, SdkResult};
+use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::identity::WorldId;
+use crate::plugin::owner_generation_ceiling;
 use crate::server::ServerContext;
 use crate::spatial::ChunkPos;
 
@@ -24,33 +25,26 @@ pub enum TaskExecutionState {
 /// Maximum number of pending (scheduled, queued, or retired) tasks a single plugin may hold.
 pub const MAX_PENDING_TASKS: usize = 128;
 
-/// Unforgeable Folia-registration owner; only [`PluginContext`](crate::manager::PluginContext)
-/// mints one.
-///
-/// ```compile_fail
-/// use sunrise_plugin_sdk::prelude::*;
-///
-/// let owner = FoliaOwner::new("rogue");
-/// ```
-#[derive(Clone, Copy)]
-pub struct FoliaOwner<'a> {
-    plugin: &'a str,
-}
-
-impl<'a> FoliaOwner<'a> {
-    pub(crate) const fn new(plugin: &'a str) -> Self {
-        Self { plugin }
-    }
-
-    /// Name of the plugin this token was minted for.
-    pub const fn plugin_name(&self) -> &'a str {
-        self.plugin
-    }
-
-    pub(crate) const fn plugin(&self) -> &'a str {
-        self.plugin
-    }
-}
+crate::plugin::define_owned_owner!(
+    /// Owned, generation-tagged Folia token; only [`PluginContext`](crate::manager::PluginContext)
+    /// mints one, and mutating calls borrow it.
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::folia::FoliaOwner;
+    /// let _ = FoliaOwner::new("rogue");
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::folia::FoliaOwner;
+    /// let _ = FoliaOwner::default();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use sunrise_plugin_sdk::prelude::*;
+    /// fn takes(_: FoliaOwner) {}
+    /// ```
+    FoliaOwner
+);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -197,10 +191,10 @@ impl FoliaSchedulerHandle {
             .filter(|queued| queued.owner == self.owner)
             .count();
         if pending >= MAX_PENDING_TASKS {
-            let owner = self.owner.as_deref().unwrap_or("<host>");
-            return Err(SdkError::PluginError(format!(
-                "plugin '{owner}' reached the {MAX_PENDING_TASKS} pending task limit"
-            )));
+            return Err(SdkError::Schedule(ScheduleError::QueueFull {
+                pending,
+                cap: MAX_PENDING_TASKS,
+            }));
         }
         let id = FoliaTaskId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         queue.push_back(PendingFoliaTask {
@@ -263,30 +257,30 @@ fn lock_queue(
 }
 
 pub trait GlobalRegionScheduler {
-    fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId>;
+    fn run(&mut self, owner: &FoliaOwner, task: OnceTask) -> SdkResult<FoliaTaskId>;
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId>;
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         period: u64,
         task: RepeatingTask,
     ) -> SdkResult<FoliaTaskId>;
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()>;
 }
 
 pub trait RegionScheduler {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         task: OnceTask,
@@ -294,7 +288,7 @@ pub trait RegionScheduler {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -303,7 +297,7 @@ pub trait RegionScheduler {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -311,7 +305,7 @@ pub trait RegionScheduler {
         task: RepeatingTask,
     ) -> SdkResult<FoliaTaskId>;
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()>;
 }
 
 /// Schedules work against a single entity. Entity ids are unique across every world on a
@@ -319,7 +313,7 @@ pub trait RegionScheduler {
 pub trait EntityScheduler {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         task: OnceTask,
         retired: Option<OnceTask>,
@@ -327,7 +321,7 @@ pub trait EntityScheduler {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         task: OnceTask,
@@ -336,7 +330,7 @@ pub trait EntityScheduler {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         period: u64,
@@ -344,28 +338,28 @@ pub trait EntityScheduler {
         retired: Option<OnceTask>,
     ) -> SdkResult<FoliaTaskId>;
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()>;
 }
 
 pub trait AsyncScheduler {
-    fn run_now(&mut self, owner: FoliaOwner<'_>, task: AsyncOnceTask) -> SdkResult<FoliaTaskId>;
+    fn run_now(&mut self, owner: &FoliaOwner, task: AsyncOnceTask) -> SdkResult<FoliaTaskId>;
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         task: AsyncOnceTask,
     ) -> SdkResult<FoliaTaskId>;
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         period: Duration,
         task: AsyncRepeatingTask,
     ) -> SdkResult<FoliaTaskId>;
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()>;
 }
 
 /// Host-only cancellation surface; plugins never see it through [`ServerContext`].
@@ -460,6 +454,7 @@ pub struct TestFoliaScheduler {
     running: BTreeSet<FoliaTaskId>,
     retired_entities: Arc<Mutex<BTreeSet<EntityId>>>,
     pending_retired: Vec<PendingRetiredTask>,
+    revoked_before: BTreeMap<String, u64>,
 }
 
 impl Default for TestFoliaScheduler {
@@ -483,6 +478,7 @@ impl TestFoliaScheduler {
             running: BTreeSet::new(),
             retired_entities: Arc::new(Mutex::new(BTreeSet::new())),
             pending_retired: Vec::new(),
+            revoked_before: BTreeMap::new(),
         }
     }
 
@@ -544,10 +540,23 @@ impl TestFoliaScheduler {
     }
 
     fn ensure_capacity(&self, plugin: &str) -> SdkResult<()> {
-        if self.pending_count(plugin) >= MAX_PENDING_TASKS {
-            return Err(SdkError::PluginError(format!(
-                "plugin '{plugin}' reached the {MAX_PENDING_TASKS} pending task limit"
-            )));
+        let pending = self.pending_count(plugin);
+        if pending >= MAX_PENDING_TASKS {
+            return Err(SdkError::Schedule(ScheduleError::QueueFull {
+                pending,
+                cap: MAX_PENDING_TASKS,
+            }));
+        }
+        Ok(())
+    }
+
+    fn ensure_owner(&self, owner: &FoliaOwner) -> SdkResult<()> {
+        if self
+            .revoked_before
+            .get(owner.plugin())
+            .is_some_and(|cutoff| owner.generation() <= *cutoff)
+        {
+            return Err(SdkError::Schedule(ScheduleError::OwnerRevoked));
         }
         Ok(())
     }
@@ -631,7 +640,8 @@ impl TestFoliaScheduler {
         self.owners.get(&id).map(String::as_str)
     }
 
-    fn cancel_any(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel_any(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
+        self.ensure_owner(owner)?;
         let plugin = owner.plugin();
         let scheduled = self.tick_tasks.contains_key(&id) || self.async_tasks.contains_key(&id);
         if scheduled {
@@ -660,6 +670,8 @@ impl TestFoliaScheduler {
 
     /// Host-only: drops every task owned by `plugin` across tick, async, retired, and queued work.
     pub fn cancel_all_for_plugin(&mut self, plugin: &str) -> usize {
+        self.revoked_before
+            .insert(plugin.to_owned(), owner_generation_ceiling());
         let tick = self
             .tick_tasks
             .iter()
@@ -980,7 +992,8 @@ impl TestFoliaScheduler {
 }
 
 impl GlobalRegionScheduler for TestFoliaScheduler {
-    fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId> {
+    fn run(&mut self, owner: &FoliaOwner, task: OnceTask) -> SdkResult<FoliaTaskId> {
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Global,
@@ -992,11 +1005,12 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId> {
         validate_tick_delay(delay)?;
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Global,
@@ -1008,13 +1022,14 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         period: u64,
         task: RepeatingTask,
     ) -> SdkResult<FoliaTaskId> {
         validate_tick_delay(delay)?;
         validate_tick_period(period)?;
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Global,
@@ -1024,7 +1039,7 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         self.cancel_any(owner, id)
     }
 }
@@ -1032,11 +1047,12 @@ impl GlobalRegionScheduler for TestFoliaScheduler {
 impl RegionScheduler for TestFoliaScheduler {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId> {
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Region {
@@ -1051,13 +1067,14 @@ impl RegionScheduler for TestFoliaScheduler {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId> {
         validate_tick_delay(delay)?;
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Region {
@@ -1072,7 +1089,7 @@ impl RegionScheduler for TestFoliaScheduler {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -1081,6 +1098,7 @@ impl RegionScheduler for TestFoliaScheduler {
     ) -> SdkResult<FoliaTaskId> {
         validate_tick_delay(delay)?;
         validate_tick_period(period)?;
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Region {
@@ -1093,7 +1111,7 @@ impl RegionScheduler for TestFoliaScheduler {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         self.cancel_any(owner, id)
     }
 }
@@ -1101,11 +1119,12 @@ impl RegionScheduler for TestFoliaScheduler {
 impl EntityScheduler for TestFoliaScheduler {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         task: OnceTask,
         retired: Option<OnceTask>,
     ) -> SdkResult<FoliaTaskId> {
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Entity { entity, retired },
@@ -1117,13 +1136,14 @@ impl EntityScheduler for TestFoliaScheduler {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         task: OnceTask,
         retired: Option<OnceTask>,
     ) -> SdkResult<FoliaTaskId> {
         validate_tick_delay(delay)?;
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Entity { entity, retired },
@@ -1135,7 +1155,7 @@ impl EntityScheduler for TestFoliaScheduler {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         period: u64,
@@ -1144,6 +1164,7 @@ impl EntityScheduler for TestFoliaScheduler {
     ) -> SdkResult<FoliaTaskId> {
         validate_tick_delay(delay)?;
         validate_tick_period(period)?;
+        self.ensure_owner(owner)?;
         self.schedule_tick_task(
             owner.plugin(),
             TickTaskTarget::Entity { entity, retired },
@@ -1153,13 +1174,14 @@ impl EntityScheduler for TestFoliaScheduler {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         self.cancel_any(owner, id)
     }
 }
 
 impl AsyncScheduler for TestFoliaScheduler {
-    fn run_now(&mut self, owner: FoliaOwner<'_>, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
+    fn run_now(&mut self, owner: &FoliaOwner, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
+        self.ensure_owner(owner)?;
         self.schedule_async_task(
             owner.plugin(),
             Duration::ZERO,
@@ -1170,21 +1192,23 @@ impl AsyncScheduler for TestFoliaScheduler {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         task: AsyncOnceTask,
     ) -> SdkResult<FoliaTaskId> {
+        self.ensure_owner(owner)?;
         self.schedule_async_task(owner.plugin(), delay, None, AsyncTaskCallback::Once(task))
     }
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         period: Duration,
         task: AsyncRepeatingTask,
     ) -> SdkResult<FoliaTaskId> {
         validate_async_period(period)?;
+        self.ensure_owner(owner)?;
         self.schedule_async_task(
             owner.plugin(),
             delay,
@@ -1193,7 +1217,7 @@ impl AsyncScheduler for TestFoliaScheduler {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         self.cancel_any(owner, id)
     }
 }
@@ -1216,7 +1240,7 @@ mod tests {
         let once_hits = Arc::clone(&hits);
         GlobalRegionScheduler::run(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             Box::new(move |ctx| {
                 once_hits.fetch_add(1, Ordering::SeqCst);
                 ctx.broadcast(&Component::text("once"));
@@ -1226,7 +1250,7 @@ mod tests {
         let rep_hits = Arc::clone(&hits);
         let rep_id = GlobalRegionScheduler::run_at_fixed_rate(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             1,
             2,
             Box::new(move |_ctx, handle| {
@@ -1256,7 +1280,7 @@ mod tests {
         let ret1 = Arc::clone(&retired);
         EntityScheduler::run_delayed(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             entity,
             5,
             Box::new(move |_| {
@@ -1283,7 +1307,7 @@ mod tests {
         let t = Arc::clone(&ticks);
         let id = AsyncScheduler::run_at_fixed_rate(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             Duration::from_millis(10),
             Duration::from_millis(10),
             Box::new(move |handle, _scheduler| {
@@ -1353,7 +1377,7 @@ mod tests {
         let submitted_thread = Arc::clone(&on_scheduler_thread);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             Box::new(move |scheduler| {
                 let worker = scheduler.clone();
                 let scheduler_thread = std::thread::current().id();
@@ -1466,7 +1490,7 @@ mod tests {
         for _ in 0..16 {
             EntityScheduler::run_at_fixed_rate(
                 &mut sched,
-                FoliaOwner::new("demo"),
+                &FoliaOwner::new("demo"),
                 entity,
                 1,
                 1,
@@ -1480,7 +1504,7 @@ mod tests {
         for _ in 0..16 {
             EntityScheduler::run_delayed(
                 &mut sched,
-                FoliaOwner::new("demo"),
+                &FoliaOwner::new("demo"),
                 entity,
                 1,
                 Box::new(|_ctx| {}),
@@ -1549,7 +1573,7 @@ mod tests {
         let hits = Arc::clone(&scheduled_hits);
         let scheduled = GlobalRegionScheduler::run_at_fixed_rate(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             1,
             1,
             Box::new(move |_ctx, _handle| {
@@ -1559,7 +1583,7 @@ mod tests {
 
         assert_ne!(submitted, scheduled);
         assert_eq!(
-            GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("demo"), submitted),
+            GlobalRegionScheduler::cancel(&mut sched, &FoliaOwner::new("demo"), submitted),
             Ok(())
         );
         assert_eq!(handle.pending_len(), 0);
@@ -1579,14 +1603,14 @@ mod tests {
         let slot = Arc::clone(&b_slot);
         GlobalRegionScheduler::run(
             &mut host,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             Box::new(move |ctx| {
                 let target = slot.lock().ok().and_then(|slot| *slot);
                 if let Some(id) = target {
                     assert_eq!(
                         GlobalRegionScheduler::cancel(
                             ctx.global_scheduler_mut(),
-                            FoliaOwner::new("demo"),
+                            &FoliaOwner::new("demo"),
                             id
                         ),
                         Ok(())
@@ -1598,7 +1622,7 @@ mod tests {
         let hits = Arc::clone(&b_hits);
         let b_id = GlobalRegionScheduler::run_at_fixed_rate(
             &mut host,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             1,
             1,
             Box::new(move |_ctx, _handle| {
@@ -1624,13 +1648,13 @@ mod tests {
         for _ in 0..64 {
             let id = GlobalRegionScheduler::run_at_fixed_rate(
                 &mut sched,
-                FoliaOwner::new("demo"),
+                &FoliaOwner::new("demo"),
                 1,
                 1,
                 Box::new(|_ctx, _handle| {}),
             )?;
             assert_eq!(
-                GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("demo"), id),
+                GlobalRegionScheduler::cancel(&mut sched, &FoliaOwner::new("demo"), id),
                 Ok(())
             );
             assert_eq!(sched.task_state(id), None);
@@ -1638,12 +1662,12 @@ mod tests {
         for _ in 0..64 {
             let id = AsyncScheduler::run_delayed(
                 &mut sched,
-                FoliaOwner::new("demo"),
+                &FoliaOwner::new("demo"),
                 Duration::from_millis(1),
                 Box::new(|_handle: &FoliaSchedulerHandle| {}),
             )?;
             assert_eq!(
-                AsyncScheduler::cancel(&mut sched, FoliaOwner::new("demo"), id),
+                AsyncScheduler::cancel(&mut sched, &FoliaOwner::new("demo"), id),
                 Ok(())
             );
             assert_eq!(sched.task_state(id), None);
@@ -1655,29 +1679,29 @@ mod tests {
     fn pending_task_cap_is_enforced_per_plugin() -> SdkResult<()> {
         let mut sched = TestFoliaScheduler::new();
         for _ in 0..MAX_PENDING_TASKS {
-            GlobalRegionScheduler::run(&mut sched, FoliaOwner::new("hog"), Box::new(|_ctx| {}))?;
+            GlobalRegionScheduler::run(&mut sched, &FoliaOwner::new("hog"), Box::new(|_ctx| {}))?;
         }
         assert!(matches!(
-            GlobalRegionScheduler::run(&mut sched, FoliaOwner::new("hog"), Box::new(|_ctx| {})),
-            Err(SdkError::PluginError(_))
+            GlobalRegionScheduler::run(&mut sched, &FoliaOwner::new("hog"), Box::new(|_ctx| {})),
+            Err(SdkError::Schedule(ScheduleError::QueueFull { .. }))
         ));
-        GlobalRegionScheduler::run(&mut sched, FoliaOwner::new("other"), Box::new(|_ctx| {}))?;
+        GlobalRegionScheduler::run(&mut sched, &FoliaOwner::new("other"), Box::new(|_ctx| {}))?;
 
         let mut async_sched = TestFoliaScheduler::new();
         for _ in 0..MAX_PENDING_TASKS {
             AsyncScheduler::run_now(
                 &mut async_sched,
-                FoliaOwner::new("hog"),
+                &FoliaOwner::new("hog"),
                 Box::new(|_handle| {}),
             )?;
         }
         assert!(matches!(
             AsyncScheduler::run_now(
                 &mut async_sched,
-                FoliaOwner::new("hog"),
+                &FoliaOwner::new("hog"),
                 Box::new(|_handle| {})
             ),
-            Err(SdkError::PluginError(_))
+            Err(SdkError::Schedule(ScheduleError::QueueFull { .. }))
         ));
         Ok(())
     }
@@ -1690,7 +1714,7 @@ mod tests {
         for _ in 0..MAX_PENDING_TASKS {
             EntityScheduler::run_delayed(
                 &mut sched,
-                FoliaOwner::new("hog"),
+                &FoliaOwner::new("hog"),
                 entity,
                 1,
                 Box::new(|_ctx| {}),
@@ -1700,13 +1724,13 @@ mod tests {
         assert!(matches!(
             EntityScheduler::run_delayed(
                 &mut sched,
-                FoliaOwner::new("hog"),
+                &FoliaOwner::new("hog"),
                 entity,
                 1,
                 Box::new(|_ctx| {}),
                 Some(Box::new(|_ctx| {}))
             ),
-            Err(SdkError::PluginError(_))
+            Err(SdkError::Schedule(ScheduleError::QueueFull { .. }))
         ));
 
         let mut host = LiveServerHost::new();
@@ -1715,7 +1739,7 @@ mod tests {
         panicked.retire_entity(retired);
         EntityScheduler::run_delayed(
             &mut panicked,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             retired,
             1,
             Box::new(|_ctx| {}),
@@ -1725,7 +1749,7 @@ mod tests {
         let counted = Arc::clone(&hits);
         EntityScheduler::run_delayed(
             &mut panicked,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             retired,
             1,
             Box::new(|_ctx| {}),
@@ -1750,7 +1774,7 @@ mod tests {
         let demo = Arc::clone(&owned);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("demo"),
+            &FoliaOwner::new("demo"),
             Box::new(move |_handle| {
                 demo.fetch_add(1, Ordering::SeqCst);
             }),
@@ -1758,12 +1782,12 @@ mod tests {
         let other = Arc::clone(&sibling);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("sibling"),
+            &FoliaOwner::new("sibling"),
             Box::new(move |_handle| {
                 other.fetch_add(1, Ordering::SeqCst);
             }),
         )?;
-        GlobalRegionScheduler::run(&mut sched, FoliaOwner::new("demo"), Box::new(|_ctx| {}))?;
+        GlobalRegionScheduler::run(&mut sched, &FoliaOwner::new("demo"), Box::new(|_ctx| {}))?;
         sched
             .folia_handle()
             .owned_by("demo")
@@ -1788,7 +1812,7 @@ mod tests {
         }
         assert!(matches!(
             hog.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {})),
-            Err(SdkError::PluginError(_))
+            Err(SdkError::Schedule(ScheduleError::QueueFull { .. }))
         ));
         handle
             .owned_by("other")
@@ -1801,14 +1825,14 @@ mod tests {
     fn cancel_requires_the_owning_token() -> SdkResult<()> {
         let mut sched = TestFoliaScheduler::new();
         let id =
-            GlobalRegionScheduler::run(&mut sched, FoliaOwner::new("owner"), Box::new(|_ctx| {}))?;
+            GlobalRegionScheduler::run(&mut sched, &FoliaOwner::new("owner"), Box::new(|_ctx| {}))?;
         assert_eq!(
-            GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("thief"), id),
+            GlobalRegionScheduler::cancel(&mut sched, &FoliaOwner::new("thief"), id),
             Err(SdkError::TaskNotFound(id.0))
         );
         assert!(sched.task_state(id).is_some());
         assert_eq!(
-            GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("owner"), id),
+            GlobalRegionScheduler::cancel(&mut sched, &FoliaOwner::new("owner"), id),
             Ok(())
         );
         Ok(())
@@ -1827,15 +1851,15 @@ mod tests {
         let wrong = Arc::clone(&wrong_error);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("burst"),
+            &FoliaOwner::new("burst"),
             Box::new(move |handle| {
                 for _ in 0..ATTEMPTS {
                     match handle.submit(FoliaTaskTarget::Global, Box::new(|_ctx| {})) {
                         Ok(_) => {
                             ok.fetch_add(1, Ordering::SeqCst);
                         }
-                        Err(SdkError::PluginError(message)) => {
-                            if !message.contains("plugin 'burst'") {
+                        Err(SdkError::Schedule(ScheduleError::QueueFull { pending, cap })) => {
+                            if pending != MAX_PENDING_TASKS || cap != MAX_PENDING_TASKS {
                                 wrong.store(true, Ordering::SeqCst);
                             }
                             no.fetch_add(1, Ordering::SeqCst);
@@ -1876,7 +1900,7 @@ mod tests {
         let a = Arc::clone(&alpha);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("alpha"),
+            &FoliaOwner::new("alpha"),
             Box::new(move |handle| {
                 for _ in 0..(MAX_PENDING_TASKS * 2) {
                     if handle
@@ -1891,7 +1915,7 @@ mod tests {
         let b = Arc::clone(&beta);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("beta"),
+            &FoliaOwner::new("beta"),
             Box::new(move |handle| {
                 for _ in 0..MAX_PENDING_TASKS {
                     if handle
@@ -1921,7 +1945,7 @@ mod tests {
         let sink = Arc::clone(&submitted);
         AsyncScheduler::run_now(
             &mut sched,
-            FoliaOwner::new("victim"),
+            &FoliaOwner::new("victim"),
             Box::new(move |handle| {
                 for _ in 0..3 {
                     let id = handle
@@ -1939,14 +1963,14 @@ mod tests {
         assert_eq!(ids.len(), 3);
         for id in &ids {
             assert_eq!(
-                GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("thief"), *id),
+                GlobalRegionScheduler::cancel(&mut sched, &FoliaOwner::new("thief"), *id),
                 Err(SdkError::TaskNotFound(id.0))
             );
         }
         assert_eq!(sched.folia_handle().pending_len(), 3);
 
         assert_eq!(
-            GlobalRegionScheduler::cancel(&mut sched, FoliaOwner::new("victim"), ids[0]),
+            GlobalRegionScheduler::cancel(&mut sched, &FoliaOwner::new("victim"), ids[0]),
             Ok(())
         );
         assert_eq!(sched.folia_handle().pending_len(), 2);
@@ -1963,7 +1987,7 @@ mod tests {
         let f = Arc::clone(&failed);
         AsyncScheduler::run_at_fixed_rate(
             &mut sched,
-            FoliaOwner::new("repeat"),
+            &FoliaOwner::new("repeat"),
             Duration::from_millis(1),
             Duration::from_millis(1),
             Box::new(

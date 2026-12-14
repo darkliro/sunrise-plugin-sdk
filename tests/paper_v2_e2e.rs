@@ -324,7 +324,7 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
     let g = Arc::clone(&global_ran);
     GlobalRegionScheduler::run(
         host.folia_mut(),
-        owner,
+        &owner,
         Box::new(move |_ctx| {
             g.fetch_add(1, Ordering::SeqCst);
         }),
@@ -333,7 +333,7 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
     let r = Arc::clone(&region_ran);
     RegionScheduler::run_delayed(
         host.folia_mut(),
-        owner,
+        &owner,
         WorldId::new("world")?,
         ChunkPos::new(0, 0),
         3,
@@ -346,7 +346,7 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
     let e_ret = Arc::clone(&entity_retired);
     EntityScheduler::run_delayed(
         host.folia_mut(),
-        owner,
+        &owner,
         EntityId(42),
         5,
         Box::new(move |_ctx| {
@@ -360,7 +360,7 @@ fn folia_scheduler_global_region_entity_retired_and_async() -> SdkResult<()> {
     let a = Arc::clone(&async_ran);
     AsyncScheduler::run_delayed(
         host.folia_mut(),
-        owner,
+        &owner,
         Duration::from_millis(50),
         Box::new(move |_scheduler| {
             a.fetch_add(1, Ordering::SeqCst);

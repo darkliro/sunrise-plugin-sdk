@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
 use crate::capabilities::BatchHost;
+use crate::chunk_world::ChunkWorldHost;
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::{ConfigStore, MemoryConfigStore};
+use crate::display::DisplayHost;
 use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
 use crate::event::EventBus;
@@ -17,7 +19,9 @@ use crate::folia::{
     RegionScheduler,
 };
 use crate::identity::{PlayerId, PlayerRef, WorldId};
+use crate::inventory_tx::InventoryTxHost;
 use crate::lifecycle::{PluginLogger, RecordingLogger};
+use crate::network::NetworkHost;
 use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
 use crate::plugin::{ServiceOwner, ServiceRegistry};
@@ -26,11 +30,24 @@ use crate::scheduler::{
     Scheduler, SchedulerOwner, TaskHandle, TaskId, TaskSchedule, TestScheduler,
 };
 use crate::scoreboard::Scoreboard;
-use crate::world::{ContainerWorld, MockWorld, World};
+use crate::spatial::ChunkPos;
+use crate::world::{ContainerWorld, MockWorld, World, WorldUuid};
 
 pub const MAX_DISPATCH_DEPTH: usize = 16;
 
 pub const DEFAULT_WORLD_ID: &str = "overworld";
+
+/// Phase of the host tick currently executing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum TickPhase {
+    #[default]
+    Idle,
+    PreTick,
+    Tick,
+    PostTick,
+}
 
 /// Owner tag for host-registered commands and services. Deliberately crate-private: hosts mint it
 /// through [`CommandHost`], so no caller outside this crate can forge a host owner.
@@ -42,11 +59,11 @@ pub(crate) const HOST_OWNER: &str = "sunrise.host";
 pub trait DynScheduler {
     fn schedule_without_server(
         &mut self,
-        owner: SchedulerOwner<'_>,
+        owner: &SchedulerOwner,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
-    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: &SchedulerOwner, id: TaskId) -> SdkResult<()>;
     fn is_scheduled(&self, id: TaskId) -> bool;
     fn current_tick(&self) -> u64;
 }
@@ -54,14 +71,14 @@ pub trait DynScheduler {
 impl<S: Scheduler> DynScheduler for S {
     fn schedule_without_server(
         &mut self,
-        owner: SchedulerOwner<'_>,
+        owner: &SchedulerOwner,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
         Scheduler::schedule_without_server(self, owner, schedule, callback)
     }
 
-    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &SchedulerOwner, id: TaskId) -> SdkResult<()> {
         Scheduler::cancel(self, owner, id)
     }
 
@@ -241,31 +258,41 @@ pub trait ServerContext {
     /// fn dispatch_depth(&self) -> usize { unimplemented!() }
     /// fn enter_dispatch(&mut self) -> SdkResult<()> { unimplemented!() }
     /// fn exit_dispatch(&mut self) { unimplemented!() }
+    /// fn chunk_world_host(&mut self) -> Option<&mut dyn ChunkWorldHost> { None }
+    /// fn display_host(&mut self) -> Option<&mut dyn DisplayHost> { None }
+    /// fn inventory_tx_host(&mut self) -> Option<&mut dyn InventoryTxHost> { None }
+    /// fn network_host(&mut self) -> Option<&mut dyn NetworkHost> { None }
+    /// fn player_by_entity(&self, _id: EntityId) -> Option<PlayerId> { None }
+    /// fn is_primary_thread(&self) -> bool { false }
+    /// fn tick_phase(&self) -> TickPhase { TickPhase::Idle }
     ///     // `batch_host` is deliberately absent: a required accessor has no default, so this
     ///     // host cannot compile. A default `-> None` would make it compile and fail this test.
     /// }
     /// ```
     fn batch_host(&mut self) -> Option<&mut dyn BatchHost>;
 
+    /// Required chunk/world capability accessor; no default body, so every host answers.
+    fn chunk_world_host(&mut self) -> Option<&mut dyn ChunkWorldHost>;
+
+    /// Required display capability accessor; no default body, so every host answers.
+    fn display_host(&mut self) -> Option<&mut dyn DisplayHost>;
+
+    /// Required inventory-transaction capability accessor; no default body.
+    fn inventory_tx_host(&mut self) -> Option<&mut dyn InventoryTxHost>;
+
+    /// Required network capability accessor; no default body.
+    fn network_host(&mut self) -> Option<&mut dyn NetworkHost>;
+
+    /// Resolves a runtime entity id to a player id in O(1) when it is a player entity.
+    fn player_by_entity(&self, id: EntityId) -> Option<PlayerId>;
+
+    /// True when the caller is running on the host's primary server thread.
+    fn is_primary_thread(&self) -> bool;
+
+    /// The tick phase the host is currently executing.
+    fn tick_phase(&self) -> TickPhase;
+
     fn world_ids(&self) -> Vec<WorldId>;
-    /// Loads an empty world; hosts without a world map return `SdkError::Unsupported`.
-    fn create_world(&mut self, world_id: &WorldId) -> SdkResult<()> {
-        Err(SdkError::Unsupported(format!(
-            "create_world is not supported by this host: {world_id}"
-        )))
-    }
-    /// Detaches a loaded world without deleting it; hosts without a world map return `SdkError::Unsupported`.
-    fn unload_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
-        Err(SdkError::Unsupported(format!(
-            "unload_world is not supported by this host: {world_id}"
-        )))
-    }
-    /// Deletes a world and its contents; hosts without a world map return `SdkError::Unsupported`.
-    fn delete_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
-        Err(SdkError::Unsupported(format!(
-            "delete_world is not supported by this host: {world_id}"
-        )))
-    }
     /// Online players, id and name only. `MockServer` returns them ordered by [`PlayerId`];
     /// live adapters may return join order.
     fn online_players(&self) -> Vec<PlayerRef>;
@@ -431,6 +458,9 @@ pub trait CommandHost: ServerContext {
 pub trait PluginHost: ServerContext + CommandHost + FoliaHost {
     /// Drops every task registered under `name`, returning how many were removed.
     fn cancel_plugin_tasks(&mut self, name: &str) -> usize;
+
+    /// Revokes every owner generation minted for `name`; tokens from before this call are stale.
+    fn revoke_plugin_generations(&mut self, name: &str);
 }
 
 /// The mutex lets `MockServer` stay `Sync` even though ticking a task needs `&mut` on the
@@ -455,14 +485,14 @@ impl SharedTestScheduler {
 impl DynScheduler for SharedTestScheduler {
     fn schedule_without_server(
         &mut self,
-        owner: SchedulerOwner<'_>,
+        owner: &SchedulerOwner,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
         Scheduler::schedule_without_server(&mut *self.lock(), owner, schedule, callback)
     }
 
-    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &SchedulerOwner, id: TaskId) -> SdkResult<()> {
         Scheduler::cancel(&mut *self.lock(), owner, id)
     }
 
@@ -693,6 +723,29 @@ impl MockServer {
 
     pub fn mock_world(&self, id: &WorldId) -> Option<&MockWorld> {
         self.worlds.get(id)
+    }
+
+    pub(crate) fn player_by_entity(&self, id: EntityId) -> Option<PlayerId> {
+        self.worlds
+            .values()
+            .find_map(|world| world.player_by_entity(id))
+    }
+
+    pub(crate) fn set_chunk_loaded(&mut self, id: &WorldId, chunk: ChunkPos, loaded: bool) {
+        if let Some(world) = self.worlds.get_mut(id) {
+            if loaded {
+                world.load_chunk(chunk);
+            } else {
+                world.unload_chunk(chunk);
+            }
+        }
+    }
+
+    pub(crate) fn world_by_uuid(&self, uuid: WorldUuid) -> Option<WorldId> {
+        self.worlds
+            .iter()
+            .find(|(_, world)| world.uuid() == uuid)
+            .map(|(id, _)| id.clone())
     }
 
     pub fn mock_player(&self, id: PlayerId) -> Option<&MockPlayer> {

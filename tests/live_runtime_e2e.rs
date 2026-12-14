@@ -88,7 +88,7 @@ impl Plugin for CorePlugin {
         let ticks = Arc::clone(&self.ticks);
         let owner = ctx.folia_owner();
         let id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            owner,
+            &owner,
             1,
             2,
             Box::new(move |_ctx, _handle| {
@@ -167,7 +167,7 @@ impl Plugin for ShopPlugin {
         let ticks = Arc::clone(&self.ticks);
         let owner = ctx.folia_owner();
         ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            owner,
+            &owner,
             1,
             1,
             Box::new(move |_ctx, _handle| {
@@ -215,7 +215,7 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
     let shop_events = Arc::new(AtomicUsize::new(0));
 
     let core_plugin = CorePlugin {
-        meta: PluginMeta::new("core", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+        meta: PluginMeta::new("core", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
         log: Arc::clone(&log),
         config: Arc::clone(&config),
         ticks: Arc::clone(&core_ticks),
@@ -223,13 +223,13 @@ fn multi_plugin_live_runtime_lifecycle_end_to_end() -> SdkResult<()> {
     };
 
     let analytics_plugin = AnalyticsPlugin {
-        meta: PluginMeta::new("analytics", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
+        meta: PluginMeta::new("analytics", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
         depends: vec!["core".to_string()],
         log: Arc::clone(&log),
         events_seen: Arc::clone(&analytics_events),
     };
 
-    let mut shop_meta = PluginMeta::new("shop", "1.0.0").with_api_version(ApiVersion::new(6, 0));
+    let mut shop_meta = PluginMeta::new("shop", "1.0.0").with_api_version(ApiVersion::new(7, 0));
     shop_meta.soft_depends = vec!["analytics".to_string(), "missing-optional".to_string()];
     let shop_plugin = ShopPlugin {
         meta: shop_meta,

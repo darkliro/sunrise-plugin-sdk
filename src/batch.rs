@@ -30,17 +30,20 @@
 //! silently keeping data the caller asked to replace. The live fork host implements replacement.
 //! A batch writes block states only: not a transaction across containers, inventories, or economy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
-use crate::capabilities::{BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport};
+use crate::capabilities::{
+    BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport,
+};
 use crate::error::{SdkError, SdkResult};
 use crate::event::{BatchDiff, BatchEvent, dispatch_batch};
 use crate::identity::WorldId;
 use crate::live_host::LiveServerHost;
+use crate::plugin::owner_generation_ceiling;
 use crate::server::ServerContext;
 use crate::spatial::{BlockPos, ChunkPos};
 use crate::world::{BlockState, World};
@@ -212,6 +215,15 @@ struct Capture {
 struct EngineState {
     leases: Vec<Weak<Lease>>,
     poisoned: bool,
+    revoked_before: BTreeMap<String, u64>,
+}
+
+impl EngineState {
+    fn owner_revoked(&self, owner: &BatchOwner) -> bool {
+        self.revoked_before
+            .get(owner.plugin())
+            .is_some_and(|cutoff| owner.generation() <= *cutoff)
+    }
 }
 
 /// The lease registry and the five flush phases, shared by every reference host instance.
@@ -240,11 +252,16 @@ impl BatchEngine {
         region: BatchRegion,
         options: BatchOptions,
     ) -> SdkResult<Box<dyn BatchHandle>> {
-        let poisoned = self.lock().poisoned;
-        if poisoned {
+        if self.lock().poisoned {
             return Err(SdkError::Unsupported(
                 "this host's last batch could not be rolled back; batches are refused".to_owned(),
             ));
+        }
+        if self.lock().owner_revoked(owner) {
+            return Err(SdkError::PluginError(format!(
+                "owner token of '{}' was revoked",
+                owner.plugin_name()
+            )));
         }
         validate_region(&region)?;
         {
@@ -312,6 +329,12 @@ impl BatchEngine {
                 "this host's last batch could not be rolled back; batches are refused".to_owned(),
             ));
         }
+        if self.lock().owner_revoked(owner) {
+            return Err(SdkError::PluginError(format!(
+                "owner token of '{}' was revoked",
+                owner.plugin_name()
+            )));
+        }
         // Reentrancy first: the landed seam consumes the handle either way, so the staging is
         // released with this refusal. A caller that cannot lose it checks `dispatch_depth` first.
         let depth = ctx.dispatch_depth();
@@ -323,7 +346,8 @@ impl BatchEngine {
 
         // Identify the host's own handle by the address of the region it recorded at open. A
         // plugin can implement `BatchHandle`, but it cannot produce a reference into a live lease.
-        let recorded = match catch_unwind(AssertUnwindSafe(|| batch.region() as *const BatchRegion)) {
+        let recorded = match catch_unwind(AssertUnwindSafe(|| batch.region() as *const BatchRegion))
+        {
             Ok(recorded) => recorded,
             Err(_) => {
                 // Foreign plugin code: disposing of its staging calls `take_blocks`, which is plugin
@@ -513,7 +537,9 @@ impl BatchEngine {
                 ));
             }
             return Err(install_error.unwrap_or_else(|| {
-                SdkError::PluginError("batch install panicked; every installed write was rolled back".to_owned())
+                SdkError::PluginError(
+                    "batch install panicked; every installed write was rolled back".to_owned(),
+                )
             }));
         }
 
@@ -527,14 +553,20 @@ impl BatchEngine {
     }
 
     pub(crate) fn revoke(&self, owner: &BatchOwner) -> usize {
+        self.revoke_by_plugin(owner.plugin_name())
+    }
+
+    pub(crate) fn revoke_by_plugin(&self, plugin: &str) -> usize {
         let mut revoked = 0;
         let mut state = self.lock();
+        state
+            .revoked_before
+            .insert(plugin.to_owned(), owner_generation_ceiling());
         state.leases.retain(|weak| {
             let Some(lease) = weak.upgrade() else {
                 return false;
             };
-            if lease.owner.as_ref() == owner.plugin_name() && !lease.revoked.swap(true, Ordering::SeqCst)
-            {
+            if lease.owner.as_ref() == plugin && !lease.revoked.swap(true, Ordering::SeqCst) {
                 revoked += 1;
             }
             true
@@ -552,13 +584,9 @@ fn validate_region(region: &BatchRegion) -> SdkResult<()> {
     let bounds = region.bounds();
     let (min, max) = (bounds.min(), bounds.max());
     let mut spans = [0i64; 3];
-    for (index, (low, high)) in [
-        (min.x, max.x),
-        (min.y, max.y),
-        (min.z, max.z),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, (low, high)) in [(min.x, max.x), (min.y, max.y), (min.z, max.z)]
+        .into_iter()
+        .enumerate()
     {
         let span = i64::from(high) - i64::from(low) + 1;
         if span <= 0 || span >= MAX_REGION_AXIS_SPAN {
@@ -676,16 +704,32 @@ impl ServerContext for ReferenceBatchHost {
         self.host.world_ids()
     }
 
-    fn create_world(&mut self, world_id: &WorldId) -> SdkResult<()> {
-        self.host.create_world(world_id)
+    fn chunk_world_host(&mut self) -> Option<&mut dyn crate::chunk_world::ChunkWorldHost> {
+        self.host.chunk_world_host()
     }
 
-    fn unload_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
-        self.host.unload_world(world_id)
+    fn display_host(&mut self) -> Option<&mut dyn crate::display::DisplayHost> {
+        self.host.display_host()
     }
 
-    fn delete_world(&mut self, world_id: &WorldId) -> SdkResult<bool> {
-        self.host.delete_world(world_id)
+    fn inventory_tx_host(&mut self) -> Option<&mut dyn crate::inventory_tx::InventoryTxHost> {
+        self.host.inventory_tx_host()
+    }
+
+    fn network_host(&mut self) -> Option<&mut dyn crate::network::NetworkHost> {
+        self.host.network_host()
+    }
+
+    fn player_by_entity(&self, id: crate::entity::EntityId) -> Option<crate::identity::PlayerId> {
+        self.host.player_by_entity(id)
+    }
+
+    fn is_primary_thread(&self) -> bool {
+        self.host.is_primary_thread()
+    }
+
+    fn tick_phase(&self) -> crate::server::TickPhase {
+        self.host.tick_phase()
     }
 
     fn online_players(&self) -> Vec<crate::identity::PlayerRef> {
@@ -866,6 +910,10 @@ impl BatchHost for ReferenceBatchHost {
 
     fn revoke_batches(&mut self, owner: &BatchOwner) -> usize {
         self.engine.revoke(owner)
+    }
+
+    fn revoke_plugin_batches(&mut self, plugin: &str) -> usize {
+        self.engine.revoke_by_plugin(plugin)
     }
 }
 
@@ -1049,11 +1097,7 @@ mod tests {
             self.inner.set_world_border(border)
         }
 
-        fn spawn_entity(
-            &mut self,
-            kind: NamespacedKey,
-            location: Location,
-        ) -> SdkResult<EntityId> {
+        fn spawn_entity(&mut self, kind: NamespacedKey, location: Location) -> SdkResult<EntityId> {
             <MockWorld as World>::spawn_entity(self.inner, kind, location)
         }
 
@@ -1108,8 +1152,7 @@ mod tests {
             direction: Vec3,
             max_distance: f64,
         ) -> Option<crate::world::RayTraceHit> {
-            self.inner
-                .ray_trace_blocks(start, direction, max_distance)
+            self.inner.ray_trace_blocks(start, direction, max_distance)
         }
 
         fn with_block_entity(
@@ -1278,7 +1321,10 @@ mod tests {
             panic_on_take: false,
         };
         let result = host.flush_batch(&owner("worldedit"), Box::new(forged));
-        assert!(result.is_err(), "a handle the host did not mint must be refused");
+        assert!(
+            result.is_err(),
+            "a handle the host did not mint must be refused"
+        );
         let after = digest(&host, &touched);
         assert_eq!(before, after);
     }
@@ -1304,7 +1350,10 @@ mod tests {
         });
         lease.lock().states = vec![stone()];
         let result = host.flush_batch(&owner("worldedit"), batch);
-        assert!(result.is_err(), "an out-of-region staged write must be refused");
+        assert!(
+            result.is_err(),
+            "an out-of-region staged write must be refused"
+        );
         assert_eq!(
             read(&host, BlockPos::new(9, 64, 9)),
             BlockState::air(),
@@ -1328,7 +1377,10 @@ mod tests {
             region((8, 64, 8), (20, 64, 20)),
             BatchOptions::default(),
         );
-        assert!(matches!(second, Err(SdkError::InvalidArgument(_))), "overlap is refused, not ordered");
+        assert!(
+            matches!(second, Err(SdkError::InvalidArgument(_))),
+            "overlap is refused, not ordered"
+        );
         drop(first);
         let third = host.open_batch(
             &owner("fawe"),
@@ -1402,7 +1454,13 @@ mod tests {
             move |event, _server| {
                 let changes: Vec<_> = event
                     .iter()
-                    .map(|(pos, old, new)| (pos, old.material.key().to_string(), new.material.key().to_string()))
+                    .map(|(pos, old, new)| {
+                        (
+                            pos,
+                            old.material.key().to_string(),
+                            new.material.key().to_string(),
+                        )
+                    })
                     .collect();
                 record.lock().unwrap().push((
                     event.world().clone(),
@@ -1425,7 +1483,9 @@ mod tests {
         batch
             .set_block(BlockPos::new(0, 64, 0), dirt())
             .expect("stages");
-        let report = host.flush_batch(&owner("worldedit"), batch).expect("flushes");
+        let report = host
+            .flush_batch(&owner("worldedit"), batch)
+            .expect("flushes");
         assert_eq!(report.applied, 2);
 
         let seen = seen.lock().unwrap();
@@ -1438,8 +1498,16 @@ mod tests {
         assert_eq!(
             changes,
             &vec![
-                (BlockPos::new(0, 64, 0), "minecraft:air".to_owned(), "minecraft:dirt".to_owned()),
-                (BlockPos::new(2, 64, 0), "minecraft:air".to_owned(), "minecraft:stone".to_owned()),
+                (
+                    BlockPos::new(0, 64, 0),
+                    "minecraft:air".to_owned(),
+                    "minecraft:dirt".to_owned()
+                ),
+                (
+                    BlockPos::new(2, 64, 0),
+                    "minecraft:air".to_owned(),
+                    "minecraft:stone".to_owned()
+                ),
             ],
             "the diff is in ascending (y, z, x) order and holds no per-block clone"
         );
@@ -1466,7 +1534,9 @@ mod tests {
         let empty = host
             .open_batch(&owner("worldedit"), area.clone(), BatchOptions::default())
             .expect("opens");
-        let report = host.flush_batch(&owner("worldedit"), empty).expect("flushes");
+        let report = host
+            .flush_batch(&owner("worldedit"), empty)
+            .expect("flushes");
         assert_eq!(report.applied, 0);
         assert_eq!(report.unchanged, 0);
 
@@ -1511,7 +1581,11 @@ mod tests {
         }
         let refused = host.flush_batch(&owner("worldedit"), batch);
         assert!(matches!(refused, Err(SdkError::PluginError(_))));
-        assert_eq!(before, digest(&host, &area), "a vetoed batch writes nothing");
+        assert_eq!(
+            before,
+            digest(&host, &area),
+            "a vetoed batch writes nothing"
+        );
     }
 
     #[test]
@@ -1566,7 +1640,11 @@ mod tests {
         }
         let refused = host.flush_batch(&owner("worldedit"), batch);
         assert!(matches!(refused, Err(SdkError::PluginError(_))));
-        assert_eq!(before, digest(&host, &area), "one vetoed position aborts all four");
+        assert_eq!(
+            before,
+            digest(&host, &area),
+            "one vetoed position aborts all four"
+        );
         assert_eq!(
             *delivered.lock().unwrap(),
             vec![
@@ -1596,7 +1674,9 @@ mod tests {
         batch
             .set_block(BlockPos::new(0, 64, 0), stone())
             .expect("stages");
-        let report = host.flush_batch(&owner("worldedit"), batch).expect("flush proceeds");
+        let report = host
+            .flush_batch(&owner("worldedit"), batch)
+            .expect("flush proceeds");
         assert_eq!(report.applied, 1);
         let faults = host.event_bus().faults();
         assert_eq!(faults.len(), 1, "the discarded veto is reported");
@@ -1611,7 +1691,9 @@ mod tests {
             vec![BlockState::air(), stone()],
         ));
         let mut event = BatchEvent::new(world_id(), region((0, 0, 0), (0, 0, 0)), "a", diff);
-        event.veto(BlockPos::new(0, 64, 0)).expect("vetoes a changed position");
+        event
+            .veto(BlockPos::new(0, 64, 0))
+            .expect("vetoes a changed position");
         event.set_cancelled(false);
         assert!(event.is_cancelled(), "a veto is sticky");
         assert!(
@@ -1689,7 +1771,10 @@ mod tests {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             host.flush_batch(&owner("worldedit"), Box::new(forged))
         }));
-        assert!(outcome.is_ok(), "the host must contain a plugin panic in region()");
+        assert!(
+            outcome.is_ok(),
+            "the host must contain a plugin panic in region()"
+        );
         assert!(matches!(
             outcome.unwrap(),
             Err(SdkError::InvalidArgument(_))
@@ -1734,8 +1819,15 @@ mod tests {
             .expect("stages");
         let refused = host.flush_batch(&owner("worldedit"), batch);
         assert!(matches!(refused, Err(SdkError::PluginError(_))));
-        assert!(overlap_refused.load(Ordering::SeqCst), "overlapping open is refused");
-        assert_eq!(revoked.load(Ordering::SeqCst), 1, "revocation reaches the live lease");
+        assert!(
+            overlap_refused.load(Ordering::SeqCst),
+            "overlapping open is refused"
+        );
+        assert_eq!(
+            revoked.load(Ordering::SeqCst),
+            1,
+            "revocation reaches the live lease"
+        );
         assert_eq!(read(&host, BlockPos::new(1, 64, 0)), BlockState::air());
         assert!(
             host.open_batch(&owner("worldedit"), area, BatchOptions::default())
@@ -1759,7 +1851,10 @@ mod tests {
         let a = PackedPos::pack(&area, BlockPos::new(3, 7, 1));
         let b = PackedPos::pack(&area, BlockPos::new(1, 8, 9));
         assert!(a < b, "packing orders by y first, then z, then x");
-        assert_eq!(PackedPos::pack(&area, BlockPos::new(3, 7, 1)).unpack(&area), BlockPos::new(3, 7, 1));
+        assert_eq!(
+            PackedPos::pack(&area, BlockPos::new(3, 7, 1)).unpack(&area),
+            BlockPos::new(3, 7, 1)
+        );
     }
 
     #[test]
@@ -1781,19 +1876,31 @@ mod tests {
         assert_eq!(batch.len(), 256, "one entry per distinct position");
         let lease = live_lease(&host, 0);
         assert_eq!(lease.lock().states.len(), 2, "one clone per distinct state");
-        host.flush_batch(&owner("worldedit"), batch).expect("flushes");
-        assert_eq!(read(&host, BlockPos::new(0, 64, 0)), dirt(), "last write wins");
+        host.flush_batch(&owner("worldedit"), batch)
+            .expect("flushes");
+        assert_eq!(
+            read(&host, BlockPos::new(0, 64, 0)),
+            dirt(),
+            "last write wins"
+        );
 
         let (writes, slots, states) = {
             let lease = live_lease(&host, 0);
             let buffer = lease.lock();
-            (buffer.writes.capacity(), buffer.slots.capacity(), buffer.states.len())
+            (
+                buffer.writes.capacity(),
+                buffer.slots.capacity(),
+                buffer.states.len(),
+            )
         };
         let bytes_per_entry = (writes * std::mem::size_of::<StagedWrite>()
             + slots * std::mem::size_of::<(u64, u32)>())
             / 256;
         println!("batch-buffer: bytes_per_entry={bytes_per_entry} (index capacity included)");
-        assert!(bytes_per_entry <= 96, "the flat buffer stays well under 100 B/entry");
+        assert!(
+            bytes_per_entry <= 96,
+            "the flat buffer stays well under 100 B/entry"
+        );
         let _ = states;
     }
 
@@ -1808,8 +1915,7 @@ mod tests {
             world
                 .set_block(BlockPos::new(0, 64, 0), stone())
                 .expect("prefill");
-            world
-                .set_block_entity(BlockPos::new(2, 64, 0), PersistentDataContainer::new());
+            world.set_block_entity(BlockPos::new(2, 64, 0), PersistentDataContainer::new());
         });
         let batch = host
             .open_batch(&owner("worldedit"), area.clone(), BatchOptions::default())
@@ -1821,7 +1927,9 @@ mod tests {
         batch
             .set_block(BlockPos::new(1, 64, 0), dirt())
             .expect("stages");
-        let report = host.flush_batch(&owner("worldedit"), batch).expect("flushes");
+        let report = host
+            .flush_batch(&owner("worldedit"), batch)
+            .expect("flushes");
         assert_eq!(report.applied, 1);
         assert_eq!(report.unchanged, 1);
         assert_eq!(report.block_entities_replaced, 0);
@@ -1947,5 +2055,4 @@ mod tests {
         );
         assert!(matches!(outcome, Err(SdkError::InvalidArgument(_))));
     }
-
 }

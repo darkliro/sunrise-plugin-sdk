@@ -20,12 +20,12 @@ use sunrise_plugin_sdk::server::DynScheduler;
 
 #[test]
 fn prelude_exposes_legacy_and_6_0_surface() -> SdkResult<()> {
-    assert_eq!(CURRENT_API_VERSION, ApiVersion::new(6, 0));
+    assert_eq!(CURRENT_API_VERSION, ApiVersion::new(7, 0));
     assert_eq!(
         PluginMeta::new("smoke", "1.0.0")
-            .with_api_version(ApiVersion::new(6, 0))
+            .with_api_version(ApiVersion::new(7, 0))
             .api_version,
-        Some(ApiVersion::new(6, 0))
+        Some(ApiVersion::new(7, 0))
     );
 
     let mut sink = VecMessageSink::new();
@@ -126,7 +126,7 @@ fn prelude_exposes_legacy_and_6_0_surface() -> SdkResult<()> {
     let mut ctx = host.plugin_context("smoke");
     let owner = ctx.scheduler_owner();
     let scheduler_id = ctx.server().scheduler_mut().schedule_without_server(
-        owner,
+        &owner,
         TaskSchedule::Immediate,
         Box::new(|_handle| {}),
     )?;
@@ -143,17 +143,17 @@ fn prelude_exposes_legacy_and_6_0_surface() -> SdkResult<()> {
 #[allow(dead_code)]
 fn _scheduler_rename_compiles<S: Scheduler>(
     scheduler: &mut S,
-    owner: SchedulerOwner<'_>,
+    owner: SchedulerOwner,
 ) -> SdkResult<TaskId> {
-    scheduler.schedule_without_server(owner, TaskSchedule::Immediate, Box::new(|_| {}))
+    scheduler.schedule_without_server(&owner, TaskSchedule::Immediate, Box::new(|_| {}))
 }
 
 #[allow(dead_code)]
 fn _dyn_scheduler_rename_compiles(
     scheduler: &mut dyn DynScheduler,
-    owner: SchedulerOwner<'_>,
+    owner: SchedulerOwner,
 ) -> SdkResult<TaskId> {
-    scheduler.schedule_without_server(owner, TaskSchedule::Immediate, Box::new(|_| {}))
+    scheduler.schedule_without_server(&owner, TaskSchedule::Immediate, Box::new(|_| {}))
 }
 
 #[allow(dead_code)]

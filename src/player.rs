@@ -7,7 +7,7 @@ use crate::error::{SdkError, SdkResult};
 use crate::feedback::Title;
 use crate::identity::{InventoryId, PlayerId, PlayerRef};
 use crate::inventory::{Inventory, InventoryKind, InventoryView};
-use crate::item::MaterialId;
+use crate::item::{ItemStack, MaterialId};
 use crate::pdc::PersistentDataContainer;
 use crate::potion::{PotionEffect, PotionEffectType};
 use crate::spatial::{Location, Vec3};
@@ -203,6 +203,92 @@ pub trait Player {
     fn perform_command(&mut self, cmd: &str) -> SdkResult<bool>;
     fn send_action_bar(&mut self, msg: &Component);
     fn send_title(&mut self, title: &Title);
+
+    /// Selected hotbar slot (0..=8).
+    fn held_item_slot(&self) -> u8 {
+        0
+    }
+
+    fn set_held_item_slot(&mut self, slot: u8) -> SdkResult<()> {
+        if slot > 8 {
+            return Err(SdkError::InvalidArgument(format!(
+                "held item slot {slot} is outside 0..=8"
+            )));
+        }
+        Ok(())
+    }
+
+    fn main_hand(&self) -> Option<&ItemStack> {
+        self.inventory()
+            .get(usize::from(self.held_item_slot()))
+            .ok()
+            .flatten()
+    }
+
+    fn set_main_hand(&mut self, item: Option<ItemStack>) -> SdkResult<()> {
+        let slot = usize::from(self.held_item_slot());
+        self.inventory_mut().set(slot, item)
+    }
+
+    fn off_hand(&self) -> Option<&ItemStack> {
+        self.inventory().get(40).ok().flatten()
+    }
+
+    fn set_off_hand(&mut self, item: Option<ItemStack>) -> SdkResult<()> {
+        self.inventory_mut().set(40, item)
+    }
+
+    fn helmet(&self) -> Option<&ItemStack> {
+        self.inventory().get(39).ok().flatten()
+    }
+
+    fn set_helmet(&mut self, item: Option<ItemStack>) -> SdkResult<()> {
+        self.inventory_mut().set(39, item)
+    }
+
+    fn chestplate(&self) -> Option<&ItemStack> {
+        self.inventory().get(38).ok().flatten()
+    }
+
+    fn set_chestplate(&mut self, item: Option<ItemStack>) -> SdkResult<()> {
+        self.inventory_mut().set(38, item)
+    }
+
+    fn leggings(&self) -> Option<&ItemStack> {
+        self.inventory().get(37).ok().flatten()
+    }
+
+    fn set_leggings(&mut self, item: Option<ItemStack>) -> SdkResult<()> {
+        self.inventory_mut().set(37, item)
+    }
+
+    fn boots(&self) -> Option<&ItemStack> {
+        self.inventory().get(36).ok().flatten()
+    }
+
+    fn set_boots(&mut self, item: Option<ItemStack>) -> SdkResult<()> {
+        self.inventory_mut().set(36, item)
+    }
+
+    /// Armour slots in feet, legs, chest, head order.
+    fn armor_contents(&self) -> Vec<Option<ItemStack>> {
+        (36..=39)
+            .map(|slot| self.inventory().get(slot).ok().flatten().cloned())
+            .collect()
+    }
+
+    fn set_armor_contents(&mut self, contents: Vec<Option<ItemStack>>) -> SdkResult<()> {
+        if contents.len() != 4 {
+            return Err(SdkError::InvalidArgument(format!(
+                "armor contents must have 4 slots, got {}",
+                contents.len()
+            )));
+        }
+        for (offset, item) in contents.into_iter().enumerate() {
+            self.inventory_mut().set(36 + offset, item)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +311,7 @@ pub struct MockPlayer {
     flying: bool,
     fly_speed: f32,
     walk_speed: f32,
+    held_item_slot: u8,
     tab_list_header: Option<Component>,
     tab_list_footer: Option<Component>,
     player_list_name: Option<Component>,
@@ -291,6 +378,7 @@ impl MockPlayer {
             flying: false,
             fly_speed: 0.1,
             walk_speed: 0.2,
+            held_item_slot: 0,
             tab_list_header: None,
             tab_list_footer: None,
             player_list_name: None,
@@ -729,6 +817,20 @@ impl Player for MockPlayer {
 
     fn send_title(&mut self, title: &Title) {
         self.sent_titles.push(title.clone());
+    }
+
+    fn held_item_slot(&self) -> u8 {
+        self.held_item_slot
+    }
+
+    fn set_held_item_slot(&mut self, slot: u8) -> SdkResult<()> {
+        if slot > 8 {
+            return Err(SdkError::InvalidArgument(format!(
+                "held item slot {slot} is outside 0..=8"
+            )));
+        }
+        self.held_item_slot = slot;
+        Ok(())
     }
 }
 

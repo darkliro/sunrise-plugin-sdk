@@ -2,8 +2,79 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{SdkError, SdkResult};
+
+static NEXT_OWNER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Mints a fresh host-wide plugin owner generation.
+pub(crate) fn next_owner_generation() -> u64 {
+    NEXT_OWNER_GENERATION.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Monotonic ceiling of every generation issued so far; a host records this as the cutoff when it
+/// revokes a plugin, so every existing token is stale and every later mint is fresh.
+pub fn owner_generation_ceiling() -> u64 {
+    NEXT_OWNER_GENERATION
+        .load(Ordering::SeqCst)
+        .saturating_sub(1)
+}
+
+#[derive(Debug)]
+pub(crate) struct OwnerInner {
+    pub(crate) plugin: Arc<str>,
+    pub(crate) generation: u64,
+}
+
+impl OwnerInner {
+    pub(crate) fn new(plugin: &str, generation: u64) -> Arc<Self> {
+        Arc::new(Self {
+            plugin: Arc::from(plugin),
+            generation,
+        })
+    }
+}
+
+macro_rules! define_owned_owner {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug)]
+        pub struct $name {
+            inner: std::sync::Arc<$crate::plugin::OwnerInner>,
+        }
+
+        impl $name {
+            #[allow(dead_code)]
+            pub(crate) fn new(plugin: &str) -> Self {
+                Self::with_generation(plugin, $crate::plugin::next_owner_generation())
+            }
+
+            pub(crate) fn with_generation(plugin: &str, generation: u64) -> Self {
+                Self {
+                    inner: $crate::plugin::OwnerInner::new(plugin, generation),
+                }
+            }
+
+            /// Name of the plugin this token was minted for.
+            pub fn plugin_name(&self) -> &str {
+                &self.inner.plugin
+            }
+
+            /// Generation this token was minted in; hosts reject tokens at or below a revoke cutoff.
+            pub fn generation(&self) -> u64 {
+                self.inner.generation
+            }
+
+            #[allow(dead_code)]
+            pub(crate) fn plugin(&self) -> &str {
+                &self.inner.plugin
+            }
+        }
+    };
+}
+
+pub(crate) use define_owned_owner;
 
 /// Declared host-scheduling metadata queried via `PluginManager::threading_mode`; the in-memory `TestFoliaScheduler` stays single-threaded and never spawns OS threads, a host decides whether to honour it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,7 +104,7 @@ pub struct ApiVersion {
 /// plugin that wants to load on a 6.0 host must re-declare `ApiVersion::new(6, 0)` in its
 /// `PluginMeta`; because the major changes, the mismatch surfaces at enable time with an
 /// actionable error instead of adapting silently.
-pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 6, minor: 0 };
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 7, minor: 0 };
 
 impl ApiVersion {
     pub const fn new(major: u16, minor: u16) -> Self {
@@ -277,19 +348,14 @@ mod tests {
     #[test]
     fn api_version_compatibility_matrix() {
         let host = CURRENT_API_VERSION;
-        assert_eq!(host, ApiVersion::new(6, 0));
-        assert!(ApiVersion::new(6, 0).is_compatible_with(host));
-        // A 6.0 host rejects the whole 5.x line: the 6.0 cut is a flag day, so there is no
-        // rolling upgrade and no minor of 5.x is accepted.
-        assert!(!ApiVersion::new(5, 0).is_compatible_with(host));
-        assert!(!ApiVersion::new(5, 1).is_compatible_with(host));
-        assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
-        assert!(!ApiVersion::new(4, 1).is_compatible_with(host));
-        assert!(!ApiVersion::new(4, 2).is_compatible_with(host));
+        assert_eq!(host, ApiVersion::new(7, 0));
+        assert!(ApiVersion::new(7, 0).is_compatible_with(host));
+        assert!(!ApiVersion::new(6, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(6, 1).is_compatible_with(host));
-        // The 4.0/5.0 breaks are not survivable, so older majors are rejected rather than adapted.
+        assert!(!ApiVersion::new(5, 0).is_compatible_with(host));
+        assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
+        assert!(!ApiVersion::new(7, 1).is_compatible_with(host));
         assert!(!ApiVersion::new(3, 8).is_compatible_with(host));
-        assert!(!ApiVersion::new(3, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(2, 4).is_compatible_with(host));
     }
 

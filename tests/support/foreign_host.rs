@@ -127,6 +127,38 @@ impl ServerContext for ForeignHost {
         None
     }
 
+    fn chunk_world_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::chunk_world::ChunkWorldHost> {
+        None
+    }
+
+    fn display_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::display::DisplayHost> {
+        None
+    }
+
+    fn inventory_tx_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::inventory_tx::InventoryTxHost> {
+        None
+    }
+
+    fn network_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::network::NetworkHost> {
+        None
+    }
+
+    fn player_by_entity(&self, _id: EntityId) -> Option<PlayerId> {
+        None
+    }
+
+    fn is_primary_thread(&self) -> bool {
+        true
+    }
+
+    fn tick_phase(&self) -> sunrise_plugin_sdk::server::TickPhase {
+        sunrise_plugin_sdk::server::TickPhase::Idle
+    }
+
     fn world_ids(&self) -> Vec<WorldId> {
         Vec::new()
     }
@@ -302,16 +334,21 @@ impl PluginHost for ForeignHost {
     fn cancel_plugin_tasks(&mut self, name: &str) -> usize {
         self.scheduler.cancel_plugin_tasks(name)
     }
+
+    fn revoke_plugin_generations(&mut self, name: &str) {
+        let _ = self.scheduler.cancel_plugin_tasks(name);
+        let _ = self.folia.cancel_all_for_plugin(name);
+    }
 }
 
 impl GlobalRegionScheduler for ForeignHost {
-    fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId> {
+    fn run(&mut self, owner: &FoliaOwner, task: OnceTask) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as GlobalRegionScheduler>::run(&mut self.folia, owner, task)
     }
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         task: OnceTask,
     ) -> SdkResult<FoliaTaskId> {
@@ -325,7 +362,7 @@ impl GlobalRegionScheduler for ForeignHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: u64,
         period: u64,
         task: RepeatingTask,
@@ -339,7 +376,7 @@ impl GlobalRegionScheduler for ForeignHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as GlobalRegionScheduler>::cancel(&mut self.folia, owner, id)
     }
 }
@@ -347,7 +384,7 @@ impl GlobalRegionScheduler for ForeignHost {
 impl RegionScheduler for ForeignHost {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         task: OnceTask,
@@ -357,7 +394,7 @@ impl RegionScheduler for ForeignHost {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -375,7 +412,7 @@ impl RegionScheduler for ForeignHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         world: WorldId,
         chunk: ChunkPos,
         delay: u64,
@@ -393,7 +430,7 @@ impl RegionScheduler for ForeignHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as RegionScheduler>::cancel(&mut self.folia, owner, id)
     }
 }
@@ -401,7 +438,7 @@ impl RegionScheduler for ForeignHost {
 impl EntityScheduler for ForeignHost {
     fn run(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         task: OnceTask,
         retired: Option<OnceTask>,
@@ -411,7 +448,7 @@ impl EntityScheduler for ForeignHost {
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         task: OnceTask,
@@ -429,7 +466,7 @@ impl EntityScheduler for ForeignHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         entity: EntityId,
         delay: u64,
         period: u64,
@@ -447,19 +484,19 @@ impl EntityScheduler for ForeignHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as EntityScheduler>::cancel(&mut self.folia, owner, id)
     }
 }
 
 impl AsyncScheduler for ForeignHost {
-    fn run_now(&mut self, owner: FoliaOwner<'_>, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
+    fn run_now(&mut self, owner: &FoliaOwner, task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
         <TestFoliaScheduler as AsyncScheduler>::run_now(&mut self.folia, owner, task)
     }
 
     fn run_delayed(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         task: AsyncOnceTask,
     ) -> SdkResult<FoliaTaskId> {
@@ -468,7 +505,7 @@ impl AsyncScheduler for ForeignHost {
 
     fn run_at_fixed_rate(
         &mut self,
-        owner: FoliaOwner<'_>,
+        owner: &FoliaOwner,
         delay: Duration,
         period: Duration,
         task: AsyncRepeatingTask,
@@ -482,7 +519,7 @@ impl AsyncScheduler for ForeignHost {
         )
     }
 
-    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+    fn cancel(&mut self, owner: &FoliaOwner, id: FoliaTaskId) -> SdkResult<()> {
         <TestFoliaScheduler as AsyncScheduler>::cancel(&mut self.folia, owner, id)
     }
 }
@@ -543,7 +580,7 @@ mod tests {
     }
 
     fn rogue_meta() -> PluginMeta {
-        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(6, 0))
+        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(7, 0))
     }
 
     #[test]
