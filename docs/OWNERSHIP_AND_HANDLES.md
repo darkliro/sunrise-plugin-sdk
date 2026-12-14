@@ -59,19 +59,13 @@ fn run(&self, task: &mut PendingAsyncTask) {
 * `FoliaSchedulerHandle::owned_by` stays crate-private; only the scheduler mints
   the bound handle.
 
-Until this lands, the supported workaround is to capture
-`PluginContext::folia_handle()` at enable and use that handle inside the async
-callback. It works today but is undocumented in README; document it next to the
-scheduler capability either way.
+## 2. No scheduler owner outside a lifecycle hook - **DEFERRED in 6.0**
 
-Test to add with the fix: schedule one async task for plugin `A` and one for
-`B`; each submits until the cap; assert `pending_len` is capped per plugin and
-`cancel_plugin("A")` removes only A's queued tasks.
-
-Files: `src/folia.rs` (AsyncScheduler implementation), the live host's async
-runner. DE1/DE4 own them.
-
-## 2. No scheduler owner outside a lifecycle hook
+Deferred in 6.0, matching the release claim: "bulk mutation is usable from any slot
+(open/stage/flush from a command handler or a task callback); command-initiated
+scheduling is deferred (no owner is mintable outside a lifecycle hook)." `BatchOwner`
+is the owned, `'static` token that shipped in 6.0; `FoliaOwner` and `SchedulerOwner`
+remain borrowed and lifecycle-bound.
 
 `FoliaOwner<'a>`/`SchedulerOwner<'a>` borrow `&'a str` from `PluginContext`
 (`src/folia.rs:36-53`, `src/scheduler.rs`). A command handler receives
@@ -99,8 +93,8 @@ impl PluginContext<'_> {
   from `ServerContext`, and a plugin cannot name another plugin.
 * Cost: `FoliaOwner<'_>`/`SchedulerOwner<'_>` lose their lifetime parameter and
   their `Copy` (an `Arc` is `Clone`, not `Copy`); call sites that pass a token
-  twice add `.clone()`. This is a source break, so it belongs to the same major
-  as the rest of the ownership work (6.0) or a later one, not a minor.
+  twice add `.clone()`. This is a source break, so it belongs to a later major,
+  not a minor.
 * `plugin_name()` returns `&str` from the `Arc<str>`; no other method changes.
 
 ### Shape B: pass a token to command handlers
@@ -118,4 +112,3 @@ any other plugin, which is the exact forgery 5.0.0 closed. `ServerContext` has
 no plugin identity of its own, so it cannot mint a scoped token honestly.
 
 Files: `src/folia.rs`, `src/scheduler.rs`, `src/manager.rs` (the two accessors).
-DE1 owns the trait surface; DE8 owns the migration note (16 consumers).

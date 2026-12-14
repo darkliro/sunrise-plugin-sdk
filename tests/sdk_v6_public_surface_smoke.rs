@@ -134,6 +134,7 @@ fn prelude_exposes_legacy_and_6_0_surface() -> SdkResult<()> {
     assert!(ctx.capabilities().is_empty());
     let batch_owner = ctx.batch_owner();
     assert_eq!(batch_owner.plugin_name(), "smoke");
+    #[allow(clippy::drop_non_drop)]
     drop(ctx);
 
     Ok(())
@@ -504,8 +505,8 @@ fn batch_surface_round_trips_through_the_reference_host() -> SdkResult<()> {
     );
     dispatch_batch(&mut host, &mut clean_event, false)?;
 
-    let deliveries: Arc<Mutex<Vec<(WorldId, BlockPos, BlockState, BlockState)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type Delivery = (WorldId, BlockPos, BlockState, BlockState);
+    let deliveries: Arc<Mutex<Vec<Delivery>>> = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&deliveries);
     let mut ctx = host.host_mut().plugin_context("smoke");
     let event_owner = ctx.event_owner();
@@ -525,6 +526,7 @@ fn batch_surface_round_trips_through_the_reference_host() -> SdkResult<()> {
             }
         },
     );
+    #[allow(clippy::drop_non_drop)]
     drop(ctx);
     assert!(host.event_bus().has_batch_listeners());
 

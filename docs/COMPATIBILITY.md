@@ -74,7 +74,7 @@ never used as a denominator and never cross-checked against `refs`.
 
 ### Artefacts this report was generated from
 
-Measured against SDK `a1b5af0`. Mapping verdicts were derived from that tagged tree; later work that adds new APIs is not part of these numbers, and the taxonomy digest below pins what was read.
+Measured against SDK `540def2`. Mapping verdicts were derived from that tagged tree; later work that adds new APIs is not part of these numbers, and the taxonomy digest below pins what was read.
 
 | Artefact | SHA-256 |
 |---|---|
@@ -1834,11 +1834,14 @@ generator failed instead of publishing a verdict.
 This lane re-ran the static corpus study only; it did not recompile the four probe crates,
 touch `live_world.rs`, edit `LIMITS-REPLAY.md`, or run a full cargo check/clippy.
 
-- **(a) Four probes compile unmodified:** DE6 runs in parallel on the same tree; final verdict
-  and symbol-cited side-by-side diff live in `ports/LIMITS-REPLAY.md`. Placeholder: DE6 pending.
-- **(b) 1M-block anchor on the fork live host:** DE4-opt runs in parallel; final number to be
-  published there against the fixed budget (no tick stall > 50 ms, total wall <= 5 s).
-  Placeholder: DE4-opt final 1M number pending; this report never merges speed and invocation.
+- **(a) Four probes compile unmodified:** DE6 measured against the 6.0 tree; verdict and
+  symbol-cited side-by-side diff live in `ports/LIMITS-REPLAY.md`. chestshop 5/5 pass;
+  deluxemenus 5/5 pass; chunky `e2e` 4/4 pass, `limits` 4/5 pass with 1 stale 5.0 assertion;
+  worldguard `--lib` PASS, `tests/e2e.rs` E0063 on `EntityDamageEvent { world, pos }`.
+- **(b) 1M-block anchor on the fork live host:** DE4-opt measured (`8a7cdb7d45c7`, `--release`,
+  `pc-fixe-ryzen3600x`): `wall=75ms, max_tick=30ms, p99_tick=30ms, commit=25ms,
+  total_ns_per_block=65.43, bytes_per_entry=16, events=1/0`; ALL budgets PASS. This report
+  never merges speed and invocation.
 - **(c) Capability trait compile-time proof:** `src/server.rs#ServerContext::batch_host` is a
   required accessor with no default and its `compile_fail,E0046` doctest is present in the SDK
   tree. Verified statically here; cargo tests were not re-run by this lane.

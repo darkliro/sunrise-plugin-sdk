@@ -1303,6 +1303,7 @@ impl BlockChangeEvent {
         &self.old
     }
 
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(&self) -> &BlockState {
         &self.new
     }
@@ -1342,47 +1343,47 @@ pub fn dispatch_batch(
     let guard = DispatchGuard(ctx);
     let ctx: &mut dyn ServerContext = &mut *guard.0;
 
-    if per_block_veto {
-        if let Some(interests) = ctx.event_bus().block_change_snapshot(event.region()) {
-            if event.len() > MAX_VETO_EVENTS {
-                return Err(SdkError::PluginError(format!(
-                    "per-block batch veto stream refused: {} changes exceed MAX_VETO_EVENTS ({MAX_VETO_EVENTS}); express the claim on the batch event",
-                    event.len()
-                )));
-            }
-            let mut aborted = false;
-            for index in 0..event.len() {
-                let Some((pos, old, new)) = event.diff.get(index) else {
-                    break;
-                };
-                let (old, new) = (old.clone(), new.clone());
-                let mut change = BlockChangeEvent::from_parts(event.world.clone(), pos, old, new);
-                for entry in &interests {
-                    if !entry.interest.contains(pos) {
-                        continue;
-                    }
-                    let outcome =
-                        catch_unwind(AssertUnwindSafe(|| (entry.handler)(&mut change, ctx)));
-                    if let Err(payload) = outcome {
-                        change.set_cancelled(true);
-                        ctx.event_bus().report_fault::<BlockChangeEvent>(
-                            Some(ctx.logger()),
-                            entry,
-                            FaultPath::Deny,
-                            &*payload,
-                        );
-                        break;
-                    }
+    if per_block_veto
+        && let Some(interests) = ctx.event_bus().block_change_snapshot(event.region())
+    {
+        if event.len() > MAX_VETO_EVENTS {
+            return Err(SdkError::PluginError(format!(
+                "per-block batch veto stream refused: {} changes exceed MAX_VETO_EVENTS ({MAX_VETO_EVENTS}); express the claim on the batch event",
+                event.len()
+            )));
+        }
+        let mut aborted = false;
+        for index in 0..event.len() {
+            let Some((pos, old, new)) = event.diff.get(index) else {
+                break;
+            };
+            let (old, new) = (old.clone(), new.clone());
+            let mut change = BlockChangeEvent::from_parts(event.world.clone(), pos, old, new);
+            for entry in &interests {
+                if !entry.interest.contains(pos) {
+                    continue;
                 }
-                if change.is_cancelled() {
-                    event.veto_all();
-                    aborted = true;
+                let outcome =
+                    catch_unwind(AssertUnwindSafe(|| (entry.handler)(&mut change, ctx)));
+                if let Err(payload) = outcome {
+                    change.set_cancelled(true);
+                    ctx.event_bus().report_fault::<BlockChangeEvent>(
+                        Some(ctx.logger()),
+                        entry,
+                        FaultPath::Deny,
+                        &*payload,
+                    );
                     break;
                 }
             }
-            if aborted {
-                return Err(event.veto_error());
+            if change.is_cancelled() {
+                event.veto_all();
+                aborted = true;
+                break;
             }
+        }
+        if aborted {
+            return Err(event.veto_error());
         }
     }
 

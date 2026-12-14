@@ -67,7 +67,7 @@ impl Plugin for OwnedCommandPlugin {
 
 fn owned_command(plugin: &str, spec: CommandSpec, reply: &'static str) -> Box<OwnedCommandPlugin> {
     Box::new(OwnedCommandPlugin {
-        meta: PluginMeta::new(plugin, "1.0.0").with_api_version(ApiVersion::new(5, 0)),
+        meta: PluginMeta::new(plugin, "1.0.0").with_api_version(ApiVersion::new(6, 0)),
         spec,
         reply,
     })
@@ -258,7 +258,7 @@ fn manager_rejects_replacing_another_plugins_command_without_touching_it() -> Sd
         "paid",
     ))?;
     manager.register(Box::new(ReplacementAttemptPlugin {
-        meta: PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
+        meta: PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
         outcome: Arc::clone(&outcome),
     }))?;
     manager.register(owned_command("shop", CommandSpec::new("shop"), "shop"))?;

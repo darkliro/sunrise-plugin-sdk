@@ -609,7 +609,7 @@ fn plugin_context_env_and_disable_auto_cleanup() -> SdkResult<()> {
     let counters = Arc::new(CleanupCounters::default());
     let mut manager = PluginManager::new();
     manager.register(Box::new(CleanupPlugin {
-        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
+        meta: PluginMeta::new("cleanup", "1.0.0").with_api_version(ApiVersion::new(6, 0)),
         counters: Arc::clone(&counters),
     }))?;
     manager.enable_all(&mut host)?;

@@ -208,44 +208,57 @@ struct Capture {
     new_state: u32,
 }
 
-/// The lease registry and the five flush phases, shared by every reference host instance.
 #[derive(Default)]
-pub(crate) struct BatchEngine {
+struct EngineState {
     leases: Vec<Weak<Lease>>,
     poisoned: bool,
 }
 
+/// The lease registry and the five flush phases, shared by every reference host instance.
+#[derive(Default)]
+pub(crate) struct BatchEngine {
+    state: Mutex<EngineState>,
+}
+
 impl BatchEngine {
-    fn prune(&mut self) {
-        self.leases.retain(|lease| lease.strong_count() > 0);
+    fn lock(&self) -> MutexGuard<'_, EngineState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn live(&self) -> impl Iterator<Item = Arc<Lease>> + '_ {
-        self.leases.iter().filter_map(Weak::upgrade)
+    fn prune(state: &mut EngineState) {
+        state.leases.retain(|lease| lease.strong_count() > 0);
+    }
+
+    fn live(state: &EngineState) -> impl Iterator<Item = Arc<Lease>> + '_ {
+        state.leases.iter().filter_map(Weak::upgrade)
     }
 
     pub(crate) fn open(
-        &mut self,
+        &self,
         ctx: &mut dyn ServerContext,
         owner: &BatchOwner,
         region: BatchRegion,
         options: BatchOptions,
     ) -> SdkResult<Box<dyn BatchHandle>> {
-        if self.poisoned {
+        let poisoned = self.lock().poisoned;
+        if poisoned {
             return Err(SdkError::Unsupported(
                 "this host's last batch could not be rolled back; batches are refused".to_owned(),
             ));
         }
         validate_region(&region)?;
-        self.prune();
-        for lease in self.live() {
-            if !lease.revoked.load(Ordering::SeqCst) && lease.region.overlaps(&region) {
-                return Err(SdkError::InvalidArgument(format!(
-                    "batch region {:?} overlaps a live batch of '{}' in {}",
-                    region.bounds(),
-                    lease.owner,
-                    region.world()
-                )));
+        {
+            let mut state = self.lock();
+            Self::prune(&mut state);
+            for lease in Self::live(&state) {
+                if !lease.revoked.load(Ordering::SeqCst) && lease.region.overlaps(&region) {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "batch region {:?} overlaps a live batch of '{}' in {}",
+                        region.bounds(),
+                        lease.owner,
+                        region.world()
+                    )));
+                }
             }
         }
         if !ctx.with_world(region.world(), &mut |_| {}) {
@@ -263,18 +276,38 @@ impl BatchEngine {
             buffer: Mutex::new(Buffer::default()),
             revoked: AtomicBool::new(false),
         });
-        self.leases.push(Arc::downgrade(&lease));
+        {
+            let mut state = self.lock();
+            if state.poisoned {
+                return Err(SdkError::Unsupported(
+                    "this host's last batch could not be rolled back; batches are refused"
+                        .to_owned(),
+                ));
+            }
+            Self::prune(&mut state);
+            for other in Self::live(&state) {
+                if !other.revoked.load(Ordering::SeqCst) && other.region.overlaps(&lease.region) {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "batch region {:?} overlaps a live batch of '{}' in {}",
+                        lease.region.bounds(),
+                        other.owner,
+                        lease.region.world()
+                    )));
+                }
+            }
+            state.leases.push(Arc::downgrade(&lease));
+        }
         Ok(Box::new(BatchHandleImpl { lease }))
     }
 
     pub(crate) fn flush(
-        &mut self,
+        &self,
         ctx: &mut dyn ServerContext,
         owner: &BatchOwner,
         batch: Box<dyn BatchHandle>,
     ) -> SdkResult<BatchReport> {
         let started = Instant::now();
-        if self.poisoned {
+        if self.lock().poisoned {
             return Err(SdkError::Unsupported(
                 "this host's last batch could not be rolled back; batches are refused".to_owned(),
             ));
@@ -290,12 +323,22 @@ impl BatchEngine {
 
         // Identify the host's own handle by the address of the region it recorded at open. A
         // plugin can implement `BatchHandle`, but it cannot produce a reference into a live lease.
-        let recorded = batch.region() as *const BatchRegion;
-        let lease = self
-            .leases
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|lease| std::ptr::eq(&lease.region, recorded));
+        let recorded = match catch_unwind(AssertUnwindSafe(|| batch.region() as *const BatchRegion)) {
+            Ok(recorded) => recorded,
+            Err(_) => {
+                // Foreign plugin code: disposing of its staging calls `take_blocks`, which is plugin
+                // code too, so contain a panic there instead of unwinding through the host.
+                let _ = catch_unwind(AssertUnwindSafe(move || batch.take_blocks()));
+                return Err(SdkError::InvalidArgument(
+                    "this handle was not opened by this host; nothing was staged or written"
+                        .to_owned(),
+                ));
+            }
+        };
+        let lease = {
+            let state = self.lock();
+            Self::live(&state).find(|lease| std::ptr::eq(&lease.region, recorded))
+        };
         let Some(lease) = lease else {
             // Foreign plugin code: disposing of its staging calls `take_blocks`, which is plugin
             // code too, so contain a panic there instead of unwinding through the host.
@@ -321,16 +364,19 @@ impl BatchEngine {
                 lease.owner
             )));
         }
-        for other in self.live() {
-            if !std::ptr::eq(&other.region, &lease.region)
-                && !other.revoked.load(Ordering::SeqCst)
-                && other.region.overlaps(&lease.region)
-            {
-                return Err(SdkError::InvalidArgument(format!(
-                    "batch region {:?} overlaps a live batch of '{}'",
-                    lease.region.bounds(),
-                    other.owner
-                )));
+        {
+            let state = self.lock();
+            for other in Self::live(&state) {
+                if !std::ptr::eq(&other.region, &lease.region)
+                    && !other.revoked.load(Ordering::SeqCst)
+                    && other.region.overlaps(&lease.region)
+                {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "batch region {:?} overlaps a live batch of '{}'",
+                        lease.region.bounds(),
+                        other.owner
+                    )));
+                }
             }
         }
 
@@ -422,6 +468,12 @@ impl BatchEngine {
             );
             dispatch_batch(ctx, &mut event, lease.options.per_block_veto)?;
         }
+        if lease.revoked.load(Ordering::SeqCst) {
+            return Err(SdkError::PluginError(format!(
+                "batch of '{}' was revoked before it flushed",
+                lease.owner
+            )));
+        }
 
         // Phases 3 and 4: build the journal and install, in one infallible loop by construction.
         let buffer_states = lease.lock().states.clone();
@@ -453,7 +505,7 @@ impl BatchEngine {
                 });
             }));
             if restored.is_err() {
-                self.poisoned = true;
+                self.lock().poisoned = true;
                 return Err(SdkError::PluginError(
                     "batch install panicked and rolling back panicked too; the world is in an \
                      unknown state and this host refuses further batches"
@@ -474,9 +526,10 @@ impl BatchEngine {
         })
     }
 
-    pub(crate) fn revoke(&mut self, owner: &BatchOwner) -> usize {
+    pub(crate) fn revoke(&self, owner: &BatchOwner) -> usize {
         let mut revoked = 0;
-        self.leases.retain(|weak| {
+        let mut state = self.lock();
+        state.leases.retain(|weak| {
             let Some(lease) = weak.upgrade() else {
                 return false;
             };
@@ -490,8 +543,8 @@ impl BatchEngine {
     }
 
     #[cfg(test)]
-    fn poison(&mut self) {
-        self.poisoned = true;
+    fn poison(&self) {
+        self.lock().poisoned = true;
     }
 }
 
@@ -556,12 +609,15 @@ fn intern(table: &mut Vec<BlockState>, state: &BlockState) -> u32 {
 /// Wire `ServerContext::batch_host` to `Some(self)` and plugins get the page's semantics on the
 /// in-memory worlds. A production host reuses [`BatchHandle`]/[`BatchHost`] the same way over its
 /// own storage.
+#[cfg(test)]
+type WorldHook = Box<dyn FnMut(&WorldId, &mut dyn FnMut(&mut dyn World)) -> bool>;
+
 pub struct ReferenceBatchHost {
     host: LiveServerHost,
-    engine: BatchEngine,
+    engine: Arc<BatchEngine>,
     /// Test seam: stands in for `host.with_world` so a test world can panic on a chosen write.
     #[cfg(test)]
-    world_hook: Option<Box<dyn FnMut(&WorldId, &mut dyn FnMut(&mut dyn World)) -> bool>>,
+    world_hook: Option<WorldHook>,
 }
 
 impl Default for ReferenceBatchHost {
@@ -574,7 +630,7 @@ impl ReferenceBatchHost {
     pub fn new() -> Self {
         Self {
             host: LiveServerHost::new(),
-            engine: BatchEngine::default(),
+            engine: Arc::new(BatchEngine::default()),
             #[cfg(test)]
             world_hook: None,
         }
@@ -590,10 +646,7 @@ impl ReferenceBatchHost {
 
     /// Installs a stand-in for `with_world`; tests use it to inject a panicking world.
     #[cfg(test)]
-    fn set_world_hook(
-        &mut self,
-        hook: Box<dyn FnMut(&WorldId, &mut dyn FnMut(&mut dyn World)) -> bool>,
-    ) {
+    fn set_world_hook(&mut self, hook: WorldHook) {
         self.world_hook = Some(hook);
     }
 }
@@ -798,10 +851,8 @@ impl BatchHost for ReferenceBatchHost {
         region: BatchRegion,
         options: BatchOptions,
     ) -> SdkResult<Box<dyn BatchHandle>> {
-        let mut engine = std::mem::take(&mut self.engine);
-        let result = engine.open(self, owner, region, options);
-        self.engine = engine;
-        result
+        let engine = Arc::clone(&self.engine);
+        engine.open(self, owner, region, options)
     }
 
     fn flush_batch(
@@ -809,10 +860,8 @@ impl BatchHost for ReferenceBatchHost {
         owner: &BatchOwner,
         batch: Box<dyn BatchHandle>,
     ) -> SdkResult<BatchReport> {
-        let mut engine = std::mem::take(&mut self.engine);
-        let result = engine.flush(self, owner, batch);
-        self.engine = engine;
-        result
+        let engine = Arc::clone(&self.engine);
+        engine.flush(self, owner, batch)
     }
 
     fn revoke_batches(&mut self, owner: &BatchOwner) -> usize {
@@ -822,6 +871,8 @@ impl BatchHost for ReferenceBatchHost {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
@@ -893,6 +944,11 @@ mod tests {
                 .set_block(pos, state.take().expect("one write"))
                 .expect("a mock write succeeds")
         }));
+    }
+
+    fn live_lease(host: &ReferenceBatchHost, index: usize) -> Arc<Lease> {
+        let state = host.engine.lock();
+        state.leases[index].upgrade().expect("a live lease")
     }
 
     fn digest(host: &ReferenceBatchHost, region: &BatchRegion) -> Vec<BlockState> {
@@ -1093,11 +1149,15 @@ mod tests {
     struct ForgedHandle {
         region: BatchRegion,
         blocks: Vec<(BlockPos, BlockState)>,
+        panic_on_region: bool,
         panic_on_take: bool,
     }
 
     impl BatchHandle for ForgedHandle {
         fn region(&self) -> &BatchRegion {
+            if self.panic_on_region {
+                panic!("failpoint: a plugin's region panicked");
+            }
             &self.region
         }
 
@@ -1214,6 +1274,7 @@ mod tests {
                 (BlockPos::new(0, 64, 0), stone()),
                 (BlockPos::new(40, 64, 40), stone()),
             ],
+            panic_on_region: false,
             panic_on_take: false,
         };
         let result = host.flush_batch(&owner("worldedit"), Box::new(forged));
@@ -1235,7 +1296,7 @@ mod tests {
             .expect("stages");
         // Inject a write the region does not cover straight into the lease's buffer: this is what
         // a host defect would look like, and the release-build re-validation must refuse it.
-        let lease = host.engine.leases[0].upgrade().expect("a live lease");
+        let lease = live_lease(&host, 0);
         let outside = BlockPos::new(9, 64, 9);
         lease.lock().writes.push(StagedWrite {
             pos: PackedPos::pack(&lease.region, outside),
@@ -1602,6 +1663,7 @@ mod tests {
         let forged = ForgedHandle {
             region: area,
             blocks: Vec::new(),
+            panic_on_region: false,
             panic_on_take: true,
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1612,6 +1674,74 @@ mod tests {
             outcome.unwrap(),
             Err(SdkError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn a_foreign_region_panic_does_not_unwind_the_host() {
+        let area = region((0, 64, 0), (1, 64, 1));
+        let mut host = host_with(&area, &[(0, 0)], |_| {});
+        let forged = ForgedHandle {
+            region: area,
+            blocks: Vec::new(),
+            panic_on_region: true,
+            panic_on_take: false,
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            host.flush_batch(&owner("worldedit"), Box::new(forged))
+        }));
+        assert!(outcome.is_ok(), "the host must contain a plugin panic in region()");
+        assert!(matches!(
+            outcome.unwrap(),
+            Err(SdkError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn engine_stays_reachable_during_batch_event_dispatch() {
+        let area = region((0, 64, 0), (3, 64, 0));
+        let mut host = host_with(&area, &[(0, 0)], |_| {});
+        let overlap_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let overlap_flag = Arc::clone(&overlap_refused);
+        let revoked_count = Arc::clone(&revoked);
+        let listener_area = area.clone();
+        host.event_bus().subscribe::<crate::event::BatchEvent>(
+            EventOwner::new("watcher"),
+            EventPriority::Normal,
+            move |_event, server| {
+                let batch_host = server.batch_host().expect("the reference host has batches");
+                let overlapping = batch_host.open_batch(
+                    &owner("fawe"),
+                    listener_area.clone(),
+                    BatchOptions::default(),
+                );
+                overlap_flag.store(
+                    matches!(overlapping, Err(SdkError::InvalidArgument(_))),
+                    Ordering::SeqCst,
+                );
+                revoked_count.store(
+                    batch_host.revoke_batches(&owner("worldedit")),
+                    Ordering::SeqCst,
+                );
+            },
+        );
+        let batch = host
+            .open_batch(&owner("worldedit"), area.clone(), BatchOptions::default())
+            .expect("opens");
+        let mut batch = batch;
+        batch
+            .set_block(BlockPos::new(1, 64, 0), stone())
+            .expect("stages");
+        let refused = host.flush_batch(&owner("worldedit"), batch);
+        assert!(matches!(refused, Err(SdkError::PluginError(_))));
+        assert!(overlap_refused.load(Ordering::SeqCst), "overlapping open is refused");
+        assert_eq!(revoked.load(Ordering::SeqCst), 1, "revocation reaches the live lease");
+        assert_eq!(read(&host, BlockPos::new(1, 64, 0)), BlockState::air());
+        assert!(
+            host.open_batch(&owner("worldedit"), area, BatchOptions::default())
+                .is_ok(),
+            "the engine still holds its registry after the dispatch"
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1649,13 +1779,13 @@ mod tests {
             .set_block(BlockPos::new(0, 64, 0), dirt())
             .expect("stages");
         assert_eq!(batch.len(), 256, "one entry per distinct position");
-        let lease = host.engine.leases[0].upgrade().expect("a live lease");
+        let lease = live_lease(&host, 0);
         assert_eq!(lease.lock().states.len(), 2, "one clone per distinct state");
         host.flush_batch(&owner("worldedit"), batch).expect("flushes");
         assert_eq!(read(&host, BlockPos::new(0, 64, 0)), dirt(), "last write wins");
 
         let (writes, slots, states) = {
-            let lease = host.engine.leases[0].upgrade().expect("a live lease");
+            let lease = live_lease(&host, 0);
             let buffer = lease.lock();
             (buffer.writes.capacity(), buffer.slots.capacity(), buffer.states.len())
         };
@@ -1781,7 +1911,7 @@ mod tests {
         let too_wide = BatchRegion::new(
             world_id(),
             BlockPos::new(0, 0, 0),
-            BlockPos::new((1 << 21) as i32, 0, 0),
+            BlockPos::new(1 << 21, 0, 0),
         )
         .expect("ordered corners");
         let mut host = host_with(&region((0, 0, 0), (1, 1, 1)), &[(0, 0)], |_| {});

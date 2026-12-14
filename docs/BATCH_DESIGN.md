@@ -171,9 +171,10 @@ re-checks every staged entry against the region it recorded at `open_batch`, nev
   `take_blocks` as the fallback (§12.12). DE4 must not let `take_blocks` dominate the flush.
 - `BatchOwner` is owned, `'static`, and `Clone`, and the seam takes it by reference. A plugin stores
   its token at enable; a scheduled task or a command handler can then open and flush. `SchedulerOwner`
-  and `FoliaOwner` remain borrowed, so **command-initiated scheduling is still deferred**; the release
-  claim is the pair "bulk mutation is usable from any slot (command handler or task callback);
-  command-initiated scheduling is deferred". §12.13 records the resolution and the anchor uses it.
+  and `FoliaOwner` remain borrowed, so **command-initiated scheduling is still deferred**; the
+  6.0 release claim is "bulk mutation is usable from any slot (open/stage/flush from a command
+  handler or a task callback); command-initiated scheduling is deferred (no owner is mintable
+  outside a lifecycle hook)." §12.13 records the resolution and the anchor uses it.
 
 ### 1.1 Scope decision (ChestShop probe): a batch is a block write, not a transaction
 
@@ -866,9 +867,10 @@ accessor would remove it.
 `BatchOwner` is owned, `'static`, `Clone`, and taken by reference. A plugin stores its token at
 enable, and a scheduled task or a command handler can open or flush with it; that is why the anchor
 schedules from `on_enable` with a captured token and needs no command path. `SchedulerOwner` and
-`FoliaOwner` remain borrowed, so command-initiated scheduling is still deferred. The release claim
-pair is exact: **bulk mutation is usable from any slot (command handler or task callback);
-command-initiated scheduling is deferred.** No token seam gap remains.
+`FoliaOwner` remain borrowed, so command-initiated scheduling is still deferred. The 6.0 release
+claim is exact: "bulk mutation is usable from any slot (open/stage/flush from a command handler or
+a task callback); command-initiated scheduling is deferred (no owner is mintable outside a
+lifecycle hook)." No token seam gap remains.
 
 ---
 
@@ -879,23 +881,24 @@ batch-anchor:
   blocks=1048576
   shape=256x256x16 @ y=64
   states=8
+  bytes_per_entry=16
   stage_slice=65536 per tick, 16 ticks
-  commit_ms=<>
-  stage_ns_per_block=<>
-  commit_ns_per_block=<>
-  total_ns_per_block=<>
-  slice_16k_ms=<>
-  slice_65k_ms=<>
-  wall_ms=<>
-  max_tick_ms=<>
-  p99_tick_ms=<>
+  commit_ms=25
+  stage_ns_per_block=41.59
+  commit_ns_per_block=23.84
+  total_ns_per_block=65.43
+  slice_16k_ms=0.68
+  slice_65k_ms=2.73
+  wall_ms=75
+  max_tick_ms=30
+  p99_tick_ms=30
   events={"BatchEvent":1,"BlockChangeEvent":0}
   digests={"outside_region":"unchanged","samples":"match"}
-  sdk_sha=<>
-  fork_sha=<>
+  sdk_sha=540def2355589040f621dd653795b8c017ad5e2f
+  fork_sha=8a7cdb7d45c7bf0d4e7870f947ea133a05bccf89
   machine=pc-fixe-ryzen3600x / 15GiB / linux
   profile=release, test-threads=1
-  result=PASS|FAIL
+  result=PASS
 ```
 
 A `FAIL` is a DE4 finding with the measured number attached. A `PASS` with any of the shape, state

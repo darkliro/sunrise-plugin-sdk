@@ -543,7 +543,7 @@ mod tests {
     }
 
     fn rogue_meta() -> PluginMeta {
-        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(5, 0))
+        PluginMeta::new("rogue", "1.0.0").with_api_version(ApiVersion::new(6, 0))
     }
 
     #[test]
