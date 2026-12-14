@@ -28,6 +28,45 @@ pub enum TaskSchedule {
     Repeating { delay: u64, period: u64 },
 }
 
+/// Unforgeable scheduler-registration owner; only [`PluginContext`](crate::manager::PluginContext)
+/// mints one, so a plugin can schedule or cancel only under its own name.
+///
+/// The token is deliberately absent from the prelude, so plugin code that only imports
+/// `sunrise_plugin_sdk::prelude::*` cannot even name the type:
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// let owner: SchedulerOwner<'_> = todo!();
+/// ```
+///
+/// Naming its module path does not help either: the constructor is crate-private.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::scheduler::SchedulerOwner;
+///
+/// let owner = SchedulerOwner::new("victim");
+/// ```
+#[derive(Clone, Copy)]
+pub struct SchedulerOwner<'a> {
+    plugin: &'a str,
+}
+
+impl<'a> SchedulerOwner<'a> {
+    pub(crate) const fn new(plugin: &'a str) -> Self {
+        Self { plugin }
+    }
+
+    /// Name of the plugin this token was minted for.
+    pub const fn plugin_name(&self) -> &'a str {
+        self.plugin
+    }
+
+    pub(crate) const fn plugin(&self) -> &'a str {
+        self.plugin
+    }
+}
+
 #[derive(Debug)]
 pub struct TaskHandle {
     task_id: TaskId,
@@ -69,17 +108,23 @@ impl TaskHandle {
     }
 }
 
+/// Owner-bound task scheduler.
+///
+/// Every operation takes a [`SchedulerOwner`] minted by
+/// [`PluginContext`](crate::manager::PluginContext), mirroring the Folia scheduler: a plugin can
+/// only register and cancel work under its own name, and cancelling another plugin's task fails
+/// with [`SdkError::TaskNotFound`] rather than reaching across the ownership boundary.
 pub trait Scheduler {
     fn schedule(
         &mut self,
-        plugin: impl Into<String>,
+        owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
 
-    fn cancel(&mut self, id: TaskId) -> SdkResult<()>;
+    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
 
-    fn cancel_plugin(&mut self, plugin: &str) -> usize;
+    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize;
 
     fn is_scheduled(&self, id: TaskId) -> bool;
 
@@ -169,7 +214,7 @@ impl TestScheduler {
 impl Scheduler for TestScheduler {
     fn schedule(
         &mut self,
-        plugin: impl Into<String>,
+        owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
@@ -192,7 +237,7 @@ impl Scheduler for TestScheduler {
         self.tasks.insert(
             id,
             ScheduledTask {
-                plugin: plugin.into(),
+                plugin: owner.plugin().to_owned(),
                 next_run_tick,
                 period,
                 callback,
@@ -202,17 +247,19 @@ impl Scheduler for TestScheduler {
         Ok(id)
     }
 
-    fn cancel(&mut self, id: TaskId) -> SdkResult<()> {
-        if self.tasks.remove(&id).is_some() {
-            Ok(())
-        } else {
-            Err(SdkError::TaskNotFound(id.0))
+    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
+        match self.tasks.get(&id) {
+            Some(task) if task.plugin == owner.plugin() => {
+                self.tasks.remove(&id);
+                Ok(())
+            }
+            _ => Err(SdkError::TaskNotFound(id.0)),
         }
     }
 
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
+    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize {
         let before = self.tasks.len();
-        self.tasks.retain(|_, task| task.plugin != plugin);
+        self.tasks.retain(|_, task| task.plugin != owner.plugin());
         before - self.tasks.len()
     }
 
@@ -248,13 +295,13 @@ mod tests {
 
         let log1 = Arc::clone(&log);
         let id1 = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(move |_| push_log(&log1, "first")),
         );
         let log2 = Arc::clone(&log);
         let id2 = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Immediate,
             Box::new(move |_| push_log(&log2, "second")),
         );
@@ -286,7 +333,7 @@ mod tests {
 
         let c = Arc::clone(&count);
         let Ok(id) = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Delayed(4),
             Box::new(move |_| {
                 if let Ok(mut g) = c.lock() {
@@ -318,7 +365,7 @@ mod tests {
 
         let r = Arc::clone(&runs);
         let Ok(id) = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 2,
                 period: 3,
@@ -347,7 +394,7 @@ mod tests {
     fn repeating_period_zero_is_rejected() {
         let mut sched = TestScheduler::new();
         let res = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 0,
@@ -365,7 +412,7 @@ mod tests {
 
         let inv = Arc::clone(&invocations);
         let Ok(id) = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -399,7 +446,7 @@ mod tests {
         let a_runs_c = Arc::clone(&a_runs);
         let b_slot_c = Arc::clone(&b_slot);
         let Ok(id_a) = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -421,7 +468,7 @@ mod tests {
 
         let b_runs_c = Arc::clone(&b_runs);
         let Ok(id_b) = sched.schedule(
-            "core",
+            SchedulerOwner::new("core"),
             TaskSchedule::Repeating {
                 delay: 0,
                 period: 1,
@@ -450,23 +497,65 @@ mod tests {
     fn cancel_and_cancel_plugin() {
         let mut sched = TestScheduler::new();
 
-        let Ok(id1) = sched.schedule("alpha", TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+        let Ok(id1) = sched.schedule(
+            SchedulerOwner::new("alpha"),
+            TaskSchedule::Delayed(10),
+            Box::new(|_| {}),
+        ) else {
             panic!("expected schedule ok");
         };
-        let Ok(id2) = sched.schedule("alpha", TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+        let Ok(id2) = sched.schedule(
+            SchedulerOwner::new("alpha"),
+            TaskSchedule::Delayed(10),
+            Box::new(|_| {}),
+        ) else {
             panic!("expected schedule ok");
         };
-        let Ok(id3) = sched.schedule("beta", TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+        let Ok(id3) = sched.schedule(
+            SchedulerOwner::new("beta"),
+            TaskSchedule::Delayed(10),
+            Box::new(|_| {}),
+        ) else {
             panic!("expected schedule ok");
         };
 
-        assert_eq!(sched.cancel(id1), Ok(()));
-        assert_eq!(sched.cancel(id1), Err(SdkError::TaskNotFound(id1.0)));
-        assert_eq!(sched.cancel(TaskId(999)), Err(SdkError::TaskNotFound(999)));
+        assert_eq!(sched.cancel(SchedulerOwner::new("alpha"), id1), Ok(()));
+        assert_eq!(
+            sched.cancel(SchedulerOwner::new("alpha"), id1),
+            Err(SdkError::TaskNotFound(id1.0))
+        );
+        assert_eq!(
+            sched.cancel(SchedulerOwner::new("alpha"), TaskId(999)),
+            Err(SdkError::TaskNotFound(999))
+        );
 
-        assert_eq!(sched.cancel_plugin("alpha"), 1);
+        assert_eq!(sched.cancel_plugin(SchedulerOwner::new("alpha")), 1);
         assert!(!sched.is_scheduled(id2));
         assert!(sched.is_scheduled(id3));
         assert_eq!(sched.active_count(), 1);
+    }
+
+    #[test]
+    fn scheduler_owner_cannot_cancel_another_plugins_tasks() {
+        let mut sched = TestScheduler::new();
+        let alpha = SchedulerOwner::new("alpha");
+        let rogue = SchedulerOwner::new("rogue");
+
+        let Ok(victim) = sched.schedule(alpha, TaskSchedule::Delayed(10), Box::new(|_| {})) else {
+            panic!("expected schedule ok");
+        };
+        assert_eq!(alpha.plugin_name(), "alpha");
+
+        // Both the id-based and the bulk cancellation stop at the ownership boundary.
+        assert_eq!(
+            sched.cancel(rogue, victim),
+            Err(SdkError::TaskNotFound(victim.0))
+        );
+        assert_eq!(sched.cancel_plugin(rogue), 0);
+        assert!(sched.is_scheduled(victim));
+
+        // The real owner still can.
+        assert_eq!(sched.cancel(alpha, victim), Ok(()));
+        assert!(!sched.is_scheduled(victim));
     }
 }

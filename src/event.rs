@@ -72,10 +72,16 @@ pub trait SubEvent: 'static {
     fn apply_parent(&mut self, parent: Self::Parent);
 }
 
-/// Marker for event types carried by the [`EventBus`].
-pub trait Event: 'static {}
-
 /// Plugin-to-plugin message on a named channel; only `PluginContext` can mint one, so `source_plugin` is unforgeable.
+///
+/// The 5.0 cut deleted the marker `Event` trait: dispatch is generic over `E: 'static`, so an
+/// event type needs no impl and the old bound no longer resolves.
+///
+/// ```compile_fail
+/// use sunrise_plugin_sdk::prelude::*;
+///
+/// fn requires_event_marker<E: Event>() {}
+/// ```
 ///
 /// ```compile_fail
 /// use sunrise_plugin_sdk::prelude::*;
@@ -115,8 +121,6 @@ impl CustomPluginEvent {
         &self.payload
     }
 }
-
-impl Event for CustomPluginEvent {}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

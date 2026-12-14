@@ -110,7 +110,7 @@ pub mod prelude {
     };
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{
-        Cancellable, CustomPluginEvent, Event, EventBus, EventOwner, EventPriority, SubEvent,
+        Cancellable, CustomPluginEvent, EventBus, EventOwner, EventPriority, SubEvent,
         SubscriptionId, dispatch_event, dispatch_event_observe, dispatch_sub_event,
         dispatch_sub_event_observe,
     };

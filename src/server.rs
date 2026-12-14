@@ -21,7 +21,7 @@ use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
 use crate::plugin::{ServiceOwner, ServiceRegistry};
 use crate::recipe::RecipeRegistry;
-use crate::scheduler::{Scheduler, TaskHandle, TaskId, TaskSchedule, TestScheduler};
+use crate::scheduler::{Scheduler, SchedulerOwner, TaskHandle, TaskId, TaskSchedule, TestScheduler};
 use crate::scoreboard::Scoreboard;
 use crate::world::{ContainerWorld, MockWorld, World};
 
@@ -33,16 +33,18 @@ pub const DEFAULT_WORLD_ID: &str = "overworld";
 /// through [`CommandHost`], so no caller outside this crate can forge a host owner.
 pub(crate) const HOST_OWNER: &str = "sunrise.host";
 
-// Dyn-compatible mirror of `Scheduler` since `Scheduler::schedule` takes `impl Into<String>`.
+/// Dyn-compatible mirror of [`Scheduler`]; every mutating method takes the owner token so a
+/// plugin reaching the host through [`ServerContext::scheduler_mut`] still cannot name another
+/// plugin's [`SchedulerOwner`].
 pub trait DynScheduler {
     fn schedule(
         &mut self,
-        plugin: &str,
+        owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
-    fn cancel(&mut self, id: TaskId) -> SdkResult<()>;
-    fn cancel_plugin(&mut self, plugin: &str) -> usize;
+    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()>;
+    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize;
     fn is_scheduled(&self, id: TaskId) -> bool;
     fn current_tick(&self) -> u64;
 }
@@ -50,19 +52,19 @@ pub trait DynScheduler {
 impl<S: Scheduler> DynScheduler for S {
     fn schedule(
         &mut self,
-        plugin: &str,
+        owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
-        Scheduler::schedule(self, plugin, schedule, callback)
+        Scheduler::schedule(self, owner, schedule, callback)
     }
 
-    fn cancel(&mut self, id: TaskId) -> SdkResult<()> {
-        Scheduler::cancel(self, id)
+    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
+        Scheduler::cancel(self, owner, id)
     }
 
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        Scheduler::cancel_plugin(self, plugin)
+    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize {
+        Scheduler::cancel_plugin(self, owner)
     }
 
     fn is_scheduled(&self, id: TaskId) -> bool {
@@ -228,7 +230,9 @@ pub trait ServerContext {
     /// [`PluginContext::folia_handle`](crate::manager::PluginContext::folia_handle).
     fn folia_handle(&self) -> FoliaSchedulerHandle;
     /// The host must drive the tick (see `LiveServerHost::tick_scheduler`); a downstream host
-    /// that never ticks leaves registered tasks silent.
+    /// that never ticks leaves registered tasks silent. Mutations take a [`SchedulerOwner`]:
+    /// plugins get one from
+    /// [`PluginContext::scheduler_owner`](crate::manager::PluginContext::scheduler_owner).
     fn scheduler_mut(&mut self) -> &mut dyn DynScheduler;
     fn services(&self) -> &ServiceRegistry;
     fn services_mut(&mut self) -> &mut ServiceRegistry;
@@ -358,19 +362,19 @@ impl SharedTestScheduler {
 impl DynScheduler for SharedTestScheduler {
     fn schedule(
         &mut self,
-        plugin: &str,
+        owner: SchedulerOwner<'_>,
         schedule: TaskSchedule,
         callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
-        Scheduler::schedule(&mut *self.lock(), plugin, schedule, callback)
+        Scheduler::schedule(&mut *self.lock(), owner, schedule, callback)
     }
 
-    fn cancel(&mut self, id: TaskId) -> SdkResult<()> {
-        Scheduler::cancel(&mut *self.lock(), id)
+    fn cancel(&mut self, owner: SchedulerOwner<'_>, id: TaskId) -> SdkResult<()> {
+        Scheduler::cancel(&mut *self.lock(), owner, id)
     }
 
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        Scheduler::cancel_plugin(&mut *self.lock(), plugin)
+    fn cancel_plugin(&mut self, owner: SchedulerOwner<'_>) -> usize {
+        Scheduler::cancel_plugin(&mut *self.lock(), owner)
     }
 
     fn is_scheduled(&self, id: TaskId) -> bool {

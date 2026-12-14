@@ -16,6 +16,7 @@ use crate::level::LevelContext;
 use crate::lifecycle::PluginLogger;
 use crate::live_host::LiveServerHost;
 use crate::plugin::{CURRENT_API_VERSION, PluginMeta, ServiceOwner, ThreadingMode};
+use crate::scheduler::SchedulerOwner;
 use crate::server::{HOST_OWNER, PluginHost, ServerContext};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +67,8 @@ impl<'a> PluginContext<'a> {
 
     /// Per-plugin configuration: an owned view of the host-wide store whose relative paths
     /// resolve under [`data_dir`](Self::data_dir), so two plugins that both use `config.txt`
-    /// cannot collide.
+    /// cannot collide. The scoped view rejects `..`, absolute paths, NUL and empty paths before
+    /// prefixing the plugin namespace; see [`ConfigStore`] for the path contract.
     pub fn config(&self) -> ScopedConfigStore<'_> {
         ScopedConfigStore::new(self.server.config(), self.plugin_name)
     }
@@ -100,6 +102,12 @@ impl<'a> PluginContext<'a> {
 
     pub fn folia_owner(&self) -> FoliaOwner<'a> {
         FoliaOwner::new(self.plugin_name)
+    }
+
+    /// Owner token for [`ServerContext::scheduler_mut`](crate::server::ServerContext::scheduler_mut);
+    /// scheduling and cancellation are bound to this plugin's name.
+    pub fn scheduler_owner(&self) -> SchedulerOwner<'a> {
+        SchedulerOwner::new(self.plugin_name)
     }
 
     /// Registers `service` owned by this plugin.
@@ -268,6 +276,17 @@ impl PluginManager {
         if name == HOST_OWNER {
             return Err(SdkError::PluginError(format!(
                 "plugin name '{HOST_OWNER}' is reserved for the host"
+            )));
+        }
+        if name.is_empty() {
+            return Err(SdkError::PluginError(
+                "plugin name must not be empty; use a stable kebab-case name such as 'sunrise-economy'"
+                    .to_owned(),
+            ));
+        }
+        if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
+            return Err(SdkError::PluginError(format!(
+                "invalid plugin name '{name}': names must not contain '/', '\\', '..' or NUL; use a stable kebab-case name such as 'sunrise-economy'"
             )));
         }
         if self.entries.contains_key(&name) {
@@ -584,7 +603,7 @@ impl PluginManager {
             .event_bus_mut()
             .unsubscribe_plugin(EventOwner::new(name));
         server.services_mut().unregister_plugin(name);
-        server.scheduler_mut().cancel_plugin(name);
+        server.scheduler_mut().cancel_plugin(SchedulerOwner::new(name));
         FoliaHost::cancel_plugin(server, name);
         server.commands_mut().unregister_plugin(name);
     }
@@ -761,7 +780,7 @@ mod tests {
                     authors: Vec::new(),
                     soft_depends: soft_depends.iter().map(|s| (*s).to_string()).collect(),
                     threading: ThreadingMode::Serialized,
-                    api_version: Some(ApiVersion::new(4, 0)),
+                    api_version: Some(ApiVersion::new(5, 0)),
                 },
                 depends: depends.iter().map(|s| (*s).to_string()).collect(),
                 log,
@@ -853,6 +872,44 @@ mod tests {
     }
 
     #[test]
+    fn register_rejects_unsafe_plugin_names() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for (name, expected) in [
+            ("", "plugin name must not be empty"),
+            ("sunrise/evil", "invalid plugin name"),
+            ("sunrise\\evil", "invalid plugin name"),
+            ("../escape", "invalid plugin name"),
+            ("sunrise\0evil", "invalid plugin name"),
+            ("a..b", "invalid plugin name"),
+        ] {
+            let mut manager = PluginManager::new();
+            let result = manager.register(Box::new(RecordingPlugin::new(
+                name,
+                &[],
+                &[],
+                Arc::clone(&log),
+            )));
+            let Err(SdkError::PluginError(message)) = result else {
+                panic!("plugin name {name:?} must be rejected");
+            };
+            assert!(
+                message.contains(expected),
+                "unexpected message for {name:?}: {message}"
+            );
+            assert!(
+                message.contains("kebab-case"),
+                "error must tell the plugin author what to do: {message}"
+            );
+            assert!(
+                manager
+                    .resolve_load_order()
+                    .is_ok_and(|order| order.is_empty()),
+                "a rejected plugin must not be registered"
+            );
+        }
+    }
+
+    #[test]
     fn enable_and_disable_order_and_cleanup() -> SdkResult<()> {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
@@ -900,9 +957,11 @@ mod tests {
         let async_id = host
             .async_scheduler_mut()
             .run_now(FoliaOwner::new("core"), Box::new(|_scheduler| {}))?;
-        let scheduler_id =
-            host.scheduler_mut()
-                .schedule("core", TaskSchedule::Immediate, Box::new(|_| {}))?;
+        let scheduler_id = host.scheduler_mut().schedule(
+            SchedulerOwner::new("core"),
+            TaskSchedule::Immediate,
+            Box::new(|_| {}),
+        )?;
 
         manager.disable_all(&mut host)?;
         assert_eq!(host.event_bus().listener_count_for::<DemoEvent>(), 0);
@@ -987,7 +1046,7 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(EnvPlugin {
-            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
         }))?;
 
         let mut host = LiveServerHost::new();
@@ -1042,12 +1101,12 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(ConfigPlugin {
-            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             contents: "who = \"alpha\"\n",
             seen: Arc::clone(&alpha_seen),
         }))?;
         manager.register(Box::new(ConfigPlugin {
-            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             contents: "who = \"beta\"\n",
             seen: Arc::clone(&beta_seen),
         }))?;
@@ -1123,7 +1182,7 @@ mod tests {
             Arc::new(Mutex::new((None, None)));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SharedPlugin {
-            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             observed: Arc::clone(&observed),
         }))?;
 
@@ -1180,7 +1239,7 @@ mod tests {
         let greeting = Arc::new(Mutex::new(None));
         let mut manager = PluginManager::new();
         manager.register(Box::new(HelperPlugin {
-            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             greeting: Arc::clone(&greeting),
         }))?;
 
@@ -1218,7 +1277,7 @@ mod tests {
         assert_eq!(
             manager.state("legacy"),
             Some(&PluginState::Failed(
-                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(4, 0)) to its PluginMeta"
+                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(5, 0)) to its PluginMeta"
                     .to_owned()
             ))
         );
@@ -1234,29 +1293,35 @@ mod tests {
         assert!(matches!(
             manager.enable_plugin("legacy", &mut host),
             Err(SdkError::PluginError(message))
-                if message.contains("with_api_version(ApiVersion::new(4, 0))")
+                if message.contains("with_api_version(ApiVersion::new(5, 0))")
         ));
         Ok(())
     }
 
     #[test]
-    fn version_4_0_plugin_is_accepted_on_a_4_1_host() -> SdkResult<()> {
-        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(4, 1));
+    fn host_rejects_4x_plugins_and_accepts_5_0() -> SdkResult<()> {
+        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(5, 0));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
             RecordingPlugin::new("legacy", &[], &[], Arc::new(Mutex::new(Vec::new())))
-                .requiring_api(ApiVersion::new(4, 0)),
+                .requiring_api(ApiVersion::new(4, 1)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("current", &[], &[], Arc::new(Mutex::new(Vec::new())))
-                .requiring_api(ApiVersion::new(4, 1)),
+                .requiring_api(ApiVersion::new(5, 0)),
         ))?;
 
         let mut host = LiveServerHost::new();
-        assert_eq!(manager.enable_all(&mut host)?, vec!["current", "legacy"]);
+        assert_eq!(manager.enable_all(&mut host)?, vec!["current"]);
         assert_eq!(manager.state("current"), Some(&PluginState::Enabled));
-        assert_eq!(manager.state("legacy"), Some(&PluginState::Enabled));
+        let Some(PluginState::Failed(reason)) = manager.state("legacy") else {
+            return Err(SdkError::PluginError(
+                "a 4.1 plugin must be refused on a 5.0 host".to_owned(),
+            ));
+        };
+        assert!(reason.contains("requires API 4.1"));
+        assert!(reason.contains("host provides 5.0"));
         Ok(())
     }
 
@@ -1292,11 +1357,11 @@ mod tests {
         let sibling_hits = Arc::new(AtomicU32::new(0));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             hits: Arc::clone(&retired_hits),
         }))?;
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             hits: Arc::clone(&sibling_hits),
         }))?;
 
@@ -1356,7 +1421,7 @@ mod tests {
     impl HookPlugin {
         fn new(name: &str, depends: &[&str]) -> Self {
             Self {
-                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(5, 0)),
                 depends: depends.iter().map(|dep| (*dep).to_owned()).collect(),
                 fail_enable: false,
                 panic_disable: false,
@@ -1532,11 +1597,11 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 2)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(4, 1)),
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))
-                .requiring_api(ApiVersion::new(4, 0)),
+                .requiring_api(ApiVersion::new(5, 0)),
         ))?;
 
         let mut host = LiveServerHost::new();
@@ -1544,15 +1609,15 @@ mod tests {
         assert_eq!(enabled, vec!["compat"]);
         let Some(PluginState::Failed(reason)) = manager.state("future") else {
             return Err(SdkError::PluginError(
-                "a 4.2 plugin must be refused on a 4.1 host".to_owned(),
+                "a 4.1 plugin must be refused on a 5.0 host".to_owned(),
             ));
         };
-        assert!(reason.contains("requires API 4.2"));
-        assert!(reason.contains("host provides 4.1"));
+        assert!(reason.contains("requires API 4.1"));
+        assert!(reason.contains("host provides 5.0"));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(5, 0)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(6, 0)),
         ))?;
         let mut host = LiveServerHost::new();
         assert!(matches!(
@@ -1615,7 +1680,7 @@ mod tests {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
             meta: PluginMeta::new("hot", "1.0.0")
-                .with_api_version(ApiVersion::new(4, 0))
+                .with_api_version(ApiVersion::new(5, 0))
                 .with_threading(ThreadingMode::Concurrent),
             log: Arc::clone(&log),
             panic_restore: false,
@@ -1638,7 +1703,7 @@ mod tests {
     fn reload_plugin_contains_a_panicking_restore() -> SdkResult<()> {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
-            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             log: Arc::new(Mutex::new(Vec::new())),
             panic_restore: true,
         }))?;
@@ -1677,7 +1742,7 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(EmitterPlugin {
-            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(4, 0)),
+            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(5, 0)),
             received: Arc::clone(&received),
         }))?;
 

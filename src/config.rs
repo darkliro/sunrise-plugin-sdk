@@ -39,6 +39,18 @@ impl ConfigFormat {
     }
 }
 
+/// Raw key/value configuration store.
+///
+/// # Path contract
+///
+/// A path is a relative, `/`-separated key resolved beneath the store's root.
+/// [`ScopedConfigStore`] rejects an empty path (including `.` and `./`), a path containing a NUL
+/// byte, any `..` component and any absolute path *before* prefixing the plugin namespace, so a
+/// plugin cannot escape `plugins/<name>/` by relying on the underlying store. Rejection is
+/// [`SdkError::ConfigError`].
+///
+/// A store that maps keys onto a filesystem must apply the same rules when resolving (see
+/// [`FileConfigStore`]); scoping alone is not a substitute for validating the path.
 pub trait ConfigStore: Send + Sync {
     fn load_raw(&self, path: &str) -> SdkResult<Option<String>>;
 
@@ -74,27 +86,69 @@ impl<'a> ScopedConfigStore<'a> {
         self.namespace
     }
 
-    fn scoped(&self, path: &str) -> String {
-        format!("{}/{}", self.namespace, path)
+    fn scoped(&self, path: &str) -> SdkResult<String> {
+        let relative = validate_relative_path(path)?;
+        Ok(format!("{}/{}", self.namespace, relative.to_string_lossy()))
     }
 }
 
 impl ConfigStore for ScopedConfigStore<'_> {
     fn load_raw(&self, path: &str) -> SdkResult<Option<String>> {
-        self.inner.load_raw(&self.scoped(path))
+        self.inner.load_raw(&self.scoped(path)?)
     }
 
     fn save_raw(&self, path: &str, contents: &str) -> SdkResult<()> {
-        self.inner.save_raw(&self.scoped(path), contents)
+        self.inner.save_raw(&self.scoped(path)?, contents)
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.inner.exists(&self.scoped(path))
+        match self.scoped(path) {
+            Ok(key) => self.inner.exists(&key),
+            Err(_) => false,
+        }
     }
 
     fn delete(&self, path: &str) -> SdkResult<bool> {
-        self.inner.delete(&self.scoped(path))
+        self.inner.delete(&self.scoped(path)?)
     }
+}
+
+/// Validates a store path and returns its normalized relative form.
+///
+/// Shared by [`ScopedConfigStore`] and [`FileConfigStore`] so scoping and filesystem resolution
+/// reject exactly the same inputs: this is the isolation the SDK owns, not the host's.
+fn validate_relative_path(path: &str) -> SdkResult<PathBuf> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(SdkError::ConfigError(format!(
+            "invalid config path: {path:?}"
+        )));
+    }
+
+    let mut relative = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(SdkError::ConfigError(format!(
+                    "path traversal not allowed in config path: {path}"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(SdkError::ConfigError(format!(
+                    "absolute config path not allowed: {path}"
+                )));
+            }
+        }
+    }
+
+    if relative.as_os_str().is_empty() {
+        return Err(SdkError::ConfigError(format!(
+            "empty config path: {path:?}"
+        )));
+    }
+
+    Ok(relative)
 }
 
 #[derive(Debug, Default)]
@@ -166,37 +220,7 @@ impl FileConfigStore {
     }
 
     fn resolve_path(&self, path: &str) -> SdkResult<PathBuf> {
-        if path.is_empty() || path.contains('\0') {
-            return Err(SdkError::ConfigError(format!(
-                "invalid config path: {path:?}"
-            )));
-        }
-
-        let mut relative = PathBuf::new();
-        for component in Path::new(path).components() {
-            match component {
-                Component::Normal(part) => relative.push(part),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    return Err(SdkError::ConfigError(format!(
-                        "path traversal not allowed in config path: {path}"
-                    )));
-                }
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(SdkError::ConfigError(format!(
-                        "absolute config path not allowed: {path}"
-                    )));
-                }
-            }
-        }
-
-        if relative.as_os_str().is_empty() {
-            return Err(SdkError::ConfigError(format!(
-                "empty config path: {path:?}"
-            )));
-        }
-
-        Ok(self.root.join(relative))
+        Ok(self.root.join(validate_relative_path(path)?))
     }
 }
 
@@ -412,6 +436,52 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn scoped_store_rejects_traversal_absolute_nul_and_empty_paths() {
+        // A MemoryConfigStore accepts any key, so a rejection here proves the scoped view
+        // enforces the contract itself rather than leaning on the host's store.
+        let store = MemoryConfigStore::new();
+        let plugin = ScopedConfigStore::new(&store, "demo");
+
+        for bad_path in [
+            "",
+            ".",
+            "./",
+            "..",
+            "../outside.toml",
+            "sub/../../outside.toml",
+            "/etc/passwd",
+            "bad\0path.toml",
+        ] {
+            assert!(
+                matches!(plugin.load_raw(bad_path), Err(SdkError::ConfigError(_))),
+                "load_raw should reject {bad_path:?}"
+            );
+            assert!(
+                matches!(
+                    plugin.save_raw(bad_path, "x"),
+                    Err(SdkError::ConfigError(_))
+                ),
+                "save_raw should reject {bad_path:?}"
+            );
+            assert!(
+                matches!(plugin.delete(bad_path), Err(SdkError::ConfigError(_))),
+                "delete should reject {bad_path:?}"
+            );
+            assert!(
+                !plugin.exists(bad_path),
+                "exists should be false for {bad_path:?}"
+            );
+        }
+
+        // Normalization still collapses `.` segments inside an otherwise valid path.
+        assert!(plugin.save_raw("nested/./config.txt", "ok").is_ok());
+        assert_eq!(
+            store.load_raw("demo/nested/config.txt").ok().flatten().as_deref(),
+            Some("ok")
+        );
     }
 
     #[test]
