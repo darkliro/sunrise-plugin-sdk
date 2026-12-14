@@ -638,6 +638,14 @@ impl InventoryTxEngine {
             .count()
     }
 
+    /// Revokes `plugin`'s generation and aborts only that plugin's open transactions.
+    pub fn abort_plugin_transactions_direct(&mut self, plugin: &str) -> usize {
+        let mut state = self.lock();
+        let cutoff = owner_generation_ceiling();
+        state.revoked_before.insert(plugin.to_owned(), cutoff);
+        state.abort_matching(|tx| tx.plugin == plugin, TxStatus::Revoked)
+    }
+
     /// Test hook: panics after the first slot write during `commit`, exercising rollback.
     pub fn set_panic_on_commit(&mut self, panic: bool) {
         self.lock().panic_on_commit = panic;
@@ -921,10 +929,7 @@ impl InventoryTxHost for InventoryTxEngine {
     }
 
     fn abort_plugin_transactions(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
-        let mut state = self.lock();
-        let cutoff = owner_generation_ceiling();
-        state.revoked_before.insert(plugin.to_owned(), cutoff);
-        state.abort_matching(|tx| tx.plugin == plugin, TxStatus::Revoked)
+        self.abort_plugin_transactions_direct(plugin)
     }
 
     fn on_player_disconnect(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize {
@@ -1612,6 +1617,32 @@ mod tests {
         retry.commit().expect("commit");
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(10));
         assert_eq!(engine.get_item(&to).map(|item| item.amount), Some(15));
+    }
+
+    #[test]
+    fn engine_direct_abort_revokes_only_target_plugin() {
+        let mut engine = InventoryTxEngine::new();
+        let shop = engine_owner("shop");
+        let bank = engine_owner("bank");
+        let shop_from = engine_slot(1, 0);
+        let shop_to = engine_slot(2, 0);
+        engine.set_item(shop_from, Some(engine_item("stone", 8)));
+        let mut shop_tx = engine.begin_transaction(&shop).expect("begin");
+        shop_tx.reserve(&[shop_from, shop_to]).expect("reserve");
+        shop_tx.transfer(shop_from, shop_to, 2).expect("stage");
+        let bank_from = engine_slot(3, 0);
+        let bank_to = engine_slot(3, 1);
+        engine.set_item(bank_from, Some(engine_item("dirt", 4)));
+        let mut bank_tx = engine.begin_transaction(&bank).expect("begin");
+        bank_tx.reserve(&[bank_from, bank_to]).expect("reserve");
+        bank_tx.transfer(bank_from, bank_to, 2).expect("stage");
+
+        assert_eq!(engine.abort_plugin_transactions_direct("shop"), 1);
+        assert_eq!(shop_tx.commit(), Err(TxError::OwnerRevoked));
+        bank_tx.commit().expect("other plugin unaffected");
+        assert_eq!(engine.get_item(&bank_from).map(|item| item.amount), Some(2));
+        assert_eq!(engine.get_item(&bank_to).map(|item| item.amount), Some(2));
+        assert!(engine.locked_inventories().is_empty());
     }
 
     #[test]

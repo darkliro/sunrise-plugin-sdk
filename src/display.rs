@@ -640,6 +640,70 @@ impl DisplayEngine {
         self.dirty.remove(&key);
         self.last_emit_tick.remove(&key);
     }
+
+    /// Removes every display object owned by `plugin` and revokes its generation.
+    pub fn cleanup_plugin_direct(&mut self, plugin: &str) -> usize {
+        self.revoked_before
+            .insert(plugin.to_owned(), owner_generation_ceiling());
+        let mut removed = 0;
+        let sidebars: Vec<(SidebarHandle, PlayerId)> = self
+            .sidebars
+            .iter()
+            .filter(|(_, entry)| entry.owner == plugin)
+            .map(|(&handle, entry)| (handle, entry.player))
+            .collect();
+        for (handle, player) in sidebars {
+            self.sidebars.remove(&handle);
+            if self.active_sidebar.get(&player) == Some(&handle) {
+                self.active_sidebar.remove(&player);
+            }
+            self.clear_sidebar_player(player);
+            self.try_emit(DisplayPacket::ResetSidebar { player }, true);
+            removed += 1;
+        }
+        let teams: Vec<String> = self
+            .teams
+            .iter()
+            .filter(|(_, entry)| entry.owner == plugin)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in teams {
+            self.teams.remove(&name);
+            self.clear_team(&name);
+            self.try_emit(DisplayPacket::RemoveTeam { name }, true);
+            removed += 1;
+        }
+        let boss_bars: Vec<BossBarHandle> = self
+            .boss_bars
+            .iter()
+            .filter(|(_, entry)| entry.owner == plugin)
+            .map(|(&handle, _)| handle)
+            .collect();
+        for handle in boss_bars {
+            self.boss_bars.remove(&handle);
+            self.clear_boss_bar(handle);
+            self.try_emit(DisplayPacket::RemoveBossBar { handle }, true);
+            removed += 1;
+        }
+        removed
+    }
+
+    /// Removes a player's active sidebar and shim boss bar.
+    pub fn cleanup_player_direct(&mut self, player: PlayerId) -> usize {
+        let mut removed = 0;
+        if let Some(handle) = self.active_sidebar.remove(&player) {
+            self.sidebars.remove(&handle);
+            self.clear_sidebar_player(player);
+            self.try_emit(DisplayPacket::ResetSidebar { player }, true);
+            removed += 1;
+        }
+        if self.player_bars.remove(&player).is_some() {
+            self.clear_shim(player);
+            self.try_emit(DisplayPacket::ResetBossBar { player }, true);
+            removed += 1;
+        }
+        removed
+    }
 }
 
 impl DisplayHost for DisplayEngine {
@@ -858,65 +922,11 @@ impl DisplayHost for DisplayEngine {
     }
 
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
-        self.revoked_before
-            .insert(plugin.to_owned(), owner_generation_ceiling());
-        let mut removed = 0;
-        let sidebars: Vec<(SidebarHandle, PlayerId)> = self
-            .sidebars
-            .iter()
-            .filter(|(_, entry)| entry.owner == plugin)
-            .map(|(&handle, entry)| (handle, entry.player))
-            .collect();
-        for (handle, player) in sidebars {
-            self.sidebars.remove(&handle);
-            if self.active_sidebar.get(&player) == Some(&handle) {
-                self.active_sidebar.remove(&player);
-            }
-            self.clear_sidebar_player(player);
-            self.try_emit(DisplayPacket::ResetSidebar { player }, true);
-            removed += 1;
-        }
-        let teams: Vec<String> = self
-            .teams
-            .iter()
-            .filter(|(_, entry)| entry.owner == plugin)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in teams {
-            self.teams.remove(&name);
-            self.clear_team(&name);
-            self.try_emit(DisplayPacket::RemoveTeam { name }, true);
-            removed += 1;
-        }
-        let boss_bars: Vec<BossBarHandle> = self
-            .boss_bars
-            .iter()
-            .filter(|(_, entry)| entry.owner == plugin)
-            .map(|(&handle, _)| handle)
-            .collect();
-        for handle in boss_bars {
-            self.boss_bars.remove(&handle);
-            self.clear_boss_bar(handle);
-            self.try_emit(DisplayPacket::RemoveBossBar { handle }, true);
-            removed += 1;
-        }
-        removed
+        self.cleanup_plugin_direct(plugin)
     }
 
     fn cleanup_player(&mut self, _token: &HostTeardownToken, player: PlayerId) -> usize {
-        let mut removed = 0;
-        if let Some(handle) = self.active_sidebar.remove(&player) {
-            self.sidebars.remove(&handle);
-            self.clear_sidebar_player(player);
-            self.try_emit(DisplayPacket::ResetSidebar { player }, true);
-            removed += 1;
-        }
-        if self.player_bars.remove(&player).is_some() {
-            self.clear_shim(player);
-            self.try_emit(DisplayPacket::ResetBossBar { player }, true);
-            removed += 1;
-        }
-        removed
+        self.cleanup_player_direct(player)
     }
 }
 
