@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -89,6 +89,79 @@ impl From<f64> for ConfigValue {
     fn from(value: f64) -> Self {
         Self::F64(value)
     }
+}
+
+fn value_kind(value: &ConfigValue) -> &'static str {
+    match value {
+        ConfigValue::String(_) => "string",
+        ConfigValue::Bool(_) => "bool",
+        ConfigValue::I64(_) => "i64",
+        ConfigValue::F64(_) => "f64",
+    }
+}
+
+fn config_type_error(path: &str, expected: &'static str, found: &str) -> SdkError {
+    SdkError::ConfigError(format!(
+        "config path {path:?}: expected {expected}, found {found}"
+    ))
+}
+
+fn parse_raw_bool(path: &str, raw: &str) -> SdkResult<bool> {
+    match raw.trim() {
+        "true" | "TRUE" | "True" => Ok(true),
+        "false" | "FALSE" | "False" => Ok(false),
+        other => Err(config_type_error(path, "bool", other)),
+    }
+}
+
+fn parse_raw_i64(path: &str, raw: &str) -> SdkResult<i64> {
+    raw.trim()
+        .parse::<i64>()
+        .map_err(|_| config_type_error(path, "i64", raw.trim()))
+}
+
+fn parse_raw_f64(path: &str, raw: &str) -> SdkResult<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .map_err(|_| config_type_error(path, "f64", raw.trim()))
+}
+
+fn render_value(value: &ConfigValue) -> String {
+    match value {
+        ConfigValue::String(value) => value.clone(),
+        ConfigValue::Bool(value) => value.to_string(),
+        ConfigValue::I64(value) => value.to_string(),
+        ConfigValue::F64(value) => value.to_string(),
+    }
+}
+
+fn collect_child_keys<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    parent: &str,
+) -> BTreeSet<String> {
+    let parent = parent.trim_end_matches('/');
+    let prefix = if parent.is_empty() {
+        String::new()
+    } else {
+        format!("{parent}/")
+    };
+    let mut children = BTreeSet::new();
+    for key in keys {
+        let Some(rest) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let child = match rest.split_once('/') {
+            Some((head, _)) => head,
+            None => rest,
+        };
+        if !child.is_empty() {
+            children.insert(child.to_owned());
+        }
+    }
+    children
 }
 
 pub trait ConfigStore: Send + Sync {
@@ -270,6 +343,7 @@ fn validate_relative_path(path: &str) -> SdkResult<PathBuf> {
 #[derive(Debug, Default)]
 pub struct MemoryConfigStore {
     entries: RwLock<BTreeMap<String, String>>,
+    typed: RwLock<BTreeMap<String, ConfigValue>>,
 }
 
 impl MemoryConfigStore {
@@ -282,40 +356,138 @@ impl MemoryConfigStore {
     pub fn with_entries(entries: BTreeMap<String, String>) -> Self {
         Self {
             entries: RwLock::new(entries),
+            typed: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    fn poison_error() -> SdkError {
+        SdkError::ConfigError("memory config store lock poisoned".to_owned())
     }
 }
 
 impl ConfigStore for MemoryConfigStore {
     fn load_raw(&self, path: &str) -> SdkResult<Option<String>> {
-        let guard = self
-            .entries
-            .read()
-            .map_err(|_| SdkError::ConfigError("memory config store lock poisoned".to_owned()))?;
-        Ok(guard.get(path).cloned())
+        let entries = self.entries.read().map_err(|_| Self::poison_error())?;
+        let typed = self.typed.read().map_err(|_| Self::poison_error())?;
+        if let Some(raw) = entries.get(path) {
+            return Ok(Some(raw.clone()));
+        }
+        Ok(typed.get(path).map(render_value))
     }
 
     fn save_raw(&self, path: &str, contents: &str) -> SdkResult<()> {
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| SdkError::ConfigError("memory config store lock poisoned".to_owned()))?;
-        guard.insert(path.to_owned(), contents.to_owned());
+        let mut entries = self.entries.write().map_err(|_| Self::poison_error())?;
+        let mut typed = self.typed.write().map_err(|_| Self::poison_error())?;
+        entries.insert(path.to_owned(), contents.to_owned());
+        typed.remove(path);
         Ok(())
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.entries
-            .read()
-            .is_ok_and(|guard| guard.contains_key(path))
+        let Ok(entries) = self.entries.read() else {
+            return false;
+        };
+        if entries.contains_key(path) {
+            return true;
+        }
+        let Ok(typed) = self.typed.read() else {
+            return false;
+        };
+        typed.contains_key(path)
     }
 
     fn delete(&self, path: &str) -> SdkResult<bool> {
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| SdkError::ConfigError("memory config store lock poisoned".to_owned()))?;
-        Ok(guard.remove(path).is_some())
+        let mut entries = self.entries.write().map_err(|_| Self::poison_error())?;
+        let mut typed = self.typed.write().map_err(|_| Self::poison_error())?;
+        let raw_removed = entries.remove(path).is_some();
+        let typed_removed = typed.remove(path).is_some();
+        Ok(raw_removed || typed_removed)
+    }
+
+    fn get_string(&self, path: &str) -> SdkResult<Option<String>> {
+        let entries = self.entries.read().map_err(|_| Self::poison_error())?;
+        let typed = self.typed.read().map_err(|_| Self::poison_error())?;
+        if let Some(value) = typed.get(path) {
+            return match value {
+                ConfigValue::String(value) => Ok(Some(value.clone())),
+                other => Err(config_type_error(path, "string", value_kind(other))),
+            };
+        }
+        Ok(entries.get(path).cloned())
+    }
+
+    fn get_bool(&self, path: &str) -> SdkResult<Option<bool>> {
+        let entries = self.entries.read().map_err(|_| Self::poison_error())?;
+        let typed = self.typed.read().map_err(|_| Self::poison_error())?;
+        if let Some(value) = typed.get(path) {
+            return match value {
+                ConfigValue::Bool(value) => Ok(Some(*value)),
+                other => Err(config_type_error(path, "bool", value_kind(other))),
+            };
+        }
+        entries
+            .get(path)
+            .map(|raw| parse_raw_bool(path, raw))
+            .transpose()
+    }
+
+    fn get_i64(&self, path: &str) -> SdkResult<Option<i64>> {
+        let entries = self.entries.read().map_err(|_| Self::poison_error())?;
+        let typed = self.typed.read().map_err(|_| Self::poison_error())?;
+        if let Some(value) = typed.get(path) {
+            return match value {
+                ConfigValue::I64(value) => Ok(Some(*value)),
+                other => Err(config_type_error(path, "i64", value_kind(other))),
+            };
+        }
+        entries
+            .get(path)
+            .map(|raw| parse_raw_i64(path, raw))
+            .transpose()
+    }
+
+    fn get_f64(&self, path: &str) -> SdkResult<Option<f64>> {
+        let entries = self.entries.read().map_err(|_| Self::poison_error())?;
+        let typed = self.typed.read().map_err(|_| Self::poison_error())?;
+        if let Some(value) = typed.get(path) {
+            return match value {
+                ConfigValue::F64(value) => Ok(Some(*value)),
+                ConfigValue::I64(value) => Ok(Some(*value as f64)),
+                other => Err(config_type_error(path, "f64", value_kind(other))),
+            };
+        }
+        entries
+            .get(path)
+            .map(|raw| parse_raw_f64(path, raw))
+            .transpose()
+    }
+
+    fn set(&self, path: &str, value: ConfigValue) -> SdkResult<()> {
+        let mut entries = self.entries.write().map_err(|_| Self::poison_error())?;
+        let mut typed = self.typed.write().map_err(|_| Self::poison_error())?;
+        entries.remove(path);
+        typed.insert(path.to_owned(), value);
+        Ok(())
+    }
+
+    fn add_default(&self, path: &str, value: ConfigValue) -> SdkResult<bool> {
+        let entries = self.entries.write().map_err(|_| Self::poison_error())?;
+        let mut typed = self.typed.write().map_err(|_| Self::poison_error())?;
+        if entries.contains_key(path) || typed.contains_key(path) {
+            return Ok(false);
+        }
+        typed.insert(path.to_owned(), value);
+        Ok(true)
+    }
+
+    fn get_keys(&self, path: &str) -> SdkResult<Vec<String>> {
+        let entries = self.entries.read().map_err(|_| Self::poison_error())?;
+        let typed = self.typed.read().map_err(|_| Self::poison_error())?;
+        let keys = entries.keys().map(String::as_str);
+        let typed_keys = typed.keys().map(String::as_str);
+        let mut children = collect_child_keys(keys, path);
+        children.extend(collect_child_keys(typed_keys, path));
+        Ok(children.into_iter().collect())
     }
 }
 
@@ -409,6 +581,77 @@ impl ConfigStore for FileConfigStore {
                 full_path.display()
             ))),
         }
+    }
+
+    fn get_string(&self, path: &str) -> SdkResult<Option<String>> {
+        self.load_raw(path)
+    }
+
+    fn get_bool(&self, path: &str) -> SdkResult<Option<bool>> {
+        self.load_raw(path)?
+            .map(|raw| parse_raw_bool(path, &raw))
+            .transpose()
+    }
+
+    fn get_i64(&self, path: &str) -> SdkResult<Option<i64>> {
+        self.load_raw(path)?
+            .map(|raw| parse_raw_i64(path, &raw))
+            .transpose()
+    }
+
+    fn get_f64(&self, path: &str) -> SdkResult<Option<f64>> {
+        self.load_raw(path)?
+            .map(|raw| parse_raw_f64(path, &raw))
+            .transpose()
+    }
+
+    fn set(&self, path: &str, value: ConfigValue) -> SdkResult<()> {
+        let contents = render_value(&value);
+        self.save_raw(path, &contents)
+    }
+
+    fn add_default(&self, path: &str, value: ConfigValue) -> SdkResult<bool> {
+        if self.exists(path) {
+            return Ok(false);
+        }
+        self.set(path, value)?;
+        Ok(true)
+    }
+
+    fn get_keys(&self, path: &str) -> SdkResult<Vec<String>> {
+        let full_path = self.resolve_path(path)?;
+        let entries = match fs::read_dir(&full_path) {
+            Ok(entries) => entries,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.kind() == io::ErrorKind::NotADirectory =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(SdkError::ConfigError(format!(
+                    "failed to list config directory {}: {err}",
+                    full_path.display()
+                )));
+            }
+        };
+        let mut children = BTreeSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                SdkError::ConfigError(format!(
+                    "failed to read config directory entry in {}: {err}",
+                    full_path.display()
+                ))
+            })?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                SdkError::ConfigError(format!(
+                    "non-UTF-8 config key in {}",
+                    full_path.display()
+                ))
+            })?;
+            children.insert(name);
+        }
+        Ok(children.into_iter().collect())
     }
 }
 
@@ -716,5 +959,253 @@ mod tests {
                 "exists should be false for {bad_path:?}"
             );
         }
+    }
+
+    #[test]
+    fn memory_store_typed_scalars_round_trip_and_report_kind_mismatches() -> SdkResult<()> {
+        let store = MemoryConfigStore::new();
+        assert_eq!(store.get_string("missing")?, None);
+        assert_eq!(store.get_bool("missing")?, None);
+        assert_eq!(store.get_i64("missing")?, None);
+        assert_eq!(store.get_f64("missing")?, None);
+
+        store.set("name", ConfigValue::String("shop".to_owned()))?;
+        store.set("enabled", ConfigValue::Bool(true))?;
+        store.set("count", ConfigValue::I64(12))?;
+        store.set("ratio", ConfigValue::F64(1.5))?;
+
+        assert_eq!(store.get_string("name")?, Some("shop".to_owned()));
+        assert_eq!(store.get_bool("enabled")?, Some(true));
+        assert_eq!(store.get_i64("count")?, Some(12));
+        assert_eq!(store.get_f64("ratio")?, Some(1.5));
+        assert_eq!(store.get_f64("count")?, Some(12.0));
+        assert!(store.exists("name"));
+        assert!(store.exists("enabled"));
+
+        assert!(matches!(
+            store.get_bool("name"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.get_i64("ratio"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.get_string("count"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.get_f64("enabled"),
+            Err(SdkError::ConfigError(_))
+        ));
+
+        store.save_raw("raw.txt", "42")?;
+        assert_eq!(store.get_i64("raw.txt")?, Some(42));
+        assert_eq!(store.get_f64("raw.txt")?, Some(42.0));
+        assert_eq!(store.get_string("raw.txt")?, Some("42".to_owned()));
+        store.set("raw.txt", ConfigValue::Bool(false))?;
+        assert_eq!(store.get_bool("raw.txt")?, Some(false));
+        assert_eq!(store.load_raw("raw.txt")?.as_deref(), Some("false"));
+
+        assert!(store.delete("name")?);
+        assert_eq!(store.get_string("name")?, None);
+        assert!(!store.exists("name"));
+        assert!(!store.delete("name")?);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_store_add_default_get_keys_and_scoped_typed_isolation() -> SdkResult<()> {
+        let store = MemoryConfigStore::new();
+        assert!(store.add_default("shop/name", ConfigValue::String("A".to_owned()))?);
+        assert!(!store.add_default("shop/name", ConfigValue::String("B".to_owned()))?);
+        assert_eq!(store.get_string("shop/name")?, Some("A".to_owned()));
+        store.set("shop/price", ConfigValue::I64(10))?;
+        store.set("shop/nested/flag", ConfigValue::Bool(true))?;
+        assert_eq!(
+            store.get_keys("shop")?,
+            vec!["name".to_owned(), "nested".to_owned(), "price".to_owned()]
+        );
+        assert!(store.get_keys("missing")?.is_empty());
+
+        let alpha = ScopedConfigStore::new(&store, "alpha");
+        let beta = ScopedConfigStore::new(&store, "beta");
+        alpha.set("settings/name", ConfigValue::String("alpha".to_owned()))?;
+        beta.set("settings/name", ConfigValue::String("beta".to_owned()))?;
+        alpha.set("settings/port", ConfigValue::I64(25565))?;
+        assert_eq!(
+            alpha.get_string("settings/name")?,
+            Some("alpha".to_owned())
+        );
+        assert_eq!(beta.get_string("settings/name")?, Some("beta".to_owned()));
+        assert_eq!(alpha.get_i64("settings/port")?, Some(25565));
+        assert_eq!(beta.get_i64("settings/port")?, None);
+        assert_eq!(
+            alpha.get_keys("settings")?,
+            vec!["name".to_owned(), "port".to_owned()]
+        );
+        assert!(beta.add_default("settings/enabled", ConfigValue::Bool(true))?);
+        assert!(!beta.add_default("settings/enabled", ConfigValue::Bool(false))?);
+        assert_eq!(beta.get_bool("settings/enabled")?, Some(true));
+        assert!(matches!(
+            alpha.get_string("../escape"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            alpha.set("../escape", ConfigValue::Bool(true)),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            alpha.get_keys("../escape"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            alpha.get_keys("."),
+            Err(SdkError::ConfigError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn file_store_typed_scalars_round_trip_and_list_keys() -> SdkResult<()> {
+        let root = make_temp_root("typed");
+        let _ = fs::remove_dir_all(&root);
+        let store = FileConfigStore::new(&root);
+
+        assert_eq!(store.get_string("settings/name")?, None);
+        assert!(store.add_default("settings/name", ConfigValue::String("Alice".to_owned()))?);
+        assert!(!store.add_default("settings/name", ConfigValue::String("Bob".to_owned()))?);
+        store.set("settings/enabled", ConfigValue::Bool(true))?;
+        store.set("settings/port", ConfigValue::I64(25565))?;
+        store.set("settings/ratio", ConfigValue::F64(2.5))?;
+
+        assert_eq!(store.get_string("settings/name")?, Some("Alice".to_owned()));
+        assert_eq!(store.get_bool("settings/enabled")?, Some(true));
+        assert_eq!(store.get_i64("settings/port")?, Some(25565));
+        assert_eq!(store.get_f64("settings/ratio")?, Some(2.5));
+        assert_eq!(store.get_f64("settings/port")?, Some(25565.0));
+        assert_eq!(
+            store.get_keys("settings")?,
+            vec![
+                "enabled".to_owned(),
+                "name".to_owned(),
+                "port".to_owned(),
+                "ratio".to_owned(),
+            ]
+        );
+        assert!(store.get_keys("missing")?.is_empty());
+        assert!(matches!(
+            store.get_i64("settings/name"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.get_bool("settings/port"),
+            Err(SdkError::ConfigError(_))
+        ));
+
+        let scoped = ScopedConfigStore::new(&store, "plugin");
+        scoped.set("cfg/port", ConfigValue::I64(1))?;
+        assert_eq!(scoped.get_i64("cfg/port")?, Some(1));
+        assert_eq!(scoped.get_keys("cfg")?, vec!["port".to_owned()]);
+        assert!(matches!(
+            scoped.get_string("../escape"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(store.delete("settings/name")?);
+        assert_eq!(store.get_string("settings/name")?, None);
+
+        for bad_path in ["", ".", "../escape", "/absolute"] {
+            assert!(matches!(
+                store.set(bad_path, ConfigValue::Bool(true)),
+                Err(SdkError::ConfigError(_))
+            ));
+            assert!(matches!(
+                store.get_keys(bad_path),
+                Err(SdkError::ConfigError(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    struct RawOnlyStore(MemoryConfigStore);
+
+    impl ConfigStore for RawOnlyStore {
+        fn load_raw(&self, path: &str) -> SdkResult<Option<String>> {
+            self.0.load_raw(path)
+        }
+
+        fn save_raw(&self, path: &str, contents: &str) -> SdkResult<()> {
+            self.0.save_raw(path, contents)
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.0.exists(path)
+        }
+
+        fn delete(&self, path: &str) -> SdkResult<bool> {
+            self.0.delete(path)
+        }
+    }
+
+    #[test]
+    fn raw_only_store_keeps_typed_defaults_explicitly_unsupported() {
+        let store = RawOnlyStore(MemoryConfigStore::new());
+        assert!(matches!(
+            store.get_string("a"),
+            Err(SdkError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.get_bool("a"),
+            Err(SdkError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.get_i64("a"),
+            Err(SdkError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.get_f64("a"),
+            Err(SdkError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.set("a", ConfigValue::Bool(true)),
+            Err(SdkError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.add_default("a", ConfigValue::Bool(true)),
+            Err(SdkError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.get_keys("a"),
+            Err(SdkError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn memory_store_poisoned_typed_lock_maps_to_config_error() {
+        let store = Arc::new(MemoryConfigStore::new());
+        let poisoner = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoner.typed.write();
+            panic!("intentional typed lock poison");
+        });
+        let _ = handle.join();
+        assert!(matches!(
+            store.get_string("a"),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.set("a", ConfigValue::Bool(true)),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.add_default("a", ConfigValue::Bool(true)),
+            Err(SdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            store.get_keys("a"),
+            Err(SdkError::ConfigError(_))
+        ));
     }
 }

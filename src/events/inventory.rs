@@ -77,6 +77,22 @@ pub struct InventoryDragEvent {
     pub cancelled: bool,
 }
 
+/// Base inventory interaction payload shared by click and drag interactions.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InventoryInteractEvent {
+    pub player: PlayerId,
+    pub inventory_id: InventoryId,
+    pub inventory_kind: InventoryKind,
+    pub holder: Option<InventoryHolder>,
+    pub title: Option<Component>,
+    pub clicked_section: Option<InventorySection>,
+    pub slot: i32,
+    pub raw_slot: i32,
+    pub action: InventoryAction,
+    pub cancelled: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InventoryMoveItemEvent {
@@ -134,6 +150,7 @@ impl_cancellable!(
     InventoryOpenEvent,
     InventoryClickEvent,
     InventoryDragEvent,
+    InventoryInteractEvent,
     InventoryMoveItemEvent,
     CraftItemEvent,
     FurnaceSmeltEvent,
@@ -206,10 +223,23 @@ mod tests {
             player,
             inventory_id: inv_id,
             inventory_kind: InventoryKind::ShulkerBox,
-            holder,
+            holder: holder.clone(),
             old_cursor: iron.clone(),
             cursor: None,
             new_items,
+            cancelled: false,
+        });
+
+        assert_cancellable_roundtrip(InventoryInteractEvent {
+            player,
+            inventory_id: inv_id,
+            inventory_kind: InventoryKind::Chest(3),
+            holder: holder.clone(),
+            title: Some(Component::text("Shop")),
+            clicked_section: Some(InventorySection::Top),
+            slot: 0,
+            raw_slot: 0,
+            action: InventoryAction::PickupAll,
             cancelled: false,
         });
 
