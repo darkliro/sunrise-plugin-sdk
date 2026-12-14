@@ -176,11 +176,11 @@ impl BootstrapContext {
     }
 }
 
-pub trait PluginBootstrap: Send {
+pub trait PluginBootstrap: Send + Sync {
     fn bootstrap(&mut self, ctx: &mut BootstrapContext) -> SdkResult<()>;
 }
 
-pub type LifecycleHandler = Box<dyn FnMut() -> SdkResult<()> + Send>;
+pub type LifecycleHandler = Box<dyn FnMut() -> SdkResult<()> + Send + Sync>;
 
 struct RegisteredHandler {
     plugin: String,

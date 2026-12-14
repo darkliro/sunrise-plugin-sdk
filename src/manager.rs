@@ -193,7 +193,7 @@ impl<'a> PluginContext<'a> {
     }
 }
 
-pub trait Plugin: Send {
+pub trait Plugin: Send + Sync {
     fn meta(&self) -> &PluginMeta;
 
     fn depends(&self) -> &[String] {

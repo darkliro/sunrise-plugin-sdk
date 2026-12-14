@@ -217,7 +217,9 @@ Command registration is owner-checked across both primary names and aliases:
 
 `EventBus` is `Send + Sync` and clones as a cheap handle over one shared subscription table (`Arc<Mutex<..>>`, atomic subscription ids). Dispatch snapshots the handler `Arc`s and releases the registry lock before invoking anything, so a handler may subscribe, unsubscribe, or dispatch re-entrantly. Dispatch depth is tracked per call chain in a thread-local, so two threads sharing one bus each get the full `MAX_DISPATCH_DEPTH` budget of 16; depth resets correctly after a contained panic on either dispatch path. `MockServer` is also `Send + Sync`, with its test scheduler queue mutex-guarded internally.
 
-`LiveServerHost` is `Send` but remains `!Sync`: plugin and task callbacks are only bounded by `Send`, and the host is deliberately driven through `&mut` on the tick thread. The blocking work for `Sync` (requiring `Send + Sync` on callbacks) is deferred to the v4 callback-sync sweep; plugins that need to hand a host across threads can already move it, not share it.
+`LiveServerHost` is `Send + Sync` as of 4.0.0. `Plugin`, `PluginBootstrap`, `LifecycleHandler` and every scheduler callback (`Scheduler`, `DynScheduler`, the Folia `OnceTask`/`RepeatingTask`/`AsyncOnceTask`/`AsyncRepeatingTask` aliases, and `LevelTask`) now require `Sync` as well as `Send`, so the host composes out of thread-safe parts. A compile-time assertion in `src/live_host.rs` pins `LiveServerHost`, `PluginRuntime`, `MockServer` and `EventBus` to `Send + Sync`, and dropping `Sync` from any stored callback fails the build.
+
+The host still mutates through `&mut` — the tick thread is the single writer — so `Sync` lets other threads share a `&LiveServerHost` (read host state, or clone the interior-mutability handles it exposes), not run the tick loop concurrently. Plugins that captured `Rc`, `RefCell` or `Cell` need `Arc`/`Mutex` instead; see the 4.0.0 migration notes.
 
 ## Feature flags
 
@@ -255,7 +257,7 @@ Two opt-in suites sit outside the root package so they never enter the published
 - `tests/loom` — an excluded package with an OS-thread stress suite and a `loom-test` model suite for `EventBus` subscription churn, snapshot integrity, and per-thread depth.
 - `fuzz/` — `cargo fuzz` targets for command tokenization, Brigadier parsing, and namespaced keys, plus a dependency-free seeded property runner that malformed input never panics.
 
-The 3.9 dispatch, fault, and host work is covered by unit tests in `src/command.rs`, `src/entity.rs`, `src/event.rs`, `src/level.rs`, `src/panic.rs`, `src/server.rs`, and `src/live_host.rs`: typed parsed arguments with the raw args preserved, shared bus clones across threads, thread-local depth budgets, per-thread reset after contained panics, allocation-free zero-listener dispatch, the 64-record fault ring and its overflow policy, level listener counts, notification-versus-deny fault semantics, entity-data provenance and the fail-closed default, and the `Send`/`!Sync` contract of `LiveServerHost`.
+The 3.9 dispatch, fault, and host work is covered by unit tests in `src/command.rs`, `src/entity.rs`, `src/event.rs`, `src/level.rs`, `src/panic.rs`, `src/server.rs`, and `src/live_host.rs`: typed parsed arguments with the raw args preserved, shared bus clones across threads, thread-local depth budgets, per-thread reset after contained panics, allocation-free zero-listener dispatch, the 64-record fault ring and its overflow policy, level listener counts, notification-versus-deny fault semantics, entity-data provenance and the fail-closed default, and the `Send + Sync` contract of `LiveServerHost`.
 
 The offline player lookup contract is covered by unit tests in `src/server.rs`: an offline registration resolved by name case-insensitively, the online fallback through the same handle, and `None` for unknown names and ids.
 

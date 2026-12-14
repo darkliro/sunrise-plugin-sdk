@@ -39,7 +39,7 @@ pub trait DynScheduler {
         &mut self,
         plugin: &str,
         schedule: TaskSchedule,
-        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
     fn cancel(&mut self, id: TaskId) -> SdkResult<()>;
     fn cancel_plugin(&mut self, plugin: &str) -> usize;
@@ -52,7 +52,7 @@ impl<S: Scheduler> DynScheduler for S {
         &mut self,
         plugin: &str,
         schedule: TaskSchedule,
-        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
         Scheduler::schedule(self, plugin, schedule, callback)
     }
@@ -303,10 +303,9 @@ pub trait CommandHost: ServerContext {
 /// Host-side surface the plugin manager drives; deliberately not implemented for mocks.
 pub trait PluginHost: ServerContext + CommandHost + FoliaHost {}
 
-/// `TestScheduler` stores `FnMut` callbacks that are `Send` but not `Sync`, so it keeps
-/// `MockServer` single-threaded. The scheduler queue here is reached through `&mut` only; the
-/// mutex makes the server shareable across threads without widening the public
-/// [`Scheduler::schedule`] callback bound (that `+ Sync` sweep is deferred to v4).
+/// The mutex lets `MockServer` stay `Sync` even though ticking a task needs `&mut` on the
+/// queue: concurrent callers take turns, and `Scheduler::schedule` callbacks are `Send + Sync`
+/// so the guarded `TestScheduler` is `Sync` too.
 struct SharedTestScheduler(Mutex<TestScheduler>);
 
 impl SharedTestScheduler {
@@ -324,7 +323,7 @@ impl DynScheduler for SharedTestScheduler {
         &mut self,
         plugin: &str,
         schedule: TaskSchedule,
-        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
         Scheduler::schedule(&mut *self.lock(), plugin, schedule, callback)
     }

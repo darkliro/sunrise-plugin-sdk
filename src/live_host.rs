@@ -882,28 +882,43 @@ mod tests {
     use crate::scheduler::TaskSchedule;
     use crate::world::MockWorld;
 
-    /// `LiveServerHost` stays `!Sync` until the v4 callback-sync sweep: it owns plugin and task
-    /// callbacks that are only `Send`, and `ServerContext` is `&mut` on the tick thread anyway.
-    /// Being `Send` is enough to build a host on one thread and drive it from another.
-    ///
-    /// The `!Sync` half is pinned by the compile-time assertion below, so adding a `+ Sync`
-    /// callback fails the build instead of silently widening the documented contract.
+    /// In v4 plugins, lifecycle handlers and every scheduler callback are `Send + Sync`, which is
+    /// what makes the host shareable across threads instead of merely movable between them. The
+    /// assertion below is the contract: dropping `Sync` from any stored callback fails the build.
     const _: fn() = || {
-        // `assert_not_impl_any!` in miniature: both impls apply when `LiveServerHost` is `Sync`,
-        // leaving the `_` in `AmbiguousIfSync<_>` ambiguous and turning the drift into an error.
-        trait AmbiguousIfSync<A> {
-            fn some_item() {}
-        }
-        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
-        impl<T: ?Sized + Sync> AmbiguousIfSync<Invalid> for T {}
-        struct Invalid;
-        let _ = <LiveServerHost as AmbiguousIfSync<_>>::some_item;
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LiveServerHost>();
+        assert_send_sync::<PluginRuntime>();
+        assert_send_sync::<MockServer>();
+        assert_send_sync::<EventBus>();
     };
 
     #[test]
-    fn live_server_host_is_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<LiveServerHost>();
+    fn a_host_reference_can_be_shared_across_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = LiveServerHost::new();
+        let reads = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    // Only a `&LiveServerHost` crosses into each thread.
+                    let _ = host.server().data_dir();
+                    let _ = host.feedback().len();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn live_server_host_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LiveServerHost>();
+        assert_send_sync::<PluginRuntime>();
+        assert_send_sync::<MockServer>();
+        assert_send_sync::<EventBus>();
     }
 
     #[test]

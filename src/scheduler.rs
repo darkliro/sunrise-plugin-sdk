@@ -74,7 +74,7 @@ pub trait Scheduler {
         &mut self,
         plugin: impl Into<String>,
         schedule: TaskSchedule,
-        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId>;
 
     fn cancel(&mut self, id: TaskId) -> SdkResult<()>;
@@ -90,7 +90,7 @@ struct ScheduledTask {
     plugin: String,
     next_run_tick: u64,
     period: Option<u64>,
-    callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+    callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
 }
 
 pub struct TestScheduler {
@@ -171,7 +171,7 @@ impl Scheduler for TestScheduler {
         &mut self,
         plugin: impl Into<String>,
         schedule: TaskSchedule,
-        callback: Box<dyn FnMut(&mut TaskHandle) + Send>,
+        callback: Box<dyn FnMut(&mut TaskHandle) + Send + Sync>,
     ) -> SdkResult<TaskId> {
         let (next_run_tick, period) = match schedule {
             TaskSchedule::Immediate => (self.current_tick, None),

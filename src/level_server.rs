@@ -22,7 +22,7 @@ use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::scheduler::TaskId;
 
 /// Deferred level work. The callback receives a fresh capability scoped to the same world.
-pub type LevelTask = Box<dyn FnMut(&mut dyn LevelServerContext) + Send>;
+pub type LevelTask = Box<dyn FnMut(&mut dyn LevelServerContext) + Send + Sync>;
 
 /// Narrow, world-scoped server capability offered to a level handler.
 ///

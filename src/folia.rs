@@ -95,11 +95,12 @@ impl FoliaTaskHandle {
     }
 }
 
-pub type OnceTask = Box<dyn FnOnce(&mut dyn ServerContext) + Send>;
-pub type RepeatingTask = Box<dyn FnMut(&mut dyn ServerContext, &mut FoliaTaskHandle) + Send>;
+pub type OnceTask = Box<dyn FnOnce(&mut dyn ServerContext) + Send + Sync>;
+pub type RepeatingTask = Box<dyn FnMut(&mut dyn ServerContext, &mut FoliaTaskHandle) + Send + Sync>;
 /// Runs on an async worker thread; the handle submits work back to a scheduler thread.
-pub type AsyncOnceTask = Box<dyn FnOnce(&FoliaSchedulerHandle) + Send>;
-pub type AsyncRepeatingTask = Box<dyn FnMut(&mut FoliaTaskHandle, &FoliaSchedulerHandle) + Send>;
+pub type AsyncOnceTask = Box<dyn FnOnce(&FoliaSchedulerHandle) + Send + Sync>;
+pub type AsyncRepeatingTask =
+    Box<dyn FnMut(&mut FoliaTaskHandle, &FoliaSchedulerHandle) + Send + Sync>;
 
 /// Scheduler a task submitted through [`FoliaSchedulerHandle`] is destined for.
 #[derive(Clone, Debug, PartialEq, Eq)]

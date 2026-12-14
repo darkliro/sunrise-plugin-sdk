@@ -4,8 +4,9 @@ All notable changes to `sunrise-plugin-sdk` are documented here. The format foll
 
 ## [4.0.0] - 2026-12-14
 
-Breaking release. Three API breaks: dispatch is fail-closed by construction, container access is
-only reachable through `ContainerWorld`, and every public enum is `#[non_exhaustive]`.
+Breaking release. Four API breaks: dispatch is fail-closed by construction, container access is
+only reachable through `ContainerWorld`, every public enum is `#[non_exhaustive]`, and plugins and
+callbacks are `Send + Sync`.
 
 ### Changed (breaking)
 
@@ -24,6 +25,14 @@ only reachable through `ContainerWorld`, and every public enum is `#[non_exhaust
 - **Public enums are `#[non_exhaustive]`.** Every public enum, plus `SdkError`, is
   `#[non_exhaustive]`, so downstream matches must include a wildcard arm.
   Migration: add the wildcard arm; a variant added in a minor release is additive.
+- **Plugins and callbacks are `Send + Sync`.** `Plugin`, `PluginBootstrap`, `LifecycleHandler`,
+  the `Scheduler`/`DynScheduler` task callback, the Folia task aliases (`OnceTask`,
+  `RepeatingTask`, `AsyncOnceTask`, `AsyncRepeatingTask`) and `LevelTask` all require `Sync` in
+  addition to `Send`. That is what makes `LiveServerHost` `Send + Sync`, pinned by a compile-time
+  assertion alongside `PluginRuntime`, `MockServer` and `EventBus`.
+  Migration: a plugin or callback capturing `Rc`, `RefCell` or `Cell` must move that state to
+  `Arc`/`Mutex` (or a thread-local, if it really is per-thread). Owned data and captures that were
+  already `Send + Sync` need no change.
 
 ### Added
 
