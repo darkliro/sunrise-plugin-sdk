@@ -2,6 +2,99 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [6.0.0] - 2026-12-14
+
+Breaking release. Crate version `6.0.0`, `CURRENT_API_VERSION` is `{ major: 6, minor: 0 }`. A 6.0
+host **rejects every 5.x plugin**, so re-pin to `v6.0.0` and re-declare `ApiVersion::new(6, 0)` in
+the same move. Every break has a migration section in
+[MIGRATING-5.x-TO-6.0.md](MIGRATING-5.x-TO-6.0.md).
+
+Release claim: "bulk mutation is usable from any slot (open/stage/flush from a command handler or a task callback); command-initiated scheduling is deferred (no owner is mintable outside a lifecycle hook)."
+
+### Changed (breaking)
+
+- **`ServerContext::batch_host` is a required method.** The new block-batch capability adds
+  `fn batch_host(&mut self) -> Option<&mut dyn BatchHost>;` with no default body. A host that
+  omits it does not compile; `None` is an explicit declaration that the host has no batch engine,
+  and `Some(host)` is the only way to open a batch. A `compile_fail,E0046` doctest on
+  `ServerContext::batch_host` pins the requirement. Every host implementation must add the method;
+  `ReferenceBatchHost` is the in-crate reference wiring over `LiveServerHost`.
+- **`BatchOwner` is owned and passed by reference.** `PluginContext::batch_owner()` mints an
+  owned, `Clone + Send + Sync + 'static` token with a crate-private constructor (unforgeability is
+  unchanged), and `open_batch`, `flush_batch`, and `revoke_batches` take `&BatchOwner`. A plugin
+  can store the token at enable and open/stage/flush batches from a command handler or a task
+  callback after the context is gone. `FoliaOwner`/`SchedulerOwner` remain borrowed and
+  lifecycle-bound. Release claim: "bulk mutation is usable from any slot (open/stage/flush from a command handler or a task callback); command-initiated scheduling is deferred (no owner is mintable outside a lifecycle hook)."
+- **`EntityDamageEvent` carries `{ world, pos }`.** `EntityDamageEvent`,
+  `EntityDamageByEntityEvent`, and `EntityDamageByBlockEvent` add `world: WorldId` and
+  `pos: BlockPos` locating the victim, and `SubEvent` copies both between parent and child. Update
+  struct literals; protection plugins can now query the region directly.
+- **Player health is `f64`.** `Player::health` and `set_health` changed from `f32` to `f64`,
+  matching `LivingEntity::health`; the old edge lost sub-`f32` precision from attribute-modified
+  max health and damage amounts. Hosts implementing `Player` must update both signatures and the
+  stored field; negative or non-finite values remain `SdkError::InvalidArgument`.
+- **`WorldId` preserves the original case.** `as_str()`, `AsRef<str>()`, `Display`, and serde now
+  keep the host-supplied case (`"MyWorld"`); 5.x lowercased them. Equality, ordering, and hashing
+  remain case-insensitive via the lowercase `key()` (`WorldId::key` is new), and the default-world
+  guard in `MockServer` is now case-insensitive for unload/delete. Migration: use `WorldId`
+  equality or `key()` for identity, not a lowercased `as_str()`.
+- **Scheduler rename: `schedule` → `schedule_without_server`.** `Scheduler::schedule` and
+  `DynScheduler::schedule` are renamed to `schedule_without_server`. This is a naming/ergonomics
+  break, not a hardening change: the signature, ownership token, and behaviour are unchanged, and
+  the callback still receives only `&mut TaskHandle` (use the Folia region/entity schedulers when a
+  callback needs `&mut dyn ServerContext`). Update call sites.
+- **Other required methods and shape changes.** `World` gains required `ray_trace` (blocks and
+  entities, clamped to `MAX_RAY_TRACE_DISTANCE`) and `with_player_entity`, plus defaulted
+  `with_entity_ref`; `RayTraceHit` gains `face` and makes `block`/`entity` optional. `Entity` gains
+  the required `pdc_mut` (and defaulted `with_pdc`). `CURRENT_API_VERSION` is `{ major: 6, minor: 0 }`,
+  so a 6.0 host rejects 5.x plugins until they re-declare `ApiVersion::new(6, 0)`.
+
+### Added
+
+- **Batch capability and events.** `BatchHost`, `BatchHandle`, `BatchOwner`, `BatchRegion`
+  (fallible ordered inclusive bounds, world-scoped overlap), `BatchOptions`
+  (`replace_block_entities`, `max_entries`, `per_block_veto`), `BatchReport` (`applied`,
+  `unchanged`, `block_entities_replaced`, `elapsed`), `capabilities(&mut dyn ServerContext)`, and
+  `ReferenceBatchHost` with the staged flat-buffer engine, atomic panic-safe flush, owner/region
+  re-validation, overlapping-batch refusal, and `revoke_batches`. New public constants:
+  `DEFAULT_MAX_ENTRIES`, `MAX_REGION_AXIS_SPAN`, `MAX_REGION_VOLUME`. `EventBus` gains
+  `subscribe_block_changes` and `has_batch_listeners`; the event side adds `BatchDiff`,
+  `BatchChange`, `BatchChanges`, `BatchEvent` (sticky veto, lazy ordered diff),
+  `BlockChangeEvent`, `dispatch_batch`, `MAX_VETO_EVENTS`, and `MAX_VETO_REPORT`.
+  `PluginContext::batch_owner()` and `PluginContext::capabilities()` expose the token and
+  diagnostics view.
+- **NBT and PDC persistence.** New `nbt` module with owned `NbtValue`, ordered `NbtCompound`
+  (typed getters, iteration, map operations), `NbtError`, and deterministic big-endian
+  `to_bytes`/`from_bytes` with depth, list homogeneity, and string-size limits (`MAX_DEPTH`,
+  `DEBUG_DEPTH`, `MAX_STRING_BYTES`). `PersistentDataContainer` gains `to_nbt`, `from_nbt`,
+  `to_bytes`, and `from_bytes`; `PdcValue` gains `to_nbt`/`from_nbt`.
+- **Capabilities and helpers.** `material` adds `Durability`, `MaterialEntry`,
+  `MaterialProperties`, and `MaterialTable` (including `vanilla_subset`). `geometry` adds `Aabb`,
+  `AabbHit`, `Vec3` arithmetic (`length`, `dot`, `cross`, `normalized`, `horizontal_distance`), and
+  `Location` offsets/rotation/vector operators. `entity` adds `EntityRef` (runtime `EntityId` or
+  player `PlayerId`, never truncating UUIDs), `MountSlot`, `Equipment`, `EquipmentHolder`, and
+  `MountEquipmentHolder`; `Entity::pdc_mut`/`with_pdc` are available on live entities. `feedback`
+  adds `MessageDelivery` and `RecordingMessageDelivery`. `inventory` adds `Inventory::get_contents`
+  / `set_contents` (snapshot semantics; length mismatch leaves the inventory unchanged) and
+  `InventoryView::set_title`. `world` makes `MAX_RAY_TRACE_DISTANCE` public, adds entity ray tracing
+  and `MockWorld::spawn_player_entity`.
+- **Prelude exports.** `VecMessageSink`, `PlayerInteractEvent`, `SignChangeEvent`, and
+  `InteractAction` are now exported (the two event types and action also from `events`), along with
+  the 6.0 batch, NBT, material, geometry, equipment, message-delivery, `capabilities`, and
+  `ReferenceBatchHost` surface as appropriate.
+- **Async Folia callback ownership.** `AsyncOnceTask`/`AsyncRepeatingTask` callbacks receive an
+  owner-bound `FoliaSchedulerHandle`, so submissions made inside them are charged to the scheduling
+  plugin's `MAX_PENDING_TASKS` budget and withdrawn by `FoliaHost::cancel_plugin`.
+
+### Changed
+
+- **Command tab completion filters by prefix.** `CommandDispatcher::tab_complete` now filters each
+  completer's suggestions by the current prefix (case-insensitive prefix check, preserving the
+  completer's casing) instead of returning them unfiltered.
+- **Inventory title precedence and refresh.** `Player::open_inventory` prefers a title set on the
+  inventory with `Inventory::with_title` and uses the argument as fallback; an open view can be
+  retitled in place with `InventoryView::set_title`.
+
 ## [5.0.0] - 2026-12-14
 
 Breaking release. Five changes stop a plugin compiling or loading. The crate version is `5.0.0`

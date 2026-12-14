@@ -85,15 +85,21 @@ pub mod world;
 pub mod world_services;
 
 pub mod prelude {
-    pub use crate::actor::{CommandActor, MessageSink};
+    pub use crate::actor::{CommandActor, MessageSink, VecMessageSink};
     pub use crate::admin::{BanEntry, BanList, BanType, OperatorList, ServerStatus, Whitelist};
     pub use crate::attribute::{
         Attribute, AttributeInstance, AttributeModifier, AttributeOperation,
+    };
+    pub use crate::batch::{
+        DEFAULT_MAX_ENTRIES, MAX_REGION_AXIS_SPAN, MAX_REGION_VOLUME, ReferenceBatchHost,
     };
     pub use crate::block_data::{Axis, BisectedHalf, BlockEntityData, BlockFace};
     pub use crate::brigadier::{
         ArgumentType, BlockPositionArg, CommandParseError, CoordAxis, EntitySelector,
         EntitySelectorKind, ParsedArg, ParsedArgs,
+    };
+    pub use crate::capabilities::{
+        BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport, capabilities,
     };
     pub use crate::combat::{DamageCause, DamageSource};
     pub use crate::command::{
@@ -108,26 +114,30 @@ pub mod prelude {
     };
     pub use crate::data_components::{DataComponentMap, ItemRarity};
     pub use crate::entity::{
-        Entity, EntityId, EntityUuid, EquipmentSlot, EquipmentSlotGroup, LivingEntity, SpawnReason,
+        Entity, EntityId, EntityRef, EntityUuid, Equipment, EquipmentHolder, EquipmentSlot,
+        EquipmentSlotGroup, LivingEntity, MountEquipmentHolder, MountSlot, SpawnReason,
     };
     pub use crate::environment::{
         Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
     };
     pub use crate::error::{SdkError, SdkResult};
     pub use crate::event::{
-        Cancellable, CustomPluginEvent, EventBus, EventOwner, EventPriority, SubEvent,
-        SubscriptionId, dispatch_event, dispatch_event_observe, dispatch_sub_event,
-        dispatch_sub_event_observe,
+        BatchChange, BatchChanges, BatchDiff, BatchEvent, BlockChangeEvent, Cancellable,
+        CustomPluginEvent, EventBus, EventOwner, EventPriority, MAX_VETO_EVENTS, MAX_VETO_REPORT,
+        SubEvent, SubscriptionId, dispatch_batch, dispatch_event, dispatch_event_observe,
+        dispatch_sub_event, dispatch_sub_event_observe,
     };
     pub use crate::events::{
         AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,
-        EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, EventResult, InventoryClickEvent,
-        InventoryCloseEvent, InventoryOpenEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
+        EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent, EventResult, InteractAction,
+        InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent, PlayerInteractEvent,
+        PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent, SignChangeEvent,
     };
     pub use crate::feedback::{
-        BossBar, BossBarColor, BossBarFlag, BossBarStyle, FeedbackSink, Particle, Sound,
-        SoundCategory, Title,
+        BossBar, BossBarColor, BossBarFlag, BossBarStyle, FeedbackSink, MessageDelivery, Particle,
+        RecordingMessageDelivery, Sound, SoundCategory, Title,
     };
+    pub use crate::geometry::{Aabb, AabbHit};
     pub use crate::level::{LevelContext, LevelServerContext, LevelTask, dispatch_level_event};
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{
@@ -149,6 +159,10 @@ pub mod prelude {
     };
     pub use crate::live_host::{LiveServerBackend, LiveServerHost, PluginRuntime};
     pub use crate::manager::{Plugin, PluginContext, PluginManager, PluginState};
+    pub use crate::material::{Durability, MaterialEntry, MaterialProperties, MaterialTable};
+    pub use crate::nbt::{
+        DEBUG_DEPTH, MAX_DEPTH, MAX_STRING_BYTES, NbtCompound, NbtError, NbtValue,
+    };
     pub use crate::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
     pub use crate::permission::{
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
@@ -178,7 +192,8 @@ pub mod prelude {
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
     pub use crate::world::{
-        BlockState, ContainerWorld, EntitySnapshot, MockWorld, RayTraceHit, World,
+        BlockState, ContainerWorld, EntitySnapshot, MAX_RAY_TRACE_DISTANCE, MockWorld, RayTraceHit,
+        World,
     };
     pub use crate::world_services::{
         BoundingBox, CuboidRegion, EconomyProvider, GameMode, PlaceholderResolver,

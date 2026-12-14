@@ -4,15 +4,17 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 5.0.0
+- **Version:** 6.0.0
 - **Toolchain:** edition 2024, `rust-version = "1.88"` (MSRV)
 - **License:** MIT
 - **Default features:** none
 - **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
 
-Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four API breaks, the now-required `api_version`, the per-plugin config move, the 5.0 flag day, and how a plugin actually gets loaded.
+Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four 4.0 API breaks, the now-required `api_version`, the per-plugin config move, and the 5.0 flag day. Upgrading from 5.x? See [MIGRATING-5.x-TO-6.0.md](MIGRATING-5.x-TO-6.0.md) for the 6.0 breaks.
 
-**5.0 is a coordinated flag day.** A 5.0 host rejects every 4.x plugin, so upgrading the SDK is not a rolling change: every plugin, including third-party plugins, must re-pin to `v5.0.0` and re-declare `ApiVersion::new(5, 0)` in the same move.
+**6.0 is a coordinated flag day.** A 6.0 host rejects every 5.x plugin, so upgrading the SDK is not a rolling change: every plugin, including third-party plugins, must re-pin to `v6.0.0` and re-declare `ApiVersion::new(6, 0)` in the same move.
+
+Release claim for 6.0: "bulk mutation is usable from any slot (open/stage/flush from a command handler or a task callback); command-initiated scheduling is deferred (no owner is mintable outside a lifecycle hook)."
 
 ## Design philosophy
 
@@ -32,12 +34,12 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v5.0.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v6.0.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v5.0.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v6.0.0", features = ["serde"] }
 ```
 
-Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and a 5.0 host accepts only the `5.x` major (minor no newer than its own): it **rejects every 4.x plugin**, so the ecosystem re-declares `ApiVersion::new(5, 0)` together.
+Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and a 6.0 host accepts only the `6.x` major (minor no newer than its own): it **rejects every 5.x plugin**, so the ecosystem re-declares `ApiVersion::new(6, 0)` together.
 
 ```rust
 use std::sync::Arc;
@@ -51,7 +53,7 @@ struct WelcomePlugin {
 impl WelcomePlugin {
     fn new() -> Self {
         let mut meta = PluginMeta::new("welcome", "1.0.0")
-            .with_api_version(ApiVersion::new(5, 0));
+            .with_api_version(ApiVersion::new(6, 0));
         meta.authors.push("you".to_owned());
         Self { meta }
     }
@@ -123,12 +125,12 @@ fn main() -> SdkResult<()> {
 Sunrise plugins are compiled into the host. A plugin is a Rust crate the server depends on; the host's build produces one server binary that contains the plugin, and the host registers each compiled plugin type with `PluginManager` before `enable_all` (the Sunrise host does this from its built-in plugin list at boot). There is no dynamic library to drop into a plugin folder and no runtime plugin loader:
 
 - **No drop-in install.** A plugin that is not compiled into the host binary and registered there is never loaded. Copying a `.so`, `.dll`, `.dylib`, or a config file next to the server does nothing.
-- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v5.0.0` tag is a build-time dependency, not an artifact a server loads at runtime.
+- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v6.0.0` tag is a build-time dependency, not an artifact a server loads at runtime.
 - **Data and config outlive the binary.** `plugins/<name>/` (data directory) and the per-plugin config store under it survive a rebuild, so a plugin upgrade keeps its state.
 
 ## Scaffold a new plugin
 
-`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(5, 0)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
+`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(6, 0)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
 
 ```sh
 ./tools/scaffold.sh my-plugin              # creates ./my-plugin
@@ -155,7 +157,9 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 | `register_service(Arc<T>)` | Publish a typed service other plugins can resolve. |
 | `register_command(spec, handler)` / `register_command_with_completer(...)` | Owner-bound command registration. |
 | `folia_handle()` | `FoliaSchedulerHandle` whose pending submissions are withdrawn on disable. |
-| `folia_owner()` / `scheduler_owner()` / `event_owner()` / `service_owner()` | Unforgeable owner tokens, minted only by the context. |
+| `folia_owner()` / `scheduler_owner()` / `event_owner()` / `service_owner()` | Unforgeable borrowed owner tokens, minted only by the context. |
+| `batch_owner()` | Owned, `Clone + 'static` `BatchOwner` token for `ServerContext::batch_host()` batches; usable from command handlers and task callbacks. |
+| `capabilities()` | Diagnostics-only list of optional capabilities probed through the typed accessors. |
 | `dispatch(&mut event)` | Dispatch through the host event bus with depth limits. |
 
 Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a context for another plugin's name; the compile-fail doctests in the source enforce it.
@@ -164,7 +168,7 @@ Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a contex
 
 ## Architecture & Security contract
 
-The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v5.0) without weakening those guarantees.
+The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v6.0) without weakening those guarantees.
 
 ### Unforgeable owner tokens
 
@@ -246,6 +250,35 @@ Command registration is owner-checked across both primary names and aliases:
 
 The host still mutates through `&mut` — the tick thread is the single writer — so `Sync` lets other threads share a `&LiveServerHost` (read host state, or clone the interior-mutability handles it exposes), not run the tick loop concurrently. Plugins that captured `Rc`, `RefCell` or `Cell` need `Arc`/`Mutex` instead; see [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md).
 
+## 6.0 capabilities
+
+- **Bulk block mutation.** `ServerContext::batch_host()` is a required accessor returning
+  `Option<&mut dyn BatchHost>`; `PluginContext::batch_owner()` mints the owned, `'static`
+  `BatchOwner`. `BatchHost::open_batch` leases one `BatchRegion` in one world; `BatchHandle`
+  stages `set_block` writes without touching the world; `flush_batch` applies all or nothing,
+  panic-safely, dispatching one lazy `BatchEvent` before the first write (with an opt-in, capped
+  `BlockChangeEvent` per-block stream via `BatchOptions::per_block_veto`). `BatchReport` reports
+  `applied`, `unchanged`, `block_entities_replaced`, and `elapsed`; `revoke_batches` releases every
+  batch an owner holds. `ReferenceBatchHost` is the in-crate reference implementation.
+- **NBT and PDC persistence.** `nbt` provides owned `NbtValue`, ordered `NbtCompound`, and the
+  big-endian `NbtError`-checked byte form (`to_bytes`/`from_bytes`); `PersistentDataContainer` and
+  `PdcValue` convert to and from NBT (`to_nbt`/`from_nbt`) and bytes
+  (`to_bytes`/`from_bytes`).
+- **Host capabilities and mocks.** `capabilities(&mut dyn ServerContext)` and
+  `PluginContext::capabilities()` derive the diagnostics view from typed accessors;
+  `MaterialProperties`/`MaterialTable`, `Geometry` helpers (`Aabb`, `Vec3`, `Location`), `EntityRef`
+  and equipment traits (`Equipment`, `EquipmentHolder`, `MountEquipmentHolder`), ray tracing
+  (`World::ray_trace`/`ray_trace_blocks`, `RayTraceHit`), `MessageDelivery`/`RecordingMessageDelivery`,
+  and inventory snapshots (`get_contents`/`set_contents`, `InventoryView::set_title`) round out the
+  6.0 surface.
+- **Damage payloads and health.** `EntityDamageEvent` (and its `ByEntity`/`ByBlock` sub-events)
+  carry `world` and `pos`; `Player::health`/`set_health` use `f64`, matching `LivingEntity`.
+- **World identity and scheduler naming.** `WorldId` preserves the original case through
+  `as_str()`/`Display`/serde while comparing and hashing case-insensitively (`key()` is the
+  lowercase key); the default-world guard is case-insensitive. `Scheduler::schedule` is renamed
+  `schedule_without_server` on `Scheduler`/`DynScheduler` — a naming/ergonomics change, not a
+  hardening change; the signature and ownership guarantees are unchanged.
+
 ## Feature flags
 
 | Feature | Default | Effect |
@@ -292,7 +325,7 @@ There are no `#[ignore]`d tests.
 
 This repository is the standalone home of the SDK. The intended integration path is:
 
-1. Vendor or depend on this crate at the `v5.0.0` tag.
+1. Vendor or depend on this crate at the `v6.0.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, and logger.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.

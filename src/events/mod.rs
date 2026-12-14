@@ -11,15 +11,16 @@ pub mod world;
 pub use block::{
     BlockBreakEvent, BlockDispenseEvent, BlockFertilizeEvent, BlockFormEvent,
     BlockPistonExtendEvent, BlockPistonRetractEvent, BlockPlaceEvent, CampfireStartEvent,
+    SignChangeEvent,
 };
 pub use entity::{EntityChangeBlockEvent, EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent};
 pub use inventory::{
     InventoryClickEvent, InventoryCloseEvent, InventoryMoveItemEvent, InventoryOpenEvent,
 };
 pub use player::{
-    AsyncChatEvent, AsyncPlayerPreLoginEvent, ChatRenderer, EventResult,
+    AsyncChatEvent, AsyncPlayerPreLoginEvent, ChatRenderer, EventResult, InteractAction,
     PlayerArmorStandManipulateEvent, PlayerBucketEmptyEvent, PlayerBucketFillEvent,
-    PlayerItemBreakEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerPickupArrowEvent,
-    PlayerQuitEvent, PlayerRegisterChannelEvent, PlayerTakeLecternBookEvent,
-    PlayerUnregisterChannelEvent, PluginMessageEvent,
+    PlayerInteractEvent, PlayerItemBreakEvent, PlayerJoinEvent, PlayerMoveEvent,
+    PlayerPickupArrowEvent, PlayerQuitEvent, PlayerRegisterChannelEvent,
+    PlayerTakeLecternBookEvent, PlayerUnregisterChannelEvent, PluginMessageEvent,
 };

@@ -1,5 +1,7 @@
 # Migrating a plugin from 3.x to 5.0
 
+> Upgrading from 5.x to 6.0? See [MIGRATING-5.x-TO-6.0.md](MIGRATING-5.x-TO-6.0.md).
+
 For a plugin that already depends on `sunrise-plugin-sdk` and must build against **5.0.0**. Only
 the changes that stop it compiling or loading are here. The four 4.0.0 breaks have no shims, 4.1.0
 adds two behaviour changes on top, and 5.0.0 makes the 4.x surface non-negotiable: a 5.0 host

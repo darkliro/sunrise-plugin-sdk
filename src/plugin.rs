@@ -26,13 +26,14 @@ pub struct ApiVersion {
 /// API version implemented by this crate.
 ///
 /// The host accepts a plugin that shares its major and requires a minor at most the host's, so a
-/// 5.0 host accepts 5.0 plugins and rejects every 4.x plugin. The v5 cut is a coordinated flag
-/// day, not a rolling upgrade: `ctx.config()` is scoped per plugin and scheduler registration is
-/// owner-bound, both silent-data-corruption class breaks that a 4.x plugin cannot survive. Every
-/// plugin that wants to load on a 5.0 host must re-declare `ApiVersion::new(5, 0)` in its
+/// 6.0 host accepts 6.0 plugins and rejects every 5.x plugin. The v6 cut is a coordinated flag
+/// day, not a rolling upgrade: the batch capability adds a required `ServerContext` method, damage
+/// events carry the victim's world and position, player health is `f64`, `WorldId` preserves case
+/// while comparing case-insensitively, and the server-less scheduler entry point is renamed. Every
+/// plugin that wants to load on a 6.0 host must re-declare `ApiVersion::new(6, 0)` in its
 /// `PluginMeta`; because the major changes, the mismatch surfaces at enable time with an
 /// actionable error instead of adapting silently.
-pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 5, minor: 0 };
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 6, minor: 0 };
 
 impl ApiVersion {
     pub const fn new(major: u16, minor: u16) -> Self {
@@ -276,15 +277,17 @@ mod tests {
     #[test]
     fn api_version_compatibility_matrix() {
         let host = CURRENT_API_VERSION;
-        assert_eq!(host, ApiVersion::new(5, 0));
-        assert!(ApiVersion::new(5, 0).is_compatible_with(host));
-        // A 5.0 host rejects the whole 4.x line: the 5.0 cut is a flag day, so there is no
-        // rolling upgrade and no minor of 4.x is accepted.
+        assert_eq!(host, ApiVersion::new(6, 0));
+        assert!(ApiVersion::new(6, 0).is_compatible_with(host));
+        // A 6.0 host rejects the whole 5.x line: the 6.0 cut is a flag day, so there is no
+        // rolling upgrade and no minor of 5.x is accepted.
+        assert!(!ApiVersion::new(5, 0).is_compatible_with(host));
+        assert!(!ApiVersion::new(5, 1).is_compatible_with(host));
         assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(4, 1).is_compatible_with(host));
         assert!(!ApiVersion::new(4, 2).is_compatible_with(host));
-        assert!(!ApiVersion::new(6, 0).is_compatible_with(host));
-        // The 4.0.0 breaks are not survivable, so a 3.x plugin is rejected rather than adapted.
+        assert!(!ApiVersion::new(6, 1).is_compatible_with(host));
+        // The 4.0/5.0 breaks are not survivable, so older majors are rejected rather than adapted.
         assert!(!ApiVersion::new(3, 8).is_compatible_with(host));
         assert!(!ApiVersion::new(3, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(2, 4).is_compatible_with(host));
