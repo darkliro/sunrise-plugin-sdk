@@ -4,7 +4,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::capabilities::{BatchOwner, HostTeardownToken};
+use crate::capabilities::{
+    AdvancementOwner, BatchOwner, EnchantmentOwner, HostTeardownToken, LootOwner,
+};
 use crate::chunk_world::ChunkTicketOwner;
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::{ConfigStore, ScopedConfigStore};
@@ -164,6 +166,21 @@ impl<'a> PluginContext<'a> {
     /// Owner token for [`ServerContext::effect_host`].
     pub fn effect_owner(&self) -> EffectOwner {
         EffectOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::advancement_host`].
+    pub fn advancement_owner(&self) -> AdvancementOwner {
+        AdvancementOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::loot_host`].
+    pub fn loot_owner(&self) -> LootOwner {
+        LootOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::enchantment_host`].
+    pub fn enchantment_owner(&self) -> EnchantmentOwner {
+        EnchantmentOwner::with_generation(self.plugin_name, self.generation)
     }
 
     /// Owner token for [`ServerContext::custom_entity_host`].
@@ -714,11 +731,23 @@ impl PluginManager {
         if let Some(entities) = server.custom_entity_host() {
             let _ = entities.cleanup_plugin(&HostTeardownToken::new(), name);
         }
-        // 10. open inventory transactions
+        // 10. plugin advancements
+        if let Some(advancements) = server.advancement_host() {
+            let _ = advancements.cleanup_plugin(&HostTeardownToken::new(), name);
+        }
+        // 11. generated loot
+        if let Some(loot) = server.loot_host() {
+            let _ = loot.cleanup_plugin(&HostTeardownToken::new(), name);
+        }
+        // 12. plugin enchantments
+        if let Some(enchantments) = server.enchantment_host() {
+            let _ = enchantments.cleanup_plugin(&HostTeardownToken::new(), name);
+        }
+        // 13. open inventory transactions
         if let Some(txs) = server.inventory_tx_host() {
             let _ = txs.abort_plugin_transactions(&HostTeardownToken::new(), name);
         }
-        // 11. plugin network channels and commands
+        // 14. plugin network channels and commands
         if let Some(network) = server.network_host() {
             let _ = network.unregister_plugin_channels(&HostTeardownToken::new(), name);
         }
@@ -1523,8 +1552,7 @@ mod tests {
         let latest = Arc::new(Mutex::new(None));
         let mut manager = PluginManager::new();
         manager.register(Box::new(CapturePlugin {
-            meta: PluginMeta::new("captured", "1.0.0")
-                .with_api_version(ApiVersion::new(8, 0)),
+            meta: PluginMeta::new("captured", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             latest: Arc::clone(&latest),
         }))?;
 

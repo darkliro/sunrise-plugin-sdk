@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
+use crate::advancement::AdvancementHost;
 use crate::capabilities::BatchHost;
 use crate::chunk_world::ChunkWorldHost;
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
@@ -12,6 +13,7 @@ use crate::config::{ConfigStore, MemoryConfigStore};
 use crate::custom_entity::CustomEntityHost;
 use crate::display::DisplayHost;
 use crate::effect::EffectHost;
+use crate::enchantment::EnchantmentHost;
 use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
 use crate::event::EventBus;
@@ -24,6 +26,7 @@ use crate::hologram::HologramHost;
 use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::inventory_tx::InventoryTxHost;
 use crate::lifecycle::{PluginLogger, RecordingLogger};
+use crate::loot::LootHost;
 use crate::network::NetworkHost;
 use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
@@ -297,6 +300,21 @@ pub trait ServerContext {
 
     /// Required hologram capability accessor; no default body.
     fn hologram_host(&mut self) -> Option<&mut dyn HologramHost>;
+
+    /// Additive 8.x advancement capability accessor; defaults to `None` for 8.0 hosts.
+    fn advancement_host(&mut self) -> Option<&mut dyn AdvancementHost> {
+        None
+    }
+
+    /// Additive 8.x loot capability accessor; defaults to `None` for 8.0 hosts.
+    fn loot_host(&mut self) -> Option<&mut dyn LootHost> {
+        None
+    }
+
+    /// Additive 8.x enchantment capability accessor; defaults to `None` for 8.0 hosts.
+    fn enchantment_host(&mut self) -> Option<&mut dyn EnchantmentHost> {
+        None
+    }
 
     /// Resolves a runtime entity id to a player id in O(1) when it is a player entity.
     fn player_by_entity(&self, id: EntityId) -> Option<PlayerId>;

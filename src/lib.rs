@@ -38,6 +38,7 @@
 
 pub mod actor;
 pub mod admin;
+pub mod advancement;
 pub mod attribute;
 pub mod batch;
 pub mod block_data;
@@ -53,6 +54,7 @@ pub mod custom_entity;
 pub mod data_components;
 pub mod display;
 pub mod effect;
+pub mod enchantment;
 pub mod entity;
 pub mod entity_ext;
 pub mod environment;
@@ -72,6 +74,7 @@ pub mod level;
 pub mod level_server;
 pub mod lifecycle;
 pub mod live_host;
+pub mod loot;
 pub mod manager;
 pub mod material;
 pub mod nbt;
@@ -95,6 +98,7 @@ pub mod world_services;
 pub mod prelude {
     pub use crate::actor::{CommandActor, MessageSink, VecMessageSink};
     pub use crate::admin::{BanEntry, BanList, BanType, OperatorList, ServerStatus, Whitelist};
+    pub use crate::advancement::{AdvancementHandle, AdvancementHost, AdvancementRequest};
     pub use crate::attribute::{
         Attribute, AttributeInstance, AttributeModifier, AttributeOperation,
     };
@@ -113,8 +117,8 @@ pub mod prelude {
         ChunkTicketId, ChunkWorldConfig, ChunkWorldEngine, ChunkWorldHost,
         DEFAULT_CHUNK_GEN_TICK_BUDGET, DEFAULT_GLOBAL_TICKET_CAP,
         DEFAULT_MAX_LOADED_CHUNKS_PER_WORLD, DEFAULT_MAX_QUEUED_PREGEN_JOBS,
-        DEFAULT_MAX_TICKETS_PER_PLUGIN, PregenJobId, PregenRequest, PregenStatus,
-        PregenTickReport, WorldCreateOptions,
+        DEFAULT_MAX_TICKETS_PER_PLUGIN, PregenJobId, PregenRequest, PregenStatus, PregenTickReport,
+        WorldCreateOptions,
     };
     pub use crate::combat::{DamageCause, DamageSource};
     pub use crate::command::{
@@ -136,13 +140,14 @@ pub mod prelude {
         BossBarHandle, DisplayEngine, DisplayHost, DisplayPacket, PacketBudget, SidebarHandle,
         TICKS_PER_SECOND, TeamSortOrder, TeamSpec,
     };
-    pub use crate::entity::{
-        Entity, EntityId, EntityRef, EntityUuid, Equipment, EquipmentHolder, EquipmentSlot,
-        EquipmentSlotGroup, LivingEntity, MountEquipmentHolder, MountSlot, SpawnReason,
-    };
     pub use crate::effect::{
         EffectEngine, EffectHost, EffectPacket, MAX_EFFECT_PACKETS_PER_SECOND,
         MAX_PENDING_EFFECT_PACKETS,
+    };
+    pub use crate::enchantment::{EnchantmentHandle, EnchantmentHost, EnchantmentRequest};
+    pub use crate::entity::{
+        Entity, EntityId, EntityRef, EntityUuid, Equipment, EquipmentHolder, EquipmentSlot,
+        EquipmentSlotGroup, LivingEntity, MountEquipmentHolder, MountSlot, SpawnReason,
     };
     pub use crate::entity_ext::Projectile;
     pub use crate::environment::{
@@ -194,6 +199,7 @@ pub mod prelude {
         PluginBootstrap, PluginLogger, RecordingLogger,
     };
     pub use crate::live_host::{LiveServerBackend, LiveServerHost, PluginRuntime};
+    pub use crate::loot::{LootHandle, LootHost, LootRequest};
     pub use crate::manager::{Plugin, PluginContext, PluginManager, PluginState};
     pub use crate::material::{Durability, MaterialEntry, MaterialProperties, MaterialTable};
     pub use crate::nbt::{

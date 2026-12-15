@@ -1,7 +1,7 @@
 //! Optional host capabilities, reached through typed seams.
 //!
-//! A capability is a trait a host *may* implement (today: [`BatchHost`]). A plugin discovers it
-//! through a required accessor on [`ServerContext`], never through a string:
+//! A capability is a trait a host *may* implement. A plugin discovers it through a typed
+//! accessor on [`ServerContext`], never through a string:
 //!
 //! ```ignore
 //! fn batch_host(&mut self) -> Option<&mut dyn BatchHost>;
@@ -23,11 +23,13 @@
 //! | An invalid region is refused, never normalised | `batch_region_rejects_inverted_corners` test |
 //! | Overlapping regions are refused, never ordered | `BatchRegion::overlaps` tests (inclusive bounds, world-scoped) plus the [`BatchHost`] contract |
 //!
-//! # SemVer: adding a capability is a MAJOR change
+//! # Core capabilities vs additive 8.x capabilities
 //!
-//! Every capability adds a required method to [`ServerContext`], so every host implementation
-//! outside this crate stops compiling until it answers. That ripple *is* the mechanism - a host
-//! cannot silently lack a capability - which is why a capability lands only in a major release.
+//! Core 8.0 capabilities have required [`ServerContext`] accessors with no default body, so every
+//! host implementation outside this crate must answer explicitly; adding one is a major change.
+//! Additive `8.x` optional capabilities instead use default `-> None` accessors plus a probe in
+//! [`capabilities`], preserving the 8.0 stability guarantee: an existing 8.0 host never breaks
+//! when a new optional capability lands.
 //!
 //! # Adding a capability (the shape the others follow)
 //!
@@ -75,6 +77,21 @@ crate::plugin::define_owned_owner!(
     /// fn takes(_: BatchOwner) {}
     /// ```
     BatchOwner
+);
+
+crate::plugin::define_owned_owner!(
+    /// Owned, generation-tagged advancement token; only [`PluginContext`](crate::manager::PluginContext) mints one.
+    AdvancementOwner
+);
+
+crate::plugin::define_owned_owner!(
+    /// Owned, generation-tagged loot token; only [`PluginContext`](crate::manager::PluginContext) mints one.
+    LootOwner
+);
+
+crate::plugin::define_owned_owner!(
+    /// Owned, generation-tagged enchantment token; only [`PluginContext`](crate::manager::PluginContext) mints one.
+    EnchantmentOwner
 );
 
 /// Host-only token that gates plugin teardown methods on the capability traits.
@@ -273,6 +290,9 @@ pub trait BatchHost {
 /// never become a feature gate that diverges from the seam.
 pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     let mut names = Vec::new();
+    if host.advancement_host().is_some() {
+        names.push("advancement");
+    }
     if host.batch_host().is_some() {
         names.push("batch");
     }
@@ -288,11 +308,17 @@ pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     if host.effect_host().is_some() {
         names.push("effect");
     }
+    if host.enchantment_host().is_some() {
+        names.push("enchantment");
+    }
     if host.hologram_host().is_some() {
         names.push("hologram");
     }
     if host.inventory_tx_host().is_some() {
         names.push("inventory_tx");
+    }
+    if host.loot_host().is_some() {
+        names.push("loot");
     }
     if host.network_host().is_some() {
         names.push("network");
@@ -310,8 +336,17 @@ const _: fn() = || {
     // context that minted it is gone.
     fn assert_owned<T: Clone + Send + Sync + 'static>() {}
     assert_owned::<BatchOwner>();
+    assert_owned::<AdvancementOwner>();
+    assert_owned::<LootOwner>();
+    assert_owned::<EnchantmentOwner>();
 
-    fn object_safe(_accessor: Option<&mut dyn BatchHost>) {}
+    fn object_safe(
+        _advancement: Option<&mut dyn crate::advancement::AdvancementHost>,
+        _batch: Option<&mut dyn BatchHost>,
+        _enchantment: Option<&mut dyn crate::enchantment::EnchantmentHost>,
+        _loot: Option<&mut dyn crate::loot::LootHost>,
+    ) {
+    }
     let _ = object_safe;
 };
 
@@ -343,8 +378,8 @@ mod tests {
     use crate::world::{BlockState, World};
 
     use super::{
-        BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport,
-        HostTeardownToken, capabilities,
+        AdvancementOwner, BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion,
+        BatchReport, EnchantmentOwner, HostTeardownToken, LootOwner, capabilities,
     };
 
     /// A host that answers `batch_host` from a field, so the diagnostics view can be flipped.
@@ -614,6 +649,90 @@ mod tests {
         }
     }
 
+    impl crate::advancement::AdvancementHost for SeamDummy {
+        fn award_advancement(
+            &mut self,
+            _: &AdvancementOwner,
+            _: crate::advancement::AdvancementRequest,
+        ) -> SdkResult<crate::advancement::AdvancementHandle> {
+            unimplemented!()
+        }
+        fn revoke_advancement(
+            &mut self,
+            _: &AdvancementOwner,
+            _: crate::advancement::AdvancementHandle,
+        ) -> SdkResult<bool> {
+            unimplemented!()
+        }
+        fn advancement_progress(
+            &self,
+            _: &AdvancementOwner,
+            _: PlayerId,
+            _: &crate::pdc::NamespacedKey,
+        ) -> Option<crate::progression::AdvancementProgress> {
+            None
+        }
+        fn advancement_count(&self, _: &AdvancementOwner) -> usize {
+            0
+        }
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
+            0
+        }
+    }
+
+    impl crate::loot::LootHost for SeamDummy {
+        fn generate_loot(
+            &mut self,
+            _: &LootOwner,
+            _: crate::loot::LootRequest,
+        ) -> SdkResult<crate::loot::LootHandle> {
+            unimplemented!()
+        }
+        fn take_loot(
+            &mut self,
+            _: &LootOwner,
+            _: crate::loot::LootHandle,
+        ) -> SdkResult<Vec<crate::item::ItemStack>> {
+            unimplemented!()
+        }
+        fn pending_loot_count(&self, _: &LootOwner) -> usize {
+            0
+        }
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
+            0
+        }
+    }
+
+    impl crate::enchantment::EnchantmentHost for SeamDummy {
+        fn apply_enchantment(
+            &mut self,
+            _: &EnchantmentOwner,
+            _: crate::enchantment::EnchantmentRequest,
+        ) -> SdkResult<crate::enchantment::EnchantmentHandle> {
+            unimplemented!()
+        }
+        fn remove_enchantment(
+            &mut self,
+            _: &EnchantmentOwner,
+            _: crate::enchantment::EnchantmentHandle,
+        ) -> SdkResult<bool> {
+            unimplemented!()
+        }
+        fn enchanted_item(
+            &self,
+            _: &EnchantmentOwner,
+            _: crate::enchantment::EnchantmentHandle,
+        ) -> Option<crate::item::ItemStack> {
+            None
+        }
+        fn enchantment_count(&self, _: &EnchantmentOwner) -> usize {
+            0
+        }
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
+            0
+        }
+    }
+
     impl crate::inventory_tx::InventoryTxHost for SeamDummy {
         fn begin_transaction(
             &mut self,
@@ -727,6 +846,18 @@ mod tests {
         }
 
         fn hologram_host(&mut self) -> Option<&mut dyn crate::hologram::HologramHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn advancement_host(&mut self) -> Option<&mut dyn crate::advancement::AdvancementHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn loot_host(&mut self) -> Option<&mut dyn crate::loot::LootHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn enchantment_host(&mut self) -> Option<&mut dyn crate::enchantment::EnchantmentHost> {
             self.seams.then_some(&mut self.dummy)
         }
 
@@ -1031,13 +1162,16 @@ mod tests {
         assert_eq!(
             capabilities(&mut all),
             vec![
+                "advancement",
                 "batch",
                 "chunk_world",
                 "custom_entity",
                 "display",
                 "effect",
+                "enchantment",
                 "hologram",
                 "inventory_tx",
+                "loot",
                 "network",
             ]
         );
@@ -1194,7 +1328,9 @@ mod wave0_contracts {
         fn network_host(&mut self) -> Option<&mut dyn NetworkHost> {
             None
         }
-        fn custom_entity_host(&mut self) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
+        fn custom_entity_host(
+            &mut self,
+        ) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
             None
         }
         fn effect_host(&mut self) -> Option<&mut dyn crate::effect::EffectHost> {
@@ -1339,6 +1475,9 @@ mod wave0_contracts {
         display: DisplayOwner,
         inventory: InventoryTxOwner,
         network: NetworkOwner,
+        advancement: crate::capabilities::AdvancementOwner,
+        loot: crate::capabilities::LootOwner,
+        enchantment: crate::capabilities::EnchantmentOwner,
     }
 
     struct TokenPlugin {
@@ -1359,6 +1498,9 @@ mod wave0_contracts {
                 display: ctx.display_owner(),
                 inventory: ctx.inventory_tx_owner(),
                 network: ctx.network_owner(),
+                advancement: ctx.advancement_owner(),
+                loot: ctx.loot_owner(),
+                enchantment: ctx.enchantment_owner(),
             });
             Ok(())
         }
@@ -1379,6 +1521,9 @@ mod wave0_contracts {
         assert_owner::<DisplayOwner>();
         assert_owner::<InventoryTxOwner>();
         assert_owner::<NetworkOwner>();
+        assert_owner::<crate::capabilities::AdvancementOwner>();
+        assert_owner::<crate::capabilities::LootOwner>();
+        assert_owner::<crate::capabilities::EnchantmentOwner>();
     }
 
     #[test]
@@ -1535,7 +1680,15 @@ mod wave0_contracts {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .expect("tokens");
-        let _ = (old.display, old.inventory, old.network, old.folia);
+        let _ = (
+            old.display,
+            old.inventory,
+            old.network,
+            old.folia,
+            old.advancement,
+            old.loot,
+            old.enchantment,
+        );
         host.scheduler_mut().schedule_without_server(
             &fresh.scheduler,
             TaskSchedule::Immediate,

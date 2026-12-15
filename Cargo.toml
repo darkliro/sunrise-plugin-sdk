@@ -1,6 +1,6 @@
 [package]
 name = "sunrise-plugin-sdk"
-version = "8.0.0"
+version = "8.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Shared core types, traits, text formatting, and service registry for Sunrise Minecraft server plugins"
