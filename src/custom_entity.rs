@@ -7,7 +7,7 @@ use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::identity::WorldId;
 use crate::nbt::{NbtCompound, MAX_DEPTH, MAX_STRING_BYTES};
 use crate::plugin::owner_generation_ceiling;
-use crate::spatial::Location;
+use crate::spatial::{ChunkPos, Location};
 
 crate::plugin::define_owned_owner!(
     /// Owned, generation-tagged custom-entity token; only
@@ -142,6 +142,22 @@ impl CustomEntityEngine {
             .entities
             .iter()
             .filter(|(_, record)| record.owner == plugin)
+            .map(|(&handle, _)| handle)
+            .collect();
+        let removed = handles.len();
+        for handle in handles {
+            self.entities.remove(&handle);
+        }
+        removed
+    }
+
+    /// Removes every entity anchored in `chunk` of `world`.
+    pub fn cleanup_chunk_direct(&mut self, world: WorldId, chunk: (i32, i32)) -> usize {
+        let target = ChunkPos::new(chunk.0, chunk.1);
+        let handles: Vec<CustomEntityHandle> = self
+            .entities
+            .iter()
+            .filter(|(_, record)| record.world == world && record.location.chunk_pos() == target)
             .map(|(&handle, _)| handle)
             .collect();
         let removed = handles.len();
@@ -482,6 +498,47 @@ mod tests {
         assert_eq!(engine.custom_entity_count(&b), 1);
         assert_eq!(engine.cleanup_plugin_direct("plugin-b"), 1);
         assert_eq!(engine.custom_entity_count(&b), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_unload_removes_only_entities_in_that_chunk() -> SdkResult<()> {
+        let mut engine = CustomEntityEngine::new();
+        let owner = CustomEntityOwner::new("plugin-a");
+        let w = world();
+        let inside_a = engine.spawn_nbt_entity(
+            &owner,
+            &w,
+            &Location::at(w.clone(), 5.0, 64.0, 7.0),
+            &sample_nbt(),
+        )?;
+        let inside_b = engine.spawn_nbt_entity(
+            &owner,
+            &w,
+            &Location::at(w.clone(), 15.9, 64.0, 15.9),
+            &sample_nbt(),
+        )?;
+        let outside = engine.spawn_nbt_entity(
+            &owner,
+            &w,
+            &Location::at(w.clone(), 16.0, 64.0, 0.0),
+            &sample_nbt(),
+        )?;
+        let other_world_id =
+            WorldId::new("other").unwrap_or_else(|_| unreachable!("world is a valid id"));
+        let other_world = engine.spawn_nbt_entity(
+            &owner,
+            &other_world_id,
+            &Location::at(other_world_id.clone(), 5.0, 64.0, 7.0),
+            &sample_nbt(),
+        )?;
+        assert_eq!(engine.cleanup_chunk_direct(w.clone(), (0, 0)), 2);
+        assert!(engine.entity_nbt(inside_a).is_none());
+        assert!(engine.entity_nbt(inside_b).is_none());
+        assert!(engine.entity_nbt(outside).is_some());
+        assert!(engine.entity_nbt(other_world).is_some());
+        assert_eq!(engine.custom_entity_count(&owner), 2);
+        assert_eq!(engine.cleanup_chunk_direct(w, (0, 0)), 0);
         Ok(())
     }
 }

@@ -118,6 +118,9 @@ pub trait HologramHost {
 }
 
 pub const DEFAULT_TEXT_DISPLAY_LINE_WIDTH: i32 = 200;
+pub const MAX_HOLOGRAMS_PER_PLUGIN: usize = 256;
+pub const MAX_HOLOGRAMS_GLOBAL: usize = 4_096;
+pub const MAX_PENDING_HOLOGRAM_REMOVALS: usize = 4_096;
 
 /// One host-rendered hologram mutation emitted by [`HologramEngine`].
 #[derive(Clone, Debug, PartialEq)]
@@ -228,6 +231,9 @@ fn packet_bytes(packet: &HologramPacket) -> usize {
 /// coalescing and byte budgeting.
 pub struct HologramEngine {
     budget: PacketBudget,
+    max_per_plugin: usize,
+    max_global: usize,
+    dropped_removals: u64,
     tick: u64,
     window: u64,
     used_bytes: usize,
@@ -254,8 +260,15 @@ impl HologramEngine {
     }
 
     pub fn with_budget(budget: PacketBudget) -> Self {
+        Self::with_limits(budget, MAX_HOLOGRAMS_PER_PLUGIN, MAX_HOLOGRAMS_GLOBAL)
+    }
+
+    pub fn with_limits(budget: PacketBudget, max_per_plugin: usize, max_global: usize) -> Self {
         Self {
             budget,
+            max_per_plugin,
+            max_global,
+            dropped_removals: 0,
             tick: 0,
             window: 0,
             used_bytes: 0,
@@ -293,6 +306,14 @@ impl HologramEngine {
 
     pub fn display_count(&self) -> usize {
         self.displays.len()
+    }
+
+    pub fn pending_removals_count(&self) -> usize {
+        self.pending_removals.len()
+    }
+
+    pub fn dropped_removals(&self) -> u64 {
+        self.dropped_removals
     }
 
     pub fn text_display(&self, handle: TextDisplayHandle) -> Option<TextDisplaySnapshot> {
@@ -447,7 +468,7 @@ impl HologramEngine {
         self.set_player_visibility(handle, player, visible)
     }
 
-    pub fn set_player_visibility(
+    pub(crate) fn set_player_visibility(
         &mut self,
         handle: TextDisplayHandle,
         player: PlayerId,
@@ -617,7 +638,11 @@ impl HologramEngine {
     fn emit_removal(&mut self, packet: HologramPacket) {
         let size = packet_bytes(&packet);
         if !self.try_reserve(size) {
-            self.pending_removals.push_back(packet);
+            if self.pending_removals.len() >= MAX_PENDING_HOLOGRAM_REMOVALS {
+                self.dropped_removals = self.dropped_removals.saturating_add(1);
+            } else {
+                self.pending_removals.push_back(packet);
+            }
             return;
         }
         self.packets.push(packet);
@@ -803,6 +828,25 @@ impl HologramHost for HologramEngine {
         lines: &[Component],
     ) -> SdkResult<TextDisplayHandle> {
         self.ensure_owner(owner)?;
+        let plugin = owner.plugin_name();
+        let owned = self
+            .displays
+            .values()
+            .filter(|entry| entry.owner == plugin)
+            .count();
+        if owned >= self.max_per_plugin {
+            return Err(SdkError::InvalidArgument(format!(
+                "hologram quota reached for plugin {plugin}: {owned}/{}",
+                self.max_per_plugin
+            )));
+        }
+        let total = self.displays.len();
+        if total >= self.max_global {
+            return Err(SdkError::InvalidArgument(format!(
+                "global hologram quota reached: {total}/{}",
+                self.max_global
+            )));
+        }
         let handle = TextDisplayHandle(self.next_handle);
         self.next_handle = self.next_handle.saturating_add(1);
         self.displays.insert(
@@ -1169,6 +1213,57 @@ mod tests {
             engine.remove_text_display(&owner, second),
             Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn per_plugin_and_global_hologram_quotas_are_enforced() -> SdkResult<()> {
+        let mut engine = HologramEngine::with_limits(PacketBudget::default(), 2, 3);
+        let a = HologramOwner::new("plugin-a");
+        let b = HologramOwner::new("plugin-b");
+        let world = world("world");
+        let location = Location::at(world.clone(), 0.0, 64.0, 0.0);
+        let first = engine.spawn_text_display(&a, &world, &location, &[text("first")])?;
+        engine.spawn_text_display(&a, &world, &location, &[text("second")])?;
+        assert!(matches!(
+            engine.spawn_text_display(&a, &world, &location, &[text("third")]),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        engine.spawn_text_display(&b, &world, &location, &[text("third")])?;
+        assert!(matches!(
+            engine.spawn_text_display(&b, &world, &location, &[text("fourth")]),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        engine.remove_text_display(&a, first)?;
+        engine.spawn_text_display(&b, &world, &location, &[text("fourth")])?;
+        assert_eq!(engine.display_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_hologram_removals_are_capped_and_counted() -> SdkResult<()> {
+        let budget = PacketBudget {
+            bytes_per_second: 0,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = HologramEngine::with_budget(budget);
+        let owner = HologramOwner::new("plugin-a");
+        let world = world("world");
+        let location = Location::at(world.clone(), 0.0, 64.0, 0.0);
+        let attempts = MAX_PENDING_HOLOGRAM_REMOVALS + 7;
+        for index in 0..attempts {
+            let handle = engine.spawn_text_display(&owner, &world, &location, &[text("a")])?;
+            engine.remove_text_display(&owner, handle)?;
+            assert!(engine.pending_removals_count() <= MAX_PENDING_HOLOGRAM_REMOVALS);
+            let expected_drops = index.saturating_sub(MAX_PENDING_HOLOGRAM_REMOVALS - 1) as u64;
+            assert_eq!(engine.dropped_removals(), expected_drops);
+        }
+        assert_eq!(
+            engine.pending_removals_count(),
+            MAX_PENDING_HOLOGRAM_REMOVALS
+        );
+        assert_eq!(engine.dropped_removals(), 7);
         Ok(())
     }
 }
