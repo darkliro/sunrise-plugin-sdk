@@ -721,6 +721,18 @@ impl ServerContext for ReferenceBatchHost {
         self.host.network_host()
     }
 
+    fn custom_entity_host(&mut self) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
+        self.host.custom_entity_host()
+    }
+
+    fn effect_host(&mut self) -> Option<&mut dyn crate::effect::EffectHost> {
+        self.host.effect_host()
+    }
+
+    fn hologram_host(&mut self) -> Option<&mut dyn crate::hologram::HologramHost> {
+        self.host.hologram_host()
+    }
+
     fn player_by_entity(&self, id: crate::entity::EntityId) -> Option<crate::identity::PlayerId> {
         self.host.player_by_entity(id)
     }

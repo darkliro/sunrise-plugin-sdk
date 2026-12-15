@@ -104,7 +104,7 @@ pub struct ApiVersion {
 /// plugin that wants to load on a 6.0 host must re-declare `ApiVersion::new(6, 0)` in its
 /// `PluginMeta`; because the major changes, the mismatch surfaces at enable time with an
 /// actionable error instead of adapting silently.
-pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 7, minor: 0 };
+pub const CURRENT_API_VERSION: ApiVersion = ApiVersion { major: 8, minor: 0 };
 
 impl ApiVersion {
     pub const fn new(major: u16, minor: u16) -> Self {

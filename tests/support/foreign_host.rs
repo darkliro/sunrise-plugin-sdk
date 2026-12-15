@@ -147,6 +147,20 @@ impl ServerContext for ForeignHost {
         None
     }
 
+    fn custom_entity_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::custom_entity::CustomEntityHost> {
+        None
+    }
+
+    fn effect_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::effect::EffectHost> {
+        None
+    }
+
+    fn hologram_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::hologram::HologramHost> {
+        None
+    }
+
     fn player_by_entity(&self, _id: EntityId) -> Option<PlayerId> {
         None
     }

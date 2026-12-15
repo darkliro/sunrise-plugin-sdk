@@ -901,6 +901,18 @@ impl ServerContext for LiveServerHost {
         None
     }
 
+    fn custom_entity_host(&mut self) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
+        None
+    }
+
+    fn effect_host(&mut self) -> Option<&mut dyn crate::effect::EffectHost> {
+        None
+    }
+
+    fn hologram_host(&mut self) -> Option<&mut dyn crate::hologram::HologramHost> {
+        None
+    }
+
     fn player_by_entity(&self, id: EntityId) -> Option<PlayerId> {
         self.server.player_by_entity(id)
     }

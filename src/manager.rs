@@ -8,13 +8,16 @@ use crate::capabilities::{BatchOwner, HostTeardownToken};
 use crate::chunk_world::ChunkTicketOwner;
 use crate::command::{CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::config::{ConfigStore, ScopedConfigStore};
+use crate::custom_entity::CustomEntityOwner;
 use crate::display::DisplayOwner;
+use crate::effect::EffectOwner;
 use crate::error::{SdkError, SdkResult};
 use crate::event::{
     Cancellable, CustomPluginEvent, EventOwner, EventPriority, SubscriptionId, dispatch_event,
     dispatch_event_observe,
 };
 use crate::folia::{FoliaHost, FoliaOwner, FoliaSchedulerHandle};
+use crate::hologram::HologramOwner;
 use crate::inventory_tx::InventoryTxOwner;
 use crate::level::LevelContext;
 use crate::lifecycle::PluginLogger;
@@ -151,6 +154,21 @@ impl<'a> PluginContext<'a> {
     /// Owner token for [`ServerContext::display_host`].
     pub fn display_owner(&self) -> DisplayOwner {
         DisplayOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::hologram_host`].
+    pub fn hologram_owner(&self) -> HologramOwner {
+        HologramOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::effect_host`].
+    pub fn effect_owner(&self) -> EffectOwner {
+        EffectOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::custom_entity_host`].
+    pub fn custom_entity_owner(&self) -> CustomEntityOwner {
+        CustomEntityOwner::with_generation(self.plugin_name, self.generation)
     }
 
     /// Owner token for [`ServerContext::inventory_tx_host`].
@@ -684,11 +702,23 @@ impl PluginManager {
         if let Some(display) = server.display_host() {
             let _ = display.cleanup_plugin(&HostTeardownToken::new(), name);
         }
-        // 7. open inventory transactions
+        // 7. hologram TextDisplays
+        if let Some(holograms) = server.hologram_host() {
+            let _ = holograms.cleanup_plugin(&HostTeardownToken::new(), name);
+        }
+        // 8. plugin effects
+        if let Some(effects) = server.effect_host() {
+            let _ = effects.cleanup_plugin(&HostTeardownToken::new(), name);
+        }
+        // 9. custom entities
+        if let Some(entities) = server.custom_entity_host() {
+            let _ = entities.cleanup_plugin(&HostTeardownToken::new(), name);
+        }
+        // 10. open inventory transactions
         if let Some(txs) = server.inventory_tx_host() {
             let _ = txs.abort_plugin_transactions(&HostTeardownToken::new(), name);
         }
-        // 8. plugin network channels and commands
+        // 11. plugin network channels and commands
         if let Some(network) = server.network_host() {
             let _ = network.unregister_plugin_channels(&HostTeardownToken::new(), name);
         }

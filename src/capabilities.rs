@@ -279,8 +279,17 @@ pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     if host.chunk_world_host().is_some() {
         names.push("chunk_world");
     }
+    if host.custom_entity_host().is_some() {
+        names.push("custom_entity");
+    }
     if host.display_host().is_some() {
         names.push("display");
+    }
+    if host.effect_host().is_some() {
+        names.push("effect");
+    }
+    if host.hologram_host().is_some() {
+        names.push("hologram");
     }
     if host.inventory_tx_host().is_some() {
         names.push("inventory_tx");
@@ -511,6 +520,100 @@ mod tests {
         }
     }
 
+    impl crate::hologram::HologramHost for SeamDummy {
+        fn packet_budget(&self) -> &crate::display::PacketBudget {
+            unimplemented!()
+        }
+        fn spawn_text_display(
+            &mut self,
+            _: &crate::hologram::HologramOwner,
+            _: &WorldId,
+            _: &crate::spatial::Location,
+            _: &[Component],
+        ) -> SdkResult<crate::hologram::TextDisplayHandle> {
+            unimplemented!()
+        }
+        fn update_text_display(
+            &mut self,
+            _: &crate::hologram::HologramOwner,
+            _: crate::hologram::TextDisplayHandle,
+            _: &[Component],
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn remove_text_display(
+            &mut self,
+            _: &crate::hologram::HologramOwner,
+            _: crate::hologram::TextDisplayHandle,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
+            0
+        }
+        fn cleanup_player(&mut self, _: &HostTeardownToken, _: PlayerId) -> usize {
+            0
+        }
+        fn cleanup_chunk(
+            &mut self,
+            _: &HostTeardownToken,
+            _: &WorldId,
+            _: crate::spatial::ChunkPos,
+        ) -> usize {
+            0
+        }
+    }
+
+    impl crate::effect::EffectHost for SeamDummy {
+        fn packet_budget(&self) -> &crate::display::PacketBudget {
+            unimplemented!()
+        }
+        fn spawn_particle(
+            &mut self,
+            _: &crate::effect::EffectOwner,
+            _: &crate::spatial::Location,
+            _: &crate::feedback::Particle,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn play_sound(
+            &mut self,
+            _: &crate::effect::EffectOwner,
+            _: PlayerId,
+            _: &crate::feedback::Sound,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
+            0
+        }
+    }
+
+    impl crate::custom_entity::CustomEntityHost for SeamDummy {
+        fn spawn_nbt_entity(
+            &mut self,
+            _: &crate::custom_entity::CustomEntityOwner,
+            _: &WorldId,
+            _: &crate::spatial::Location,
+            _: &crate::nbt::NbtCompound,
+        ) -> SdkResult<crate::custom_entity::CustomEntityHandle> {
+            unimplemented!()
+        }
+        fn remove_nbt_entity(
+            &mut self,
+            _: &crate::custom_entity::CustomEntityOwner,
+            _: crate::custom_entity::CustomEntityHandle,
+        ) -> SdkResult<()> {
+            unimplemented!()
+        }
+        fn custom_entity_count(&self, _: &crate::custom_entity::CustomEntityOwner) -> usize {
+            0
+        }
+        fn cleanup_plugin(&mut self, _: &HostTeardownToken, _: &str) -> usize {
+            0
+        }
+    }
+
     impl crate::inventory_tx::InventoryTxHost for SeamDummy {
         fn begin_transaction(
             &mut self,
@@ -610,6 +713,20 @@ mod tests {
         }
 
         fn network_host(&mut self) -> Option<&mut dyn crate::network::NetworkHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn custom_entity_host(
+            &mut self,
+        ) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn effect_host(&mut self) -> Option<&mut dyn crate::effect::EffectHost> {
+            self.seams.then_some(&mut self.dummy)
+        }
+
+        fn hologram_host(&mut self) -> Option<&mut dyn crate::hologram::HologramHost> {
             self.seams.then_some(&mut self.dummy)
         }
 
@@ -913,7 +1030,16 @@ mod tests {
         };
         assert_eq!(
             capabilities(&mut all),
-            vec!["batch", "chunk_world", "display", "inventory_tx", "network"]
+            vec![
+                "batch",
+                "chunk_world",
+                "custom_entity",
+                "display",
+                "effect",
+                "hologram",
+                "inventory_tx",
+                "network",
+            ]
         );
         Ok(())
     }
@@ -1066,6 +1192,15 @@ mod wave0_contracts {
             None
         }
         fn network_host(&mut self) -> Option<&mut dyn NetworkHost> {
+            None
+        }
+        fn custom_entity_host(&mut self) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
+            None
+        }
+        fn effect_host(&mut self) -> Option<&mut dyn crate::effect::EffectHost> {
+            None
+        }
+        fn hologram_host(&mut self) -> Option<&mut dyn crate::hologram::HologramHost> {
             None
         }
         fn player_by_entity(&self, _: crate::entity::EntityId) -> Option<PlayerId> {

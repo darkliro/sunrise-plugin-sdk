@@ -49,8 +49,10 @@ pub mod command;
 pub mod component;
 pub mod component_json;
 pub mod config;
+pub mod custom_entity;
 pub mod data_components;
 pub mod display;
+pub mod effect;
 pub mod entity;
 pub mod entity_ext;
 pub mod environment;
@@ -60,6 +62,7 @@ pub mod events;
 pub mod feedback;
 pub mod folia;
 pub mod geometry;
+pub mod hologram;
 pub mod identity;
 pub mod inventory;
 pub mod inventory_tx;
@@ -124,6 +127,9 @@ pub mod prelude {
         ConfigFormat, ConfigStore, ConfigValue, FileConfigStore, MemoryConfigStore,
         ScopedConfigStore, load_or_default_raw,
     };
+    pub use crate::custom_entity::{
+        CustomEntityHandle, CustomEntityHost, MAX_CUSTOM_ENTITIES_PER_PLUGIN, MAX_NBT_ENTITY_BYTES,
+    };
     pub use crate::data_components::{DataComponentMap, ItemRarity};
     pub use crate::display::{
         BossBarHandle, DisplayEngine, DisplayHost, DisplayPacket, PacketBudget, SidebarHandle,
@@ -133,6 +139,7 @@ pub mod prelude {
         Entity, EntityId, EntityRef, EntityUuid, Equipment, EquipmentHolder, EquipmentSlot,
         EquipmentSlotGroup, LivingEntity, MountEquipmentHolder, MountSlot, SpawnReason,
     };
+    pub use crate::effect::EffectHost;
     pub use crate::entity_ext::Projectile;
     pub use crate::environment::{
         Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
@@ -156,6 +163,7 @@ pub mod prelude {
         RecordingMessageDelivery, Sound, SoundCategory, Title,
     };
     pub use crate::geometry::{Aabb, AabbHit};
+    pub use crate::hologram::{HologramHost, TextDisplayHandle};
     pub use crate::level::{LevelContext, LevelServerContext, LevelTask, dispatch_level_event};
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{

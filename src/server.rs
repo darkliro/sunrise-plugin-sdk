@@ -9,7 +9,9 @@ use crate::chunk_world::ChunkWorldHost;
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
 use crate::config::{ConfigStore, MemoryConfigStore};
+use crate::custom_entity::CustomEntityHost;
 use crate::display::DisplayHost;
+use crate::effect::EffectHost;
 use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
 use crate::event::EventBus;
@@ -18,6 +20,7 @@ use crate::folia::{
     AsyncScheduler, EntityScheduler, FoliaHost, FoliaSchedulerHandle, GlobalRegionScheduler,
     RegionScheduler,
 };
+use crate::hologram::HologramHost;
 use crate::identity::{PlayerId, PlayerRef, WorldId};
 use crate::inventory_tx::InventoryTxHost;
 use crate::lifecycle::{PluginLogger, RecordingLogger};
@@ -262,6 +265,9 @@ pub trait ServerContext {
     /// fn display_host(&mut self) -> Option<&mut dyn DisplayHost> { None }
     /// fn inventory_tx_host(&mut self) -> Option<&mut dyn InventoryTxHost> { None }
     /// fn network_host(&mut self) -> Option<&mut dyn NetworkHost> { None }
+    /// fn custom_entity_host(&mut self) -> Option<&mut dyn CustomEntityHost> { None }
+    /// fn effect_host(&mut self) -> Option<&mut dyn EffectHost> { None }
+    /// fn hologram_host(&mut self) -> Option<&mut dyn HologramHost> { None }
     /// fn player_by_entity(&self, _id: EntityId) -> Option<PlayerId> { None }
     /// fn is_primary_thread(&self) -> bool { false }
     /// fn tick_phase(&self) -> TickPhase { TickPhase::Idle }
@@ -282,6 +288,15 @@ pub trait ServerContext {
 
     /// Required network capability accessor; no default body.
     fn network_host(&mut self) -> Option<&mut dyn NetworkHost>;
+
+    /// Required custom-entity capability accessor; no default body.
+    fn custom_entity_host(&mut self) -> Option<&mut dyn CustomEntityHost>;
+
+    /// Required effect capability accessor; no default body.
+    fn effect_host(&mut self) -> Option<&mut dyn EffectHost>;
+
+    /// Required hologram capability accessor; no default body.
+    fn hologram_host(&mut self) -> Option<&mut dyn HologramHost>;
 
     /// Resolves a runtime entity id to a player id in O(1) when it is a player entity.
     fn player_by_entity(&self, id: EntityId) -> Option<PlayerId>;
