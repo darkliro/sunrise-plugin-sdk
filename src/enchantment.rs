@@ -282,7 +282,20 @@ impl EnchantmentEngine {
             .count()
     }
 
-    fn validate_request(&self, request: &EnchantmentRequest) -> SdkResult<()> {
+    fn validate_request(
+        &self,
+        owner: &EnchantmentOwner,
+        request: &EnchantmentRequest,
+    ) -> SdkResult<()> {
+        if self
+            .custom
+            .get(&request.enchantment)
+            .is_some_and(|record| record.plugin != owner.plugin_name())
+        {
+            return Err(SdkError::PermissionDenied {
+                node: "enchantment.apply".to_owned(),
+            });
+        }
         if request.item.is_empty() {
             return Err(SdkError::InvalidArgument(
                 "cannot enchant an empty item stack".to_owned(),
@@ -344,7 +357,7 @@ impl EnchantmentHost for EnchantmentEngine {
         request: EnchantmentRequest,
     ) -> SdkResult<EnchantmentHandle> {
         self.ensure_owner(owner)?;
-        self.validate_request(&request)?;
+        self.validate_request(owner, &request)?;
         let plugin = owner.plugin_name();
         let owned = self.plugin_count(plugin);
         if owned >= self.max_per_plugin {
@@ -517,6 +530,25 @@ mod tests {
         assert!(engine.enchanted_item(&owner, handle).is_some());
         assert!(engine.remove_enchantment(&owner, handle)?);
         assert_eq!(engine.cleanup_plugin_direct("forge"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_enchantment_application_rejects_foreign_owner() -> SdkResult<()> {
+        let owner_a = EnchantmentOwner::new("owner-a");
+        let owner_b = EnchantmentOwner::new("owner-b");
+        let key = NamespacedKey::new("owner-a", "soulfire")?;
+        let spec = CustomEnchantmentSpec::new(key.clone(), 3)?
+            .with_applicable_item(MaterialId::DIAMOND_SWORD);
+        let mut engine = EnchantmentEngine::new();
+        engine.register_custom_enchantment(&owner_a, spec)?;
+        let sword = ItemStack::new(MaterialId::DIAMOND_SWORD, 1)?;
+        let result = engine.apply_enchantment(
+            &owner_b,
+            EnchantmentRequest::new(PlayerId(1), sword, key, 1),
+        );
+        assert!(matches!(result, Err(SdkError::PermissionDenied { .. })));
+        assert_eq!(engine.enchantment_count(&owner_b), 0);
         Ok(())
     }
 
