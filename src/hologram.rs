@@ -1001,7 +1001,7 @@ mod tests {
     #[test]
     fn budget_throttles_updates_and_drains_pending_removals() -> SdkResult<()> {
         let budget = PacketBudget {
-            bytes_per_second: 64,
+            bytes_per_second: 80,
             coalesce_ticks: 0,
             ..PacketBudget::default()
         };
@@ -1017,7 +1017,7 @@ mod tests {
             if engine.packets().len() > first + accepted {
                 accepted += 1;
             }
-            assert!(engine.bytes_used_in_window() <= 64);
+            assert!(engine.bytes_used_in_window() <= 80);
         }
         assert!(accepted > 0);
         assert!(accepted < 20);
@@ -1030,6 +1030,8 @@ mod tests {
         assert!(engine.pending_updates() > 0);
         engine.tick();
         assert!(engine.packets().len() > before_refill);
+        assert_eq!(engine.pending_updates(), 0);
+        engine.update_text_display(&owner, handle, &[text("after-refill")])?;
         assert_eq!(engine.pending_updates(), 0);
 
         let used = engine.bytes_used_in_window();
@@ -1122,7 +1124,7 @@ mod tests {
         let third = engine.spawn_text_display(
             &other,
             &world_a,
-            &Location::at(world_a.clone(), 2.0, 64.0, 2.0),
+            &Location::at(world_a.clone(), 2.0, 64.0, 20.0),
             &[text("other")],
         )?;
         let foreign_world = engine.spawn_text_display(
