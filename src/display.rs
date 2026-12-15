@@ -859,8 +859,10 @@ impl DisplayHost for DisplayEngine {
     ) -> SdkResult<SidebarHandle> {
         self.ensure_owner(owner)?;
         self.check_sidebar_lines(lines)?;
-        if let Some(old) = self.active_sidebar.remove(&player) {
-            self.sidebars.remove(&old);
+        if let Some(old) = self.active_sidebar.remove(&player)
+            && let Some(entry) = self.sidebars.remove(&old)
+        {
+            self.plugin_object_removed(&entry.owner);
         }
         let handle = SidebarHandle(self.next_sidebar);
         self.next_sidebar = self.next_sidebar.saturating_add(1);

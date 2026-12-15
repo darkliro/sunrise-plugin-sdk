@@ -81,7 +81,7 @@ sharing the plugin, point the dependency at the 8.1.1 release tag:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.1" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
 ```
 
 Keep `ApiVersion::new(8, 0)` in `plugin_meta()` in sync with the SDK you depend on. A host

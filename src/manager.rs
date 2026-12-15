@@ -703,14 +703,18 @@ impl PluginManager {
 
     /// Ordered, idempotent teardown for one plugin; revokes every generation of its tokens.
     pub fn cleanup_plugin(server: &mut dyn PluginHost, name: &str) {
+        // 1. listeners
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            // 1. listeners
             server
                 .event_bus_mut()
                 .unsubscribe_plugin(EventOwner::new(name));
-            // 2. services
+        }));
+        // 2. services
+        let _ = catch_unwind(AssertUnwindSafe(|| {
             server.services_mut().unregister_plugin(name);
-            // 3. scheduler and Folia tasks
+        }));
+        // 3. scheduler and Folia tasks
+        let _ = catch_unwind(AssertUnwindSafe(|| {
             server.cancel_plugin_tasks(name);
             FoliaHost::cancel_plugin(server, name);
         }));
@@ -780,7 +784,9 @@ impl PluginManager {
                 network.unregister_plugin_channels(&HostTeardownToken::new(), name)
             }));
         }
-        server.commands_mut().unregister_plugin(name);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            server.commands_mut().unregister_plugin(name);
+        }));
         server.revoke_plugin_generations(name);
     }
 
