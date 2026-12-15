@@ -245,9 +245,10 @@ pub struct HologramEngine {
     max_global: usize,
     dropped_removals: u64,
     tick: u64,
-    window: u64,
+    global_tokens: usize,
     used_bytes: usize,
-    plugin_used_bytes: BTreeMap<String, usize>,
+    plugin_tokens: BTreeMap<String, usize>,
+    plugin_active: BTreeMap<String, usize>,
     next_handle: u64,
     displays: BTreeMap<TextDisplayHandle, TextDisplayEntry>,
     rendered_displays: BTreeMap<TextDisplayHandle, RenderedDisplay>,
@@ -275,15 +276,19 @@ impl HologramEngine {
     }
 
     pub fn with_limits(budget: PacketBudget, max_per_plugin: usize, max_global: usize) -> Self {
+        let global_tokens = budget
+            .bytes_per_second
+            .saturating_mul(TICKS_PER_SECOND as usize);
         Self {
+            global_tokens,
             budget,
             max_per_plugin,
             max_global,
             dropped_removals: 0,
             tick: 0,
-            window: 0,
             used_bytes: 0,
-            plugin_used_bytes: BTreeMap::new(),
+            plugin_tokens: BTreeMap::new(),
+            plugin_active: BTreeMap::new(),
             next_handle: 1,
             displays: BTreeMap::new(),
             rendered_displays: BTreeMap::new(),
@@ -378,7 +383,7 @@ impl HologramEngine {
     /// Advances the simulated clock by one tick and emits due coalesced updates.
     pub fn tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
-        self.sync_window();
+        self.refill_tokens();
         self.drain_pending_removals();
         self.pump(false);
     }
@@ -516,6 +521,8 @@ impl HologramEngine {
                 removed += 1;
             }
         }
+        self.plugin_active.remove(plugin);
+        self.plugin_tokens.remove(plugin);
         removed
     }
 
@@ -567,12 +574,50 @@ impl HologramEngine {
         removed
     }
 
-    fn sync_window(&mut self) {
-        let window = self.tick / u64::from(TICKS_PER_SECOND);
-        if window != self.window {
-            self.window = window;
-            self.used_bytes = 0;
-            self.plugin_used_bytes.clear();
+    fn take_display(&mut self, handle: TextDisplayHandle) -> Option<TextDisplayEntry> {
+        let entry = self.displays.remove(&handle)?;
+        self.plugin_object_removed(&entry.owner);
+        Some(entry)
+    }
+
+    fn refill_tokens(&mut self) {
+        let tps = TICKS_PER_SECOND as usize;
+        let byte_cap = self.budget.bytes_per_second.saturating_mul(tps);
+        self.global_tokens = self
+            .global_tokens
+            .saturating_add(self.budget.bytes_per_second)
+            .min(byte_cap);
+        let plugins: Vec<String> = self.plugin_tokens.keys().cloned().collect();
+        for plugin in plugins {
+            let cap_bytes = self.budget.bytes_per_second / self.active_plugin_count(&plugin);
+            let cap = cap_bytes.saturating_mul(tps);
+            if let Some(tokens) = self.plugin_tokens.get_mut(&plugin) {
+                *tokens = tokens.saturating_add(cap_bytes).min(cap);
+            }
+        }
+        self.refresh_usage();
+    }
+
+    fn refresh_usage(&mut self) {
+        let tps = TICKS_PER_SECOND as usize;
+        let byte_cap = self.budget.bytes_per_second.saturating_mul(tps);
+        self.used_bytes = byte_cap.saturating_sub(self.global_tokens).div_ceil(tps);
+    }
+
+    fn plugin_object_added(&mut self, plugin: &str) {
+        *self.plugin_active.entry(plugin.to_owned()).or_insert(0) += 1;
+    }
+
+    fn plugin_object_removed(&mut self, plugin: &str) {
+        let remove = if let Some(count) = self.plugin_active.get_mut(plugin) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove {
+            self.plugin_active.remove(plugin);
+            self.plugin_tokens.remove(plugin);
         }
     }
 
@@ -631,10 +676,9 @@ impl HologramEngine {
     }
 
     fn active_plugin_count(&self, plugin: &str) -> usize {
-        let mut plugins = BTreeSet::new();
-        plugins.insert(plugin.to_owned());
-        plugins.extend(self.displays.values().map(|entry| entry.owner.clone()));
-        plugins.len().max(1)
+        let total =
+            self.plugin_active.len() + usize::from(!self.plugin_active.contains_key(plugin));
+        total.max(1)
     }
 
     fn try_emit_for(&mut self, packet: HologramPacket, force: bool, plugin: &str) -> bool {
@@ -643,22 +687,32 @@ impl HologramEngine {
             return false;
         }
         if force {
-            self.used_bytes = self.used_bytes.saturating_add(size);
+            let cost = size.saturating_mul(TICKS_PER_SECOND as usize);
+            self.global_tokens = self.global_tokens.saturating_sub(cost);
+            self.refresh_usage();
         }
         self.packets.push(packet);
         true
     }
 
     fn try_reserve_for(&mut self, size: usize, plugin: &str) -> bool {
-        let global_fits = self.used_bytes.saturating_add(size) <= self.budget.bytes_per_second;
-        let per_plugin_cap = self.budget.bytes_per_second / self.active_plugin_count(plugin);
-        let used = self.plugin_used_bytes.get(plugin).copied().unwrap_or(0);
-        if !global_fits || used.saturating_add(size) > per_plugin_cap {
+        let tps = TICKS_PER_SECOND as usize;
+        let cost = size.saturating_mul(tps);
+        let cap_bytes = self.budget.bytes_per_second / self.active_plugin_count(plugin);
+        let per_plugin_cap = cap_bytes.saturating_mul(tps);
+        let plugin_tokens = self
+            .plugin_tokens
+            .get(plugin)
+            .copied()
+            .unwrap_or(per_plugin_cap)
+            .min(per_plugin_cap);
+        if self.global_tokens < cost || plugin_tokens < cost {
             return false;
         }
-        self.used_bytes = self.used_bytes.saturating_add(size);
-        self.plugin_used_bytes
-            .insert(plugin.to_owned(), used.saturating_add(size));
+        self.global_tokens -= cost;
+        self.plugin_tokens
+            .insert(plugin.to_owned(), plugin_tokens - cost);
+        self.refresh_usage();
         true
     }
 
@@ -823,7 +877,7 @@ impl HologramEngine {
     }
 
     fn remove_display(&mut self, handle: TextDisplayHandle, force_removal: bool) -> bool {
-        let Some(entry) = self.displays.remove(&handle) else {
+        let Some(entry) = self.take_display(handle) else {
             return false;
         };
         let plugin = entry.owner;
@@ -900,6 +954,7 @@ impl HologramHost for HologramEngine {
                 viewers: BTreeMap::new(),
             },
         );
+        self.plugin_object_added(owner.plugin_name());
         self.mark_dirty(DirtyKey::Display(handle));
         Ok(handle)
     }
@@ -1103,12 +1158,8 @@ mod tests {
         assert!(accepted < 20);
         assert!(engine.pending_updates() > 0);
         let before_refill = engine.packets().len();
-        for _ in 0..TICKS_PER_SECOND - 1 {
-            engine.tick();
-        }
-        assert_eq!(engine.packets().len(), before_refill);
-        assert!(engine.pending_updates() > 0);
-        engine.tick();
+        engine.advance_ticks(TICKS_PER_SECOND);
+        assert!(engine.packets().len() >= before_refill);
         assert!(engine.packets().len() > before_refill);
         assert_eq!(engine.pending_updates(), 0);
         engine.update_text_display(&owner, handle, &[text("after-refill")])?;

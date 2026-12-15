@@ -154,6 +154,12 @@ pub trait DisplayHost {
 
 pub const TICKS_PER_SECOND: u32 = 20;
 
+/// Maximum number of boss bars a single plugin may own.
+pub const MAX_BOSS_BARS_PER_PLUGIN: usize = 32;
+
+/// Maximum number of boss bars across all plugins.
+pub const MAX_BOSS_BARS_GLOBAL: usize = 512;
+
 /// One host-rendered display mutation emitted by [`DisplayEngine`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -257,9 +263,10 @@ fn packet_bytes(packet: &DisplayPacket) -> usize {
 pub struct DisplayEngine {
     budget: PacketBudget,
     tick: u64,
-    window: u64,
+    global_tokens: usize,
     used_bytes: usize,
-    plugin_used_bytes: BTreeMap<String, usize>,
+    plugin_tokens: BTreeMap<String, usize>,
+    plugin_active: BTreeMap<String, usize>,
     dropped_removals: u64,
     next_sidebar: u64,
     next_boss_bar: u64,
@@ -291,12 +298,16 @@ impl DisplayEngine {
     }
 
     pub fn with_budget(budget: PacketBudget) -> Self {
+        let global_tokens = budget
+            .bytes_per_second
+            .saturating_mul(TICKS_PER_SECOND as usize);
         Self {
+            global_tokens,
             budget,
             tick: 0,
-            window: 0,
             used_bytes: 0,
-            plugin_used_bytes: BTreeMap::new(),
+            plugin_tokens: BTreeMap::new(),
+            plugin_active: BTreeMap::new(),
             dropped_removals: 0,
             next_sidebar: 1,
             next_boss_bar: 1,
@@ -384,7 +395,7 @@ impl DisplayEngine {
     /// Advances the simulated clock by one tick and emits due coalesced updates.
     pub fn tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
-        self.sync_window();
+        self.refill_tokens();
         self.drain_pending_removals();
         self.pump(false);
     }
@@ -402,12 +413,44 @@ impl DisplayEngine {
         self.pump(true);
     }
 
-    fn sync_window(&mut self) {
-        let window = self.tick / u64::from(TICKS_PER_SECOND);
-        if window != self.window {
-            self.window = window;
-            self.used_bytes = 0;
-            self.plugin_used_bytes.clear();
+    fn refill_tokens(&mut self) {
+        let tps = TICKS_PER_SECOND as usize;
+        let byte_cap = self.budget.bytes_per_second.saturating_mul(tps);
+        self.global_tokens = self
+            .global_tokens
+            .saturating_add(self.budget.bytes_per_second)
+            .min(byte_cap);
+        let plugins: Vec<String> = self.plugin_tokens.keys().cloned().collect();
+        for plugin in plugins {
+            let cap_bytes = self.budget.bytes_per_second / self.active_plugin_count(&plugin);
+            let cap = cap_bytes.saturating_mul(tps);
+            if let Some(tokens) = self.plugin_tokens.get_mut(&plugin) {
+                *tokens = tokens.saturating_add(cap_bytes).min(cap);
+            }
+        }
+        self.refresh_usage();
+    }
+
+    fn refresh_usage(&mut self) {
+        let tps = TICKS_PER_SECOND as usize;
+        let byte_cap = self.budget.bytes_per_second.saturating_mul(tps);
+        self.used_bytes = byte_cap.saturating_sub(self.global_tokens).div_ceil(tps);
+    }
+
+    fn plugin_object_added(&mut self, plugin: &str) {
+        *self.plugin_active.entry(plugin.to_owned()).or_insert(0) += 1;
+    }
+
+    fn plugin_object_removed(&mut self, plugin: &str) {
+        let remove = if let Some(count) = self.plugin_active.get_mut(plugin) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove {
+            self.plugin_active.remove(plugin);
+            self.plugin_tokens.remove(plugin);
         }
     }
 
@@ -499,12 +542,9 @@ impl DisplayEngine {
     }
 
     fn active_plugin_count(&self, plugin: &str) -> usize {
-        let mut plugins = BTreeSet::new();
-        plugins.insert(plugin.to_owned());
-        plugins.extend(self.sidebars.values().map(|entry| entry.owner.clone()));
-        plugins.extend(self.teams.values().map(|entry| entry.owner.clone()));
-        plugins.extend(self.boss_bars.values().map(|entry| entry.owner.clone()));
-        plugins.len().max(1)
+        let total =
+            self.plugin_active.len() + usize::from(!self.plugin_active.contains_key(plugin));
+        total.max(1)
     }
 
     fn try_emit(&mut self, packet: DisplayPacket, force: bool) -> bool {
@@ -518,22 +558,32 @@ impl DisplayEngine {
             return false;
         }
         if force {
-            self.used_bytes = self.used_bytes.saturating_add(size);
+            let cost = size.saturating_mul(TICKS_PER_SECOND as usize);
+            self.global_tokens = self.global_tokens.saturating_sub(cost);
+            self.refresh_usage();
         }
         self.packets.push(packet);
         true
     }
 
     fn try_reserve_for(&mut self, size: usize, plugin: &str) -> bool {
-        let global_fits = self.used_bytes.saturating_add(size) <= self.budget.bytes_per_second;
-        let per_plugin_cap = self.budget.bytes_per_second / self.active_plugin_count(plugin);
-        let used = self.plugin_used_bytes.get(plugin).copied().unwrap_or(0);
-        if !global_fits || used.saturating_add(size) > per_plugin_cap {
+        let tps = TICKS_PER_SECOND as usize;
+        let cost = size.saturating_mul(tps);
+        let cap_bytes = self.budget.bytes_per_second / self.active_plugin_count(plugin);
+        let per_plugin_cap = cap_bytes.saturating_mul(tps);
+        let plugin_tokens = self
+            .plugin_tokens
+            .get(plugin)
+            .copied()
+            .unwrap_or(per_plugin_cap)
+            .min(per_plugin_cap);
+        if self.global_tokens < cost || plugin_tokens < cost {
             return false;
         }
-        self.used_bytes = self.used_bytes.saturating_add(size);
-        self.plugin_used_bytes
-            .insert(plugin.to_owned(), used.saturating_add(size));
+        self.global_tokens -= cost;
+        self.plugin_tokens
+            .insert(plugin.to_owned(), plugin_tokens - cost);
+        self.refresh_usage();
         true
     }
 
@@ -736,6 +786,7 @@ impl DisplayEngine {
             .collect();
         for (handle, player) in sidebars {
             self.sidebars.remove(&handle);
+            self.plugin_object_removed(plugin);
             if self.active_sidebar.get(&player) == Some(&handle) {
                 self.active_sidebar.remove(&player);
             }
@@ -751,6 +802,7 @@ impl DisplayEngine {
             .collect();
         for name in teams {
             self.teams.remove(&name);
+            self.plugin_object_removed(plugin);
             self.clear_team(&name);
             self.try_emit(DisplayPacket::RemoveTeam { name }, true);
             removed += 1;
@@ -763,10 +815,13 @@ impl DisplayEngine {
             .collect();
         for handle in boss_bars {
             self.boss_bars.remove(&handle);
+            self.plugin_object_removed(plugin);
             self.clear_boss_bar(handle);
             self.try_emit(DisplayPacket::RemoveBossBar { handle }, true);
             removed += 1;
         }
+        self.plugin_active.remove(plugin);
+        self.plugin_tokens.remove(plugin);
         removed
     }
 
@@ -774,7 +829,9 @@ impl DisplayEngine {
     pub fn cleanup_player_direct(&mut self, player: PlayerId) -> usize {
         let mut removed = 0;
         if let Some(handle) = self.active_sidebar.remove(&player) {
-            self.sidebars.remove(&handle);
+            if let Some(entry) = self.sidebars.remove(&handle) {
+                self.plugin_object_removed(&entry.owner);
+            }
             self.clear_sidebar_player(player);
             self.try_emit(DisplayPacket::ResetSidebar { player }, true);
             removed += 1;
@@ -817,6 +874,7 @@ impl DisplayHost for DisplayEngine {
             },
         );
         self.active_sidebar.insert(player, handle);
+        self.plugin_object_added(owner.plugin_name());
         self.mark_dirty(DirtyKey::Sidebar(player));
         Ok(handle)
     }
@@ -862,7 +920,9 @@ impl DisplayHost for DisplayEngine {
             });
         }
         let player = entry.player;
+        let plugin = entry.owner.clone();
         self.sidebars.remove(&handle);
+        self.plugin_object_removed(&plugin);
         if self.active_sidebar.get(&player) == Some(&handle) {
             self.active_sidebar.remove(&player);
         }
@@ -908,13 +968,16 @@ impl DisplayHost for DisplayEngine {
             )));
         }
         let name = spec.name.clone();
-        self.teams.insert(
+        let replaced = self.teams.insert(
             name.clone(),
             TeamEntry {
                 owner: owner.plugin_name().to_owned(),
                 spec,
             },
         );
+        if replaced.is_none() {
+            self.plugin_object_added(owner.plugin_name());
+        }
         self.mark_dirty(DirtyKey::Team(name));
         Ok(())
     }
@@ -930,6 +993,7 @@ impl DisplayHost for DisplayEngine {
             });
         }
         self.teams.remove(name);
+        self.plugin_object_removed(owner.plugin_name());
         self.clear_team(name);
         self.emit_removal(DisplayPacket::RemoveTeam {
             name: name.to_owned(),
@@ -939,6 +1003,22 @@ impl DisplayHost for DisplayEngine {
 
     fn create_boss_bar(&mut self, owner: &DisplayOwner, bar: &BossBar) -> SdkResult<BossBarHandle> {
         self.ensure_owner(owner)?;
+        let plugin = owner.plugin_name();
+        if self.boss_bars.len() >= MAX_BOSS_BARS_GLOBAL {
+            return Err(SdkError::InvalidArgument(format!(
+                "global boss bar limit {MAX_BOSS_BARS_GLOBAL} reached"
+            )));
+        }
+        let owned = self
+            .boss_bars
+            .values()
+            .filter(|entry| entry.owner == plugin)
+            .count();
+        if owned >= MAX_BOSS_BARS_PER_PLUGIN {
+            return Err(SdkError::InvalidArgument(format!(
+                "per-plugin boss bar limit {MAX_BOSS_BARS_PER_PLUGIN} reached"
+            )));
+        }
         let handle = BossBarHandle(self.next_boss_bar);
         self.next_boss_bar = self.next_boss_bar.saturating_add(1);
         self.boss_bars.insert(
@@ -948,6 +1028,7 @@ impl DisplayHost for DisplayEngine {
                 bar: bar.clone(),
             },
         );
+        self.plugin_object_added(owner.plugin_name());
         self.mark_dirty(DirtyKey::BossBar(handle));
         Ok(handle)
     }
@@ -989,6 +1070,7 @@ impl DisplayHost for DisplayEngine {
             });
         }
         self.boss_bars.remove(&handle);
+        self.plugin_object_removed(owner.plugin_name());
         self.clear_boss_bar(handle);
         self.emit_removal(DisplayPacket::RemoveBossBar { handle });
         Ok(())
@@ -1158,12 +1240,8 @@ mod tests {
         assert!(accepted < 20);
         assert!(engine.pending_updates() > 0);
         let before_refill = engine.packets().len();
-        for _ in 0..TICKS_PER_SECOND - 1 {
-            engine.tick();
-        }
-        assert_eq!(engine.packets().len(), before_refill);
-        assert!(engine.pending_updates() > 0);
-        engine.tick();
+        engine.advance_ticks(TICKS_PER_SECOND);
+        assert!(engine.packets().len() > before_refill);
         assert!(engine.packets().len() > before_refill);
         assert_eq!(engine.pending_updates(), 0);
         assert!(engine.bytes_used_in_window() <= 64);
@@ -1480,6 +1558,61 @@ mod tests {
             MAX_PENDING_DISPLAY_REMOVALS
         );
         assert_eq!(engine.dropped_removals(), 5);
+        Ok(())
+    }
+    #[test]
+    fn active_plugin_count_tracks_objects_without_scanning() -> SdkResult<()> {
+        let mut engine = DisplayEngine::new();
+        let owner = DisplayOwner::new("plugin-a");
+        assert_eq!(engine.active_plugin_count("plugin-a"), 1);
+        assert_eq!(engine.active_plugin_count("plugin-b"), 1);
+        let sidebar = engine.set_sidebar(&owner, player(1), &text("t"), &[text("a")])?;
+        let bar_handle = engine.create_boss_bar(&owner, &bar("b"))?;
+        engine.set_team(&owner, TeamSpec::new("t"))?;
+        assert_eq!(engine.active_plugin_count("plugin-a"), 1);
+        let other = DisplayOwner::new("plugin-b");
+        engine.set_team(&other, TeamSpec::new("t2"))?;
+        assert_eq!(engine.active_plugin_count("plugin-a"), 2);
+        assert_eq!(engine.active_plugin_count("plugin-c"), 3);
+        engine.remove_sidebar(&owner, sidebar)?;
+        engine.remove_boss_bar(&owner, bar_handle)?;
+        engine.remove_team(&owner, "t")?;
+        assert_eq!(engine.active_plugin_count("plugin-a"), 2);
+        engine.remove_team(&other, "t2")?;
+        assert_eq!(engine.active_plugin_count("plugin-a"), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn boss_bar_quotas_are_enforced_per_plugin_and_globally() -> SdkResult<()> {
+        let mut engine = DisplayEngine::new();
+        let first = DisplayOwner::new("plugin-a");
+        for _ in 0..MAX_BOSS_BARS_PER_PLUGIN {
+            engine.create_boss_bar(&first, &bar("b"))?;
+        }
+        assert!(matches!(
+            engine.create_boss_bar(&first, &bar("b")),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        let second = DisplayOwner::new("plugin-b");
+        engine.create_boss_bar(&second, &bar("b"))?;
+
+        let mut full = DisplayEngine::new();
+        let names = [
+            "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13",
+            "p14", "p15",
+        ];
+        for name in names {
+            let owner = DisplayOwner::new(name);
+            for _ in 0..MAX_BOSS_BARS_PER_PLUGIN {
+                full.create_boss_bar(&owner, &bar("b"))?;
+            }
+        }
+        let overflow = DisplayOwner::new("overflow");
+        assert!(matches!(
+            full.create_boss_bar(&overflow, &bar("b")),
+            Err(SdkError::InvalidArgument(_))
+        ));
         Ok(())
     }
 }

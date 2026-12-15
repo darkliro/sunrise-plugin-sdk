@@ -37,6 +37,9 @@ crate::plugin::define_owned_owner!(
 /// Maximum number of effect packets emitted per one-second budget window.
 pub const MAX_EFFECT_PACKETS_PER_SECOND: usize = 256;
 
+/// Maximum number of effect packets emitted per one-second budget window per plugin.
+pub const MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND: usize = 64;
+
 /// Maximum number of throttled effect packets held for a later window.
 pub const MAX_PENDING_EFFECT_PACKETS: usize = 1024;
 
@@ -97,11 +100,13 @@ pub trait EffectHost {
 pub struct EffectEngine {
     budget: PacketBudget,
     tick: u64,
-    window: u64,
+    global_tokens: usize,
+    packet_tokens: usize,
     used_bytes: usize,
     used_packets: usize,
     known_plugins: BTreeSet<String>,
-    plugin_used_bytes: BTreeMap<String, usize>,
+    plugin_tokens: BTreeMap<String, usize>,
+    plugin_packet_tokens: BTreeMap<String, usize>,
     packets: Vec<EffectPacket>,
     pending: VecDeque<EffectPacket>,
     throttled_packets: usize,
@@ -121,14 +126,20 @@ impl EffectEngine {
     }
 
     pub fn with_budget(budget: PacketBudget) -> Self {
+        let global_tokens = budget
+            .bytes_per_second
+            .saturating_mul(TICKS_PER_SECOND as usize);
+        let packet_tokens = MAX_EFFECT_PACKETS_PER_SECOND.saturating_mul(TICKS_PER_SECOND as usize);
         Self {
+            global_tokens,
+            packet_tokens,
             budget,
             tick: 0,
-            window: 0,
             used_bytes: 0,
             used_packets: 0,
             known_plugins: BTreeSet::new(),
-            plugin_used_bytes: BTreeMap::new(),
+            plugin_tokens: BTreeMap::new(),
+            plugin_packet_tokens: BTreeMap::new(),
             packets: Vec::new(),
             pending: VecDeque::new(),
             throttled_packets: 0,
@@ -178,7 +189,7 @@ impl EffectEngine {
 
     pub fn tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
-        self.sync_window();
+        self.refill_tokens();
         self.drain_pending();
     }
 
@@ -192,7 +203,8 @@ impl EffectEngine {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
         self.known_plugins.remove(plugin);
-        self.plugin_used_bytes.remove(plugin);
+        self.plugin_tokens.remove(plugin);
+        self.plugin_packet_tokens.remove(plugin);
         let pending_before = self.pending.len();
         self.pending.retain(|packet| packet.owner() != plugin);
         let packets_before = self.packets.len();
@@ -214,14 +226,38 @@ impl EffectEngine {
         (pending_before - self.pending.len()) + (packets_before - self.packets.len())
     }
 
-    fn sync_window(&mut self) {
-        let window = self.tick / u64::from(TICKS_PER_SECOND);
-        if window != self.window {
-            self.window = window;
-            self.used_bytes = 0;
-            self.used_packets = 0;
-            self.plugin_used_bytes.clear();
+    fn refill_tokens(&mut self) {
+        let tps = TICKS_PER_SECOND as usize;
+        let byte_cap = self.budget.bytes_per_second.saturating_mul(tps);
+        self.global_tokens = self
+            .global_tokens
+            .saturating_add(self.budget.bytes_per_second)
+            .min(byte_cap);
+        let packet_cap = MAX_EFFECT_PACKETS_PER_SECOND.saturating_mul(tps);
+        self.packet_tokens = self
+            .packet_tokens
+            .saturating_add(MAX_EFFECT_PACKETS_PER_SECOND)
+            .min(packet_cap);
+        let cap_bytes = self.budget.bytes_per_second / self.known_plugins.len().max(1);
+        let cap = cap_bytes.saturating_mul(tps);
+        for tokens in self.plugin_tokens.values_mut() {
+            *tokens = tokens.saturating_add(cap_bytes).min(cap);
         }
+        let plugin_packet_cap = MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND.saturating_mul(tps);
+        for tokens in self.plugin_packet_tokens.values_mut() {
+            *tokens = tokens
+                .saturating_add(MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND)
+                .min(plugin_packet_cap);
+        }
+        self.refresh_usage();
+    }
+
+    fn refresh_usage(&mut self) {
+        let tps = TICKS_PER_SECOND as usize;
+        let byte_cap = self.budget.bytes_per_second.saturating_mul(tps);
+        self.used_bytes = byte_cap.saturating_sub(self.global_tokens).div_ceil(tps);
+        let packet_cap = MAX_EFFECT_PACKETS_PER_SECOND.saturating_mul(tps);
+        self.used_packets = packet_cap.saturating_sub(self.packet_tokens).div_ceil(tps);
     }
 
     fn ensure_owner(&self, owner: &EffectOwner) -> SdkResult<()> {
@@ -236,21 +272,37 @@ impl EffectEngine {
     }
 
     fn reserve(&mut self, size: usize, plugin: &str) -> bool {
-        if self.used_bytes.saturating_add(size) > self.budget.bytes_per_second {
+        let tps = TICKS_PER_SECOND as usize;
+        let cost = size.saturating_mul(tps);
+        let cap_bytes = self.budget.bytes_per_second / self.known_plugins.len().max(1);
+        let per_plugin_cap = cap_bytes.saturating_mul(tps);
+        let plugin_packet_cap = MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND.saturating_mul(tps);
+        let plugin_tokens = self
+            .plugin_tokens
+            .get(plugin)
+            .copied()
+            .unwrap_or(per_plugin_cap)
+            .min(per_plugin_cap);
+        let plugin_packet_tokens = self
+            .plugin_packet_tokens
+            .get(plugin)
+            .copied()
+            .unwrap_or(plugin_packet_cap)
+            .min(plugin_packet_cap);
+        if self.global_tokens < cost
+            || self.packet_tokens < tps
+            || plugin_tokens < cost
+            || plugin_packet_tokens < tps
+        {
             return false;
         }
-        if self.used_packets >= MAX_EFFECT_PACKETS_PER_SECOND {
-            return false;
-        }
-        let per_plugin_cap = self.budget.bytes_per_second / self.known_plugins.len().max(1);
-        let used = self.plugin_used_bytes.get(plugin).copied().unwrap_or(0);
-        if used.saturating_add(size) > per_plugin_cap {
-            return false;
-        }
-        self.used_bytes = self.used_bytes.saturating_add(size);
-        self.used_packets = self.used_packets.saturating_add(1);
-        self.plugin_used_bytes
-            .insert(plugin.to_owned(), used.saturating_add(size));
+        self.global_tokens -= cost;
+        self.packet_tokens -= tps;
+        self.plugin_tokens
+            .insert(plugin.to_owned(), plugin_tokens - cost);
+        self.plugin_packet_tokens
+            .insert(plugin.to_owned(), plugin_packet_tokens - tps);
+        self.refresh_usage();
         true
     }
 
@@ -438,9 +490,14 @@ mod tests {
         assert_eq!(engine.throttled_packets(), 2);
         assert_eq!(engine.dropped_packets(), 0);
         assert!(engine.bytes_used_in_window() <= 100);
-        engine.advance_ticks(TICKS_PER_SECOND - 1);
+        engine.advance_ticks(8);
         assert_eq!(engine.packets().len(), 2);
         assert_eq!(engine.pending_updates(), 2);
+        engine.advance_ticks(1);
+        assert_eq!(engine.packets().len(), 3);
+        assert_eq!(engine.pending_updates(), 1);
+        engine.advance_ticks(8);
+        assert_eq!(engine.packets().len(), 3);
         engine.advance_ticks(1);
         assert_eq!(engine.packets().len(), 4);
         assert_eq!(engine.pending_updates(), 0);
@@ -524,6 +581,58 @@ mod tests {
         engine.spawn_particle(&quiet, &location, &particle())?;
         assert_eq!(engine.packets().len(), 1);
         assert_eq!(engine.packets()[0].owner(), "quiet");
+        Ok(())
+    }
+    #[test]
+    fn token_bucket_refills_smoothly_each_tick() -> SdkResult<()> {
+        let budget = PacketBudget {
+            bytes_per_second: 94,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = EffectEngine::with_budget(budget);
+        let owner = EffectOwner::new("vfx");
+        let location = location()?;
+        for _ in 0..3 {
+            engine.spawn_particle(&owner, &location, &particle())?;
+        }
+        assert_eq!(engine.packets().len(), 2);
+        assert_eq!(engine.pending_updates(), 1);
+        engine.advance_ticks(9);
+        assert_eq!(engine.packets().len(), 2);
+        engine.advance_ticks(1);
+        assert_eq!(engine.packets().len(), 3);
+        assert_eq!(engine.pending_updates(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn per_plugin_packet_cap_limits_noisy_plugin() -> SdkResult<()> {
+        let mut engine = EffectEngine::new();
+        let noisy = EffectOwner::new("noisy");
+        let quiet = EffectOwner::new("quiet");
+        let location = location()?;
+        for _ in 0..MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND + 5 {
+            engine.spawn_particle(&noisy, &location, &particle())?;
+        }
+        assert_eq!(
+            engine.packets().len(),
+            MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND
+        );
+        assert_eq!(engine.pending_updates(), 5);
+        engine.spawn_particle(&quiet, &location, &particle())?;
+        assert_eq!(
+            engine.packets().len(),
+            MAX_EFFECT_PACKETS_PER_PLUGIN_PER_SECOND + 1
+        );
+        assert_eq!(
+            engine.packets().last().map(EffectPacket::owner),
+            Some("quiet")
+        );
+        engine.cleanup_plugin_direct("noisy");
+        assert!(!engine.known_plugins.contains("noisy"));
+        assert!(!engine.plugin_tokens.contains_key("noisy"));
+        assert!(!engine.plugin_packet_tokens.contains_key("noisy"));
         Ok(())
     }
 }

@@ -373,9 +373,14 @@ impl PluginManager {
                     .to_owned(),
             ));
         }
-        if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
+        if name == "."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('\0')
+        {
             return Err(SdkError::PluginError(format!(
-                "invalid plugin name '{name}': names must not contain '/', '\\', '..' or NUL; use a stable kebab-case name such as 'sunrise-economy'"
+                "invalid plugin name '{name}': names must not be '.' or contain '/', '\\', '..' or NUL; use a stable kebab-case name such as 'sunrise-economy'"
             )));
         }
         if self.entries.contains_key(&name) {
@@ -698,15 +703,17 @@ impl PluginManager {
 
     /// Ordered, idempotent teardown for one plugin; revokes every generation of its tokens.
     pub fn cleanup_plugin(server: &mut dyn PluginHost, name: &str) {
-        // 1. listeners
-        server
-            .event_bus_mut()
-            .unsubscribe_plugin(EventOwner::new(name));
-        // 2. services
-        server.services_mut().unregister_plugin(name);
-        // 3. scheduler and Folia tasks
-        server.cancel_plugin_tasks(name);
-        FoliaHost::cancel_plugin(server, name);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            // 1. listeners
+            server
+                .event_bus_mut()
+                .unsubscribe_plugin(EventOwner::new(name));
+            // 2. services
+            server.services_mut().unregister_plugin(name);
+            // 3. scheduler and Folia tasks
+            server.cancel_plugin_tasks(name);
+            FoliaHost::cancel_plugin(server, name);
+        }));
         // 4. open batches
         if let Some(batches) = server.batch_host() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1050,6 +1057,7 @@ mod tests {
             ("../escape", "invalid plugin name"),
             ("sunrise\0evil", "invalid plugin name"),
             ("a..b", "invalid plugin name"),
+            (".", "invalid plugin name"),
         ] {
             let mut manager = PluginManager::new();
             let result = manager.register(Box::new(RecordingPlugin::new(
@@ -2042,10 +2050,11 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn cleanup_plugin_contains_panicking_capability_and_revokes_generations() {
+    fn cleanup_plugin_contains_early_and_capability_panics_and_revokes_generations() {
         use crate::advancement::{
             AdvancementHandle, AdvancementHost, AdvancementOwner, AdvancementRequest,
         };
+        use crate::capabilities::BatchHost;
         use crate::command::CommandDispatcher;
         use crate::component::Component;
         use crate::config::ConfigStore;
@@ -2064,7 +2073,6 @@ mod tests {
         use crate::progression::AdvancementProgress;
         use crate::recipe::RecipeRegistry;
         use crate::scoreboard::Scoreboard;
-        use crate::capabilities::BatchHost;
         use crate::server::{CommandHost, DynScheduler, ServerContext};
         use crate::world::World;
 
@@ -2127,7 +2135,7 @@ mod tests {
 
         impl PluginHost for PanicHost {
             fn cancel_plugin_tasks(&mut self, _name: &str) -> usize {
-                0
+                panic!("task teardown panic");
             }
 
             fn revoke_plugin_generations(&mut self, name: &str) {

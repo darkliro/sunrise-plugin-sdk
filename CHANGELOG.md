@@ -2,6 +2,19 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [8.1.2] - 2026-12-15
+
+### Added
+- `CommandDispatcher::registered_specs()` exposes the dispatcher's registered command specs.
+
+### Security / Fixed
+- `PluginManager` tracks active plugins in O(1) instead of scanning.
+- Per-plugin token buckets refill smoothly over time rather than in coarse steps.
+- Boss-bar quotas are enforced per plugin.
+- `PluginManager::cleanup_plugin` is fully unwind-safe across all cleanup paths.
+- Plugin names consisting solely of `"."` are rejected.
+- Docs truth fixes: README version/tag references, required 8.0 `ServerContext` accessor list, `LootEngine` unknown-table error wording (`InvalidArgument`), rollout template version references, and accurate zero production `unsafe` disclosure (test-only `CountingAllocator` in `src/nbt.rs`).
+
 ## [8.1.1] - 2026-12-15
 
 ### Security / Fixed

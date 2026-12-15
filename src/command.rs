@@ -357,6 +357,14 @@ impl CommandDispatcher {
         self.commands.len()
     }
 
+    /// Clones every registered command spec for external consumers such as command export.
+    pub fn registered_specs(&self) -> Vec<CommandSpec> {
+        self.commands
+            .values()
+            .map(|command| command.spec.clone())
+            .collect()
+    }
+
     fn insert_for(
         &mut self,
         owner: String,
@@ -1203,6 +1211,19 @@ mod tests {
             dispatcher.tab_complete(&CommandActor::console(), &server, "/gamemode "),
             vec!["adventure", "creative", "spectator", "survival"]
         );
+    }
+
+    #[test]
+    fn registered_specs_returns_clones_of_registered_commands() {
+        let mut dispatcher = CommandDispatcher::new();
+        dispatcher.register_unowned(
+            CommandSpec::new("shop").alias("s"),
+            Box::new(|_ctx, _server, _sink| CommandResult::Ok(None)),
+        );
+        let specs = dispatcher.registered_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "shop");
+        assert_eq!(specs[0].aliases, vec!["s".to_owned()]);
     }
 
     #[test]
