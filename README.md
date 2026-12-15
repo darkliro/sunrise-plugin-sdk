@@ -4,7 +4,7 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 8.0.0
+- **Version:** 8.1.1
 - **Toolchain:** edition 2024, `rust-version = "1.88"` (MSRV)
 - **License:** MIT
 - **Default features:** none
@@ -38,9 +38,9 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.0.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.0.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.0", features = ["serde"] }
 ```
 
 Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and an 8.0 host accepts only the `8.x` major (minor no newer than its own): it **rejects every 7.x plugin**, so the ecosystem re-declares `ApiVersion::new(8, 0)` together.
@@ -129,7 +129,7 @@ fn main() -> SdkResult<()> {
 Sunrise plugins are compiled into the host. A plugin is a Rust crate the server depends on; the host's build produces one server binary that contains the plugin, and the host registers each compiled plugin type with `PluginManager` before `enable_all` (the Sunrise host does this from its built-in plugin list at boot). There is no dynamic library to drop into a plugin folder and no runtime plugin loader:
 
 - **No drop-in install.** A plugin that is not compiled into the host binary and registered there is never loaded. Copying a `.so`, `.dll`, `.dylib`, or a config file next to the server does nothing.
-- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v8.0.0` tag is a build-time dependency, not an artifact a server loads at runtime.
+- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v8.1.0` tag is a build-time dependency, not an artifact a server loads at runtime.
 - **Data and config outlive the binary.** `plugins/<name>/` (data directory) and the per-plugin config store under it survive a rebuild, so a plugin upgrade keeps its state.
 
 ## Scaffold a new plugin
@@ -163,6 +163,7 @@ Those tests drive a real enable/disable cycle through `LiveServerHost`, so the t
 | `folia_handle()` | `FoliaSchedulerHandle` whose pending submissions are withdrawn on disable. |
 | `folia_owner()` / `scheduler_owner()` / `event_owner()` / `service_owner()` | Unforgeable owner tokens, minted only by the context; `FoliaOwner` and `SchedulerOwner` are owned and generation-tagged. |
 | `batch_owner()` / `chunk_ticket_owner()` / `display_owner()` / `inventory_tx_owner()` / `network_owner()` | Owned, `Clone + Send + Sync + 'static` capability tokens, usable from command handlers and task callbacks. |
+| `advancement_owner()` / `loot_owner()` / `enchantment_owner()` | 8.1 owned, generation-tagged capability tokens for the optional advancement, loot, and enchantment hosts. |
 | `capabilities()` | Diagnostics-only list of optional capabilities probed through the typed accessors. |
 | `dispatch(&mut event)` | Dispatch through the host event bus with depth limits. |
 
@@ -228,7 +229,7 @@ Command registration is owner-checked across both primary names and aliases:
 
 `PluginHost: ServerContext + CommandHost + FoliaHost` is what `PluginManager` drives:
 
-- `ServerContext` — object-safe, scoped server view handed to plugins, events, and tasks: `with_world`, `with_container_world`, `with_player`, `player_by_name`, `player_by_entity`, `is_primary_thread`, `tick_phase`, feedback, permissions, config, logger, scoreboard, recipes, admin lists, scheduler access, and the required capability accessors `batch_host`, `chunk_world_host`, `display_host`, `inventory_tx_host`, and `network_host`.
+- `ServerContext` — object-safe, scoped server view handed to plugins, events, and tasks: `with_world`, `with_container_world`, `with_player`, `player_by_name`, `player_by_entity`, `is_primary_thread`, `tick_phase`, feedback, permissions, config, logger, scoreboard, recipes, admin lists, scheduler access, and the required capability accessors `batch_host`, `chunk_world_host`, `display_host`, `inventory_tx_host`, and `network_host`. The 8.1 optional accessors `advancement_host`, `loot_host`, and `enchantment_host` default to `None`.
 - `CommandHost` — host-only `commands_mut()` for shutdown cleanup; deliberately not reachable from `ServerContext`.
 - `FoliaHost` — host-only `cancel_plugin(name)` used by rollback and disable.
 
@@ -254,6 +255,19 @@ Command registration is owner-checked across both primary names and aliases:
 `LiveServerHost` is `Send + Sync` as of 4.0.0. `Plugin`, `PluginBootstrap`, `LifecycleHandler` and every scheduler callback (`Scheduler`, `DynScheduler`, the Folia `OnceTask`/`RepeatingTask`/`AsyncOnceTask`/`AsyncRepeatingTask` aliases, and `LevelTask`) now require `Sync` as well as `Send`, so the host composes out of thread-safe parts. A compile-time assertion in `src/live_host.rs` pins `LiveServerHost`, `PluginRuntime`, `MockServer` and `EventBus` to `Send + Sync`, and dropping `Sync` from any stored callback fails the build.
 
 The host still mutates through `&mut` — the tick thread is the single writer — so `Sync` lets other threads share a `&LiveServerHost` (read host state, or clone the interior-mutability handles it exposes), not run the tick loop concurrently. Plugins that captured `Rc`, `RefCell` or `Cell` need `Arc`/`Mutex` instead; see [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md).
+
+## 8.1 capabilities
+
+- **Optional advancement, loot, and enchantment.** `ServerContext` gains optional accessors
+  `advancement_host()`, `loot_host()`, and `enchantment_host()`, each defaulting to `None` so
+  existing 8.0 hosts and plugins stay source- and binary-compatible. `PluginContext` mints the
+  matching `AdvancementOwner`, `LootOwner`, and `EnchantmentOwner` tokens. The reference
+  `AdvancementEngine`, `LootEngine`, and `EnchantmentEngine` support registration, quotas, and
+  teardown cleanup. `CURRENT_API_VERSION` remains `ApiVersion::new(8, 0)`; 8.1 is additive.
+- **Hardening (8.1.1).** `LootEngine` DoS caps and `NotFound` on unknown tables,
+  `DisplayEngine::pending_removals` cap with per-plugin token buckets, unwind-safe
+  `PluginManager::cleanup_plugin`, and the 8.0 starter template now declares
+  `ApiVersion::new(8, 0)`.
 
 ## 8.0 capabilities
 
@@ -362,7 +376,7 @@ For vanilla upstream Sunrise, `sunrise-sdk-bridge` is a `side = "server"` native
 
 The intended integration path is:
 
-1. Vendor or depend on this crate at the `v8.0.0` tag.
+1. Vendor or depend on this crate at the `v8.1.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, logger, and the required capability accessors. On vanilla Sunrise, `sunrise-sdk-bridge` provides this implementation.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.

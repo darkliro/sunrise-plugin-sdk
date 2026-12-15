@@ -121,6 +121,7 @@ pub const DEFAULT_TEXT_DISPLAY_LINE_WIDTH: i32 = 200;
 pub const MAX_HOLOGRAMS_PER_PLUGIN: usize = 256;
 pub const MAX_HOLOGRAMS_GLOBAL: usize = 4_096;
 pub const MAX_PENDING_HOLOGRAM_REMOVALS: usize = 4_096;
+pub const MAX_HOLOGRAM_TEXT_BYTES: usize = 4096;
 
 /// One host-rendered hologram mutation emitted by [`HologramEngine`].
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +217,15 @@ fn lines_bytes(lines: &[Component]) -> usize {
     lines.iter().map(component_bytes).sum::<usize>() + lines.len() * 2
 }
 
+fn validate_text_bytes(lines: &[Component]) -> SdkResult<()> {
+    if lines_bytes(lines) > MAX_HOLOGRAM_TEXT_BYTES {
+        return Err(SdkError::InvalidArgument(format!(
+            "hologram text exceeds maximum of {MAX_HOLOGRAM_TEXT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn packet_bytes(packet: &HologramPacket) -> usize {
     match packet {
         HologramPacket::SpawnTextDisplay { world, lines, .. } => {
@@ -237,6 +247,7 @@ pub struct HologramEngine {
     tick: u64,
     window: u64,
     used_bytes: usize,
+    plugin_used_bytes: BTreeMap<String, usize>,
     next_handle: u64,
     displays: BTreeMap<TextDisplayHandle, TextDisplayEntry>,
     rendered_displays: BTreeMap<TextDisplayHandle, RenderedDisplay>,
@@ -244,7 +255,7 @@ pub struct HologramEngine {
     dirty: BTreeSet<DirtyKey>,
     last_emit_tick: BTreeMap<DirtyKey, u64>,
     packets: Vec<HologramPacket>,
-    pending_removals: VecDeque<HologramPacket>,
+    pending_removals: VecDeque<(String, HologramPacket)>,
     revoked_before: BTreeMap<String, u64>,
 }
 
@@ -272,6 +283,7 @@ impl HologramEngine {
             tick: 0,
             window: 0,
             used_bytes: 0,
+            plugin_used_bytes: BTreeMap::new(),
             next_handle: 1,
             displays: BTreeMap::new(),
             rendered_displays: BTreeMap::new(),
@@ -391,6 +403,7 @@ impl HologramEngine {
         lines: &[Component],
     ) -> SdkResult<()> {
         self.ensure_owner(owner)?;
+        validate_text_bytes(lines)?;
         self.entry_mut(owner, handle)?.lines = lines.to_vec();
         self.mark_dirty(DirtyKey::Display(handle));
         Ok(())
@@ -508,27 +521,28 @@ impl HologramEngine {
 
     /// Removes a player's visibility overrides from every hologram.
     pub fn cleanup_player_direct(&mut self, player: PlayerId) -> usize {
-        let handles: Vec<TextDisplayHandle> = self
+        let handles: Vec<(TextDisplayHandle, String)> = self
             .displays
             .iter()
             .filter(|(_, entry)| entry.viewers.contains_key(&player))
-            .map(|(&handle, _)| handle)
+            .map(|(&handle, entry)| (handle, entry.owner.clone()))
             .collect();
         let mut removed = 0;
-        for handle in handles {
+        for (handle, owner) in handles {
             let had = self
                 .displays
                 .get_mut(&handle)
                 .and_then(|entry| entry.viewers.remove(&player));
             if had.is_some() {
                 self.clear_visibility(handle, player);
-                self.try_emit(
+                self.try_emit_for(
                     HologramPacket::SetPlayerVisibility {
                         handle,
                         player,
                         visible: false,
                     },
                     true,
+                    &owner,
                 );
                 removed += 1;
             }
@@ -558,6 +572,7 @@ impl HologramEngine {
         if window != self.window {
             self.window = window;
             self.used_bytes = 0;
+            self.plugin_used_bytes.clear();
         }
     }
 
@@ -615,9 +630,16 @@ impl HologramEngine {
         }
     }
 
-    fn try_emit(&mut self, packet: HologramPacket, force: bool) -> bool {
+    fn active_plugin_count(&self, plugin: &str) -> usize {
+        let mut plugins = BTreeSet::new();
+        plugins.insert(plugin.to_owned());
+        plugins.extend(self.displays.values().map(|entry| entry.owner.clone()));
+        plugins.len().max(1)
+    }
+
+    fn try_emit_for(&mut self, packet: HologramPacket, force: bool, plugin: &str) -> bool {
         let size = packet_bytes(&packet);
-        if !force && !self.try_reserve(size) {
+        if !force && !self.try_reserve_for(size, plugin) {
             return false;
         }
         if force {
@@ -627,21 +649,26 @@ impl HologramEngine {
         true
     }
 
-    fn try_reserve(&mut self, size: usize) -> bool {
-        if self.used_bytes.saturating_add(size) > self.budget.bytes_per_second {
+    fn try_reserve_for(&mut self, size: usize, plugin: &str) -> bool {
+        let global_fits = self.used_bytes.saturating_add(size) <= self.budget.bytes_per_second;
+        let per_plugin_cap = self.budget.bytes_per_second / self.active_plugin_count(plugin);
+        let used = self.plugin_used_bytes.get(plugin).copied().unwrap_or(0);
+        if !global_fits || used.saturating_add(size) > per_plugin_cap {
             return false;
         }
         self.used_bytes = self.used_bytes.saturating_add(size);
+        self.plugin_used_bytes
+            .insert(plugin.to_owned(), used.saturating_add(size));
         true
     }
 
-    fn emit_removal(&mut self, packet: HologramPacket) {
+    fn emit_removal_for(&mut self, packet: HologramPacket, plugin: &str) {
         let size = packet_bytes(&packet);
-        if !self.try_reserve(size) {
+        if !self.try_reserve_for(size, plugin) {
             if self.pending_removals.len() >= MAX_PENDING_HOLOGRAM_REMOVALS {
                 self.dropped_removals = self.dropped_removals.saturating_add(1);
             } else {
-                self.pending_removals.push_back(packet);
+                self.pending_removals.push_back((plugin.to_owned(), packet));
             }
             return;
         }
@@ -649,10 +676,10 @@ impl HologramEngine {
     }
 
     fn drain_pending_removals(&mut self) {
-        while let Some(packet) = self.pending_removals.pop_front() {
+        while let Some((plugin, packet)) = self.pending_removals.pop_front() {
             let size = packet_bytes(&packet);
-            if !self.try_reserve(size) {
-                self.pending_removals.push_front(packet);
+            if !self.try_reserve_for(size, &plugin) {
+                self.pending_removals.push_front((plugin, packet));
                 break;
             }
             self.packets.push(packet);
@@ -660,6 +687,13 @@ impl HologramEngine {
     }
 
     fn emit_key(&mut self, key: &DirtyKey) -> bool {
+        let plugin = match key {
+            DirtyKey::Display(handle) | DirtyKey::Visibility(handle, _) => self
+                .displays
+                .get(handle)
+                .map(|entry| entry.owner.clone())
+                .unwrap_or_else(|| "hologram".to_owned()),
+        };
         let packet = match key {
             DirtyKey::Display(handle) => {
                 let handle = *handle;
@@ -706,7 +740,7 @@ impl HologramEngine {
                 }
             }
         };
-        if !self.try_emit(packet, false) {
+        if !self.try_emit_for(packet, false, &plugin) {
             return false;
         }
         self.record_rendered(key);
@@ -789,9 +823,10 @@ impl HologramEngine {
     }
 
     fn remove_display(&mut self, handle: TextDisplayHandle, force_removal: bool) -> bool {
-        if self.displays.remove(&handle).is_none() {
+        let Some(entry) = self.displays.remove(&handle) else {
             return false;
-        }
+        };
+        let plugin = entry.owner;
         self.rendered_displays.remove(&handle);
         self.rendered_visibility.retain(|(h, _), _| *h != handle);
         self.dirty.retain(|key| match key {
@@ -802,14 +837,14 @@ impl HologramEngine {
             DirtyKey::Display(h) => *h != handle,
             DirtyKey::Visibility(h, _) => *h != handle,
         });
-        self.pending_removals.retain(|packet| {
+        self.pending_removals.retain(|(_, packet)| {
             !matches!(packet, HologramPacket::RemoveTextDisplay { handle: h } if *h == handle)
         });
         let packet = HologramPacket::RemoveTextDisplay { handle };
         if force_removal {
-            self.try_emit(packet, true);
+            self.try_emit_for(packet, true, &plugin);
         } else {
-            self.emit_removal(packet);
+            self.emit_removal_for(packet, &plugin);
         }
         true
     }
@@ -828,6 +863,7 @@ impl HologramHost for HologramEngine {
         lines: &[Component],
     ) -> SdkResult<TextDisplayHandle> {
         self.ensure_owner(owner)?;
+        validate_text_bytes(lines)?;
         let plugin = owner.plugin_name();
         let owned = self
             .displays
@@ -1264,6 +1300,45 @@ mod tests {
             MAX_PENDING_HOLOGRAM_REMOVALS
         );
         assert_eq!(engine.dropped_removals(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn per_plugin_buckets_prevent_starvation_and_text_is_capped() -> SdkResult<()> {
+        let budget = PacketBudget {
+            bytes_per_second: 256,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = HologramEngine::with_budget(budget);
+        let world = world("world");
+        let location = Location::at(world.clone(), 0.0, 64.0, 0.0);
+        let noisy = HologramOwner::new("noisy");
+        let quiet = HologramOwner::new("quiet");
+        let quiet_handle = engine.spawn_text_display(&quiet, &world, &location, &[text("q")])?;
+        engine.take_packets();
+        let noisy_handle = engine.spawn_text_display(&noisy, &world, &location, &[text("a")])?;
+        for index in 0..100 {
+            engine.update_text_display(
+                &noisy,
+                noisy_handle,
+                &[text(&format!("noise-{index:03}"))],
+            )?;
+        }
+        engine.take_packets();
+        engine.update_text_display(&quiet, quiet_handle, &[text("updated")])?;
+        assert!(engine.packets().iter().any(
+            |packet| matches!(packet, HologramPacket::UpdateTextDisplay { handle, .. } if *handle == quiet_handle)
+        ));
+        let too_big = vec![text(&"x".repeat(MAX_HOLOGRAM_TEXT_BYTES + 1))];
+        assert!(matches!(
+            engine.update_text_display(&quiet, quiet_handle, &too_big),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            engine.spawn_text_display(&quiet, &world, &location, &too_big),
+            Err(SdkError::InvalidArgument(_))
+        ));
         Ok(())
     }
 }

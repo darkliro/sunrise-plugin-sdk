@@ -2,6 +2,19 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [8.1.1] - 2026-12-15
+
+### Security / Fixed
+- `LootEngine`: DoS caps on loot table registrations/entries and unknown-table operations now return `InvalidArgument` instead of succeeding silently.
+- `DisplayEngine`: cap `pending_removals` and apply per-plugin token buckets to bound cleanup work.
+- `PluginManager::cleanup_plugin`: made unwind-safe so teardown still runs when a plugin's disable or rollback path panics.
+
+### Deprecated
+- `set_panic_on_commit` and the 8.1 `*_direct` methods are deprecated in favor of the owner-bound APIs.
+
+### Fixed
+- 8.0 starter template (`templates/new-sunrise-plugin`) now declares `ApiVersion::new(8, 0)` and references `v8.1.0` so scaffolded plugins negotiate the current SDK.
+
 ## [8.1.0] - 2026-12-15
 
 ### Added (100% Additive — Zero Breaking Changes for 8.0 Hosts & Plugins)

@@ -341,6 +341,7 @@ fn network_surface() -> SdkResult<()> {
 }
 
 #[test]
+#[allow(deprecated)]
 fn inventory_transaction_surface() -> SdkResult<()> {
     let mut host = LiveServerHost::new();
     let owner = {

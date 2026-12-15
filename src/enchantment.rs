@@ -251,6 +251,11 @@ impl EnchantmentEngine {
             .count()
     }
 
+    #[doc(hidden)]
+    #[deprecated(
+        since = "8.1.1",
+        note = "host-internal teardown; use EnchantmentHost::cleanup_plugin"
+    )]
     pub fn cleanup_plugin_direct(&mut self, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
@@ -430,6 +435,7 @@ impl EnchantmentHost for EnchantmentEngine {
         self.plugin_count(owner.plugin_name())
     }
 
+    #[allow(deprecated)]
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.cleanup_plugin_direct(plugin)
     }
@@ -529,7 +535,7 @@ mod tests {
         ));
         assert!(engine.enchanted_item(&owner, handle).is_some());
         assert!(engine.remove_enchantment(&owner, handle)?);
-        assert_eq!(engine.cleanup_plugin_direct("forge"), 0);
+        assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "forge"), 0);
         Ok(())
     }
 

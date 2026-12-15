@@ -81,10 +81,10 @@ sharing the plugin, point the dependency at the 7.0.0 release tag:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v7.0.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.0" }
 ```
 
-Keep `ApiVersion::new(7, 0)` in `plugin_meta()` in sync with the SDK you depend on. A host
+Keep `ApiVersion::new(8, 0)` in `plugin_meta()` in sync with the SDK you depend on. A host
 accepts a plugin whose API major matches and whose minor is not newer than its own — a 7.1
 host still accepts a 7.0 plugin — and refuses one that requires a newer minor. Since 4.1 an
 unversioned plugin (`api_version: None`) is refused at load, so always declare the version.

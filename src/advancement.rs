@@ -168,6 +168,11 @@ impl AdvancementEngine {
         self.registered.get(key)
     }
 
+    #[doc(hidden)]
+    #[deprecated(
+        since = "8.1.1",
+        note = "host-internal teardown; use AdvancementHost::cleanup_plugin"
+    )]
     pub fn cleanup_plugin_direct(&mut self, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
@@ -283,11 +288,15 @@ impl AdvancementEngine {
                 "advancement criteria exceed cap of {MAX_CRITERIA_PER_ADVANCEMENT}"
             )));
         }
-        if !self.registered.contains_key(&advancement) && self.registration_quota_exceeded(&plugin)
-        {
+        let re_registration = self.registered.contains_key(&advancement);
+        if !re_registration && self.registration_quota_exceeded(&plugin) {
             return Err(SdkError::PluginError(
                 "advancement registration quota exceeded".to_owned(),
             ));
+        }
+        if re_registration {
+            self.progresses
+                .retain(|entry| entry.plugin != plugin || entry.key != advancement);
         }
         self.registered.insert(
             advancement.clone(),
@@ -369,7 +378,13 @@ impl AdvancementHost for AdvancementEngine {
     ) -> SdkResult<AdvancementHandle> {
         self.ensure_owner(owner)?;
         let plugin = owner.plugin_name().to_owned();
-        if self.record_quota_exceeded(&plugin) {
+        let existing_handle = self.records.iter().find_map(|(handle, record)| {
+            (record.plugin == plugin
+                && record.request.player == request.player
+                && record.request.advancement == request.advancement)
+                .then_some(*handle)
+        });
+        if existing_handle.is_none() && self.record_quota_exceeded(&plugin) {
             return Err(SdkError::PluginError(
                 "advancement award quota exceeded".to_owned(),
             ));
@@ -427,10 +442,15 @@ impl AdvancementHost for AdvancementEngine {
                 progress,
             });
         }
-        let handle = AdvancementHandle(self.next_handle);
-        self.next_handle = self.next_handle.saturating_add(1);
-        self.records
-            .insert(handle, AdvancementRecord { plugin, request });
+        let handle = if let Some(handle) = existing_handle {
+            handle
+        } else {
+            let handle = AdvancementHandle(self.next_handle);
+            self.next_handle = self.next_handle.saturating_add(1);
+            self.records
+                .insert(handle, AdvancementRecord { plugin, request });
+            handle
+        };
         Ok(handle)
     }
 
@@ -517,6 +537,7 @@ impl AdvancementHost for AdvancementEngine {
         AdvancementEngine::revoke_criterion(self, owner, player, advancement, criterion)
     }
 
+    #[allow(deprecated)]
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.cleanup_plugin_direct(plugin)
     }
@@ -548,8 +569,14 @@ mod tests {
             .advancement_progress(&owner, player, &key)
             .ok_or_else(|| SdkError::InvalidArgument("missing progress".to_owned()))?;
         assert!(progress.awarded_criteria().contains("get_stone"));
-        assert_eq!(engine.cleanup_plugin_direct("quests"), 2);
-        assert_eq!(engine.cleanup_plugin_direct("quests"), 0);
+        assert_eq!(
+            engine.cleanup_plugin(&HostTeardownToken::new(), "quests"),
+            2
+        );
+        assert_eq!(
+            engine.cleanup_plugin(&HostTeardownToken::new(), "quests"),
+            0
+        );
         Ok(())
     }
 
@@ -653,7 +680,7 @@ mod tests {
         assert!(!updated.criteria.contains("b"));
         assert_eq!(
             engine.cleanup_plugin(&HostTeardownToken::new(), "quests"),
-            2
+            1
         );
         assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "rogue"), 1);
         assert_eq!(engine.cleanup_plugin(&HostTeardownToken::new(), "rogue"), 0);
@@ -681,6 +708,44 @@ mod tests {
             engine.award_advancement(&third, AdvancementRequest::new(player, key_three)),
             Err(SdkError::PluginError(_))
         ));
+        Ok(())
+    }
+    #[test]
+    fn duplicate_awards_share_quota_and_reregistration_clears_progress() -> SdkResult<()> {
+        let owner = AdvancementOwner::new("quests");
+        let player = PlayerId(11);
+        let key = NamespacedKey::minecraft("custom/duplicate")?;
+        let mut engine = AdvancementEngine::with_quotas(1, 1);
+        let first = engine.award_advancement(
+            &owner,
+            AdvancementRequest::new(player, key.clone()).with_criterion("a"),
+        )?;
+        let second = engine.award_advancement(
+            &owner,
+            AdvancementRequest::new(player, key.clone()).with_criterion("a"),
+        )?;
+        assert_eq!(first, second);
+        assert_eq!(engine.awarded_count(&owner), 1);
+        assert_eq!(
+            engine.cleanup_plugin(&HostTeardownToken::new(), "quests"),
+            2
+        );
+
+        let mut engine = AdvancementEngine::with_quotas(2, 2);
+        let registration = NamespacedKey::minecraft("custom/progress")?;
+        engine.register_advancement(&owner, registration.clone(), &["a", "b"])?;
+        assert!(engine.grant_criterion(&owner, player, &registration, "a")?);
+        assert!(
+            engine
+                .advancement_progress(&owner, player, &registration)
+                .is_some()
+        );
+        engine.register_advancement(&owner, registration.clone(), &["a", "c"])?;
+        assert!(
+            engine
+                .advancement_progress(&owner, player, &registration)
+                .is_none()
+        );
         Ok(())
     }
 }

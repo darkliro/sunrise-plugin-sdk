@@ -16,6 +16,11 @@ pub const DEFAULT_MAX_TABLES_PER_PLUGIN: usize = 64;
 pub const DEFAULT_MAX_TABLES_GLOBAL: usize = 256;
 pub const DEFAULT_MAX_PENDING_PER_PLUGIN: usize = 128;
 pub const DEFAULT_MAX_PENDING_GLOBAL: usize = 1024;
+pub const MAX_REQUEST_ROLLS: u32 = 64;
+pub const MAX_POOL_ROLLS: u32 = 64;
+pub const MAX_POOLS_PER_TABLE: usize = 32;
+pub const MAX_ENTRIES_PER_POOL: usize = 128;
+pub const MAX_TOTAL_DROPS: usize = 512;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LootHandle(pub u64);
@@ -262,6 +267,11 @@ impl LootEngine {
         self.loot_table(key)
     }
 
+    #[doc(hidden)]
+    #[deprecated(
+        since = "8.1.1",
+        note = "host-internal teardown; use LootHost::cleanup_plugin"
+    )]
     pub fn cleanup_plugin_direct(&mut self, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
@@ -375,6 +385,12 @@ impl LootHost for LootEngine {
                 "loot request must roll at least once".to_owned(),
             ));
         }
+        if request.rolls > MAX_REQUEST_ROLLS {
+            return Err(SdkError::InvalidArgument(format!(
+                "loot request rolls {} exceed maximum {MAX_REQUEST_ROLLS}",
+                request.rolls
+            )));
+        }
         let plugin = owner.plugin_name();
         let owned = self.plugin_pending(plugin);
         if owned >= self.max_pending_per_plugin {
@@ -399,7 +415,12 @@ impl LootHost for LootEngine {
                 }
                 roll_table(&registered.table, request.seed, request.rolls)
             }
-            None => Vec::new(),
+            None => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "unknown loot table {}",
+                    request.table
+                )));
+            }
         };
         let handle = LootHandle(self.next_handle);
         self.next_handle = self.next_handle.saturating_add(1);
@@ -441,6 +462,7 @@ impl LootHost for LootEngine {
         self.plugin_pending(owner.plugin_name())
     }
 
+    #[allow(deprecated)]
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.cleanup_plugin_direct(plugin)
     }
@@ -469,15 +491,33 @@ fn validate_table(table: &LootTable) -> SdkResult<()> {
             "loot table must have at least one pool".to_owned(),
         ));
     }
+    if table.pools.len() > MAX_POOLS_PER_TABLE {
+        return Err(SdkError::InvalidArgument(format!(
+            "loot table has {} pools; maximum is {MAX_POOLS_PER_TABLE}",
+            table.pools.len()
+        )));
+    }
     for (index, pool) in table.pools.iter().enumerate() {
         if pool.rolls == 0 {
             return Err(SdkError::InvalidArgument(format!(
                 "loot pool {index} must roll at least once"
             )));
         }
+        if pool.rolls > MAX_POOL_ROLLS {
+            return Err(SdkError::InvalidArgument(format!(
+                "loot pool {index} rolls {}; maximum is {MAX_POOL_ROLLS}",
+                pool.rolls
+            )));
+        }
         if pool.entries.is_empty() {
             return Err(SdkError::InvalidArgument(format!(
                 "loot pool {index} must have at least one entry"
+            )));
+        }
+        if pool.entries.len() > MAX_ENTRIES_PER_POOL {
+            return Err(SdkError::InvalidArgument(format!(
+                "loot pool {index} has {} entries; maximum is {MAX_ENTRIES_PER_POOL}",
+                pool.entries.len()
             )));
         }
         if pool.total_weight() == 0 {
@@ -492,9 +532,12 @@ fn validate_table(table: &LootTable) -> SdkResult<()> {
 fn roll_table(table: &LootTable, seed: u64, rolls: u32) -> Vec<ItemStack> {
     let mut rng = LootRng::new(seed);
     let mut drops = Vec::new();
-    for _ in 0..rolls {
+    'outer: for _ in 0..rolls {
         for pool in &table.pools {
             for _ in 0..pool.rolls {
+                if drops.len() >= MAX_TOTAL_DROPS {
+                    break 'outer;
+                }
                 if let Some(entry) = pick_weighted(pool, &mut rng) {
                     drops.push(entry.item.clone());
                 }
@@ -537,18 +580,21 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn generate_take_and_cleanup_are_owner_bound() -> SdkResult<()> {
         let owner = LootOwner::new("lootbox");
         let intruder = LootOwner::new("rogue");
         let key = NamespacedKey::minecraft("chests/simple_dungeon")?;
+        let item = ItemStack::new(MaterialId::minecraft("diamond")?, 1)?;
         let mut engine = LootEngine::new();
+        engine.register_table(&owner, key.clone(), simple_table(item.clone()))?;
         let handle = engine.generate_loot(&owner, request(&key, 1)?)?;
         assert_eq!(engine.pending_loot_count(&owner), 1);
         assert!(matches!(
             engine.take_loot(&intruder, handle),
             Err(SdkError::PermissionDenied { .. })
         ));
-        assert!(engine.take_loot(&owner, handle)?.is_empty());
+        assert_eq!(engine.take_loot(&owner, handle)?, vec![item]);
         let second = engine.generate_loot(&owner, request(&key, 2)?)?;
         let _ = second;
         assert_eq!(engine.cleanup_plugin_direct("lootbox"), 1);
@@ -557,10 +603,13 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn stale_owner_is_revoked_after_cleanup() -> SdkResult<()> {
         let owner = LootOwner::new("lootbox");
         let key = NamespacedKey::minecraft("loot/test")?;
+        let item = ItemStack::new(MaterialId::minecraft("diamond")?, 1)?;
         let mut engine = LootEngine::new();
+        engine.register_table(&owner, key.clone(), simple_table(item))?;
         let handle = engine.generate_loot(&owner, request(&key, 7)?)?;
         assert_eq!(engine.cleanup_plugin_direct("lootbox"), 1);
         assert!(matches!(
@@ -649,6 +698,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn table_and_pending_quotas_are_enforced_per_plugin_and_globally() -> SdkResult<()> {
         let a = LootOwner::new("plugin-a");
         let b = LootOwner::new("plugin-b");
@@ -697,6 +747,78 @@ mod tests {
             1
         );
         assert!(engine.loot_table(&k2).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rolls_pools_entries_and_total_drops_are_capped() -> SdkResult<()> {
+        let owner = LootOwner::new("lootbox");
+        let item = ItemStack::new(MaterialId::minecraft("diamond")?, 1)?;
+        let mut engine = LootEngine::new();
+        let key = NamespacedKey::minecraft("custom/capped")?;
+        engine.register_table(&owner, key.clone(), simple_table(item.clone()))?;
+        assert!(matches!(
+            engine.generate_loot(&owner, request(&key, 1)?.with_rolls(MAX_REQUEST_ROLLS + 1)),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        let handle =
+            engine.generate_loot(&owner, request(&key, 1)?.with_rolls(MAX_REQUEST_ROLLS))?;
+        assert_eq!(
+            engine.take_loot(&owner, handle)?.len(),
+            MAX_REQUEST_ROLLS as usize
+        );
+
+        let bad_pool_key = NamespacedKey::minecraft("custom/bad-pool")?;
+        let bad_pool = LootTable::new(vec![LootPool::new(
+            MAX_POOL_ROLLS + 1,
+            vec![LootEntry::new(item.clone(), 1)],
+        )]);
+        assert!(matches!(
+            engine.register_table(&owner, bad_pool_key, bad_pool),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        let bad_entries_key = NamespacedKey::minecraft("custom/bad-entries")?;
+        let bad_entries = LootTable::new(vec![LootPool::single(
+            (0..=MAX_ENTRIES_PER_POOL)
+                .map(|_| LootEntry::new(item.clone(), 1))
+                .collect(),
+        )]);
+        assert!(matches!(
+            engine.register_table(&owner, bad_entries_key, bad_entries),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        let bad_pools_key = NamespacedKey::minecraft("custom/bad-pools")?;
+        let bad_pools = LootTable::new(
+            (0..=MAX_POOLS_PER_TABLE)
+                .map(|_| LootPool::single(vec![LootEntry::new(item.clone(), 1)]))
+                .collect(),
+        );
+        assert!(matches!(
+            engine.register_table(&owner, bad_pools_key, bad_pools),
+            Err(SdkError::InvalidArgument(_))
+        ));
+
+        let big_pool = LootPool::new(MAX_POOL_ROLLS, vec![LootEntry::new(item, 1)]);
+        let big_table =
+            LootTable::new((0..MAX_POOLS_PER_TABLE).map(|_| big_pool.clone()).collect());
+        let big_key = NamespacedKey::minecraft("custom/big")?;
+        engine.register_table(&owner, big_key.clone(), big_table)?;
+        let handle =
+            engine.generate_loot(&owner, request(&big_key, 3)?.with_rolls(MAX_REQUEST_ROLLS))?;
+        assert_eq!(engine.take_loot(&owner, handle)?.len(), MAX_TOTAL_DROPS);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_table_is_rejected() -> SdkResult<()> {
+        let owner = LootOwner::new("lootbox");
+        let key = NamespacedKey::minecraft("custom/missing")?;
+        let mut engine = LootEngine::new();
+        assert!(matches!(
+            engine.generate_loot(&owner, request(&key, 1)?),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert_eq!(engine.pending_loot_count(&owner), 0);
         Ok(())
     }
 }

@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use std::collections::BTreeSet;
+
 use crate::capabilities::HostTeardownToken;
 use crate::display::{PacketBudget, TICKS_PER_SECOND};
 use crate::error::{ScheduleError, SdkError, SdkResult};
@@ -86,7 +88,7 @@ pub trait EffectHost {
     ) -> SdkResult<()>;
 
     fn play_sound(&mut self, owner: &EffectOwner, player: PlayerId, sound: &Sound)
-        -> SdkResult<()>;
+    -> SdkResult<()>;
 
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize;
 }
@@ -98,6 +100,8 @@ pub struct EffectEngine {
     window: u64,
     used_bytes: usize,
     used_packets: usize,
+    known_plugins: BTreeSet<String>,
+    plugin_used_bytes: BTreeMap<String, usize>,
     packets: Vec<EffectPacket>,
     pending: VecDeque<EffectPacket>,
     throttled_packets: usize,
@@ -123,6 +127,8 @@ impl EffectEngine {
             window: 0,
             used_bytes: 0,
             used_packets: 0,
+            known_plugins: BTreeSet::new(),
+            plugin_used_bytes: BTreeMap::new(),
             packets: Vec::new(),
             pending: VecDeque::new(),
             throttled_packets: 0,
@@ -185,6 +191,8 @@ impl EffectEngine {
     pub fn cleanup_plugin_direct(&mut self, plugin: &str) -> usize {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
+        self.known_plugins.remove(plugin);
+        self.plugin_used_bytes.remove(plugin);
         let pending_before = self.pending.len();
         self.pending.retain(|packet| packet.owner() != plugin);
         let packets_before = self.packets.len();
@@ -212,6 +220,7 @@ impl EffectEngine {
             self.window = window;
             self.used_bytes = 0;
             self.used_packets = 0;
+            self.plugin_used_bytes.clear();
         }
     }
 
@@ -226,21 +235,30 @@ impl EffectEngine {
         Ok(())
     }
 
-    fn reserve(&mut self, size: usize) -> bool {
+    fn reserve(&mut self, size: usize, plugin: &str) -> bool {
         if self.used_bytes.saturating_add(size) > self.budget.bytes_per_second {
             return false;
         }
         if self.used_packets >= MAX_EFFECT_PACKETS_PER_SECOND {
             return false;
         }
+        let per_plugin_cap = self.budget.bytes_per_second / self.known_plugins.len().max(1);
+        let used = self.plugin_used_bytes.get(plugin).copied().unwrap_or(0);
+        if used.saturating_add(size) > per_plugin_cap {
+            return false;
+        }
         self.used_bytes = self.used_bytes.saturating_add(size);
         self.used_packets = self.used_packets.saturating_add(1);
+        self.plugin_used_bytes
+            .insert(plugin.to_owned(), used.saturating_add(size));
         true
     }
 
     fn emit(&mut self, packet: EffectPacket) {
+        let owner = packet.owner().to_owned();
+        self.known_plugins.insert(owner.clone());
         let size = packet_bytes(&packet);
-        if self.reserve(size) {
+        if self.reserve(size, &owner) {
             self.packets.push(packet);
             return;
         }
@@ -254,8 +272,9 @@ impl EffectEngine {
 
     fn drain_pending(&mut self) {
         while let Some(packet) = self.pending.pop_front() {
+            let owner = packet.owner().to_owned();
             let size = packet_bytes(&packet);
-            if !self.reserve(size) {
+            if !self.reserve(size, &owner) {
                 self.pending.push_front(packet);
                 break;
             }
@@ -481,6 +500,30 @@ mod tests {
             1
         );
         assert_eq!(throttled.pending_updates(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn per_plugin_buckets_prevent_cross_plugin_starvation() -> SdkResult<()> {
+        let budget = PacketBudget {
+            bytes_per_second: 300,
+            coalesce_ticks: 0,
+            ..PacketBudget::default()
+        };
+        let mut engine = EffectEngine::with_budget(budget);
+        let noisy = EffectOwner::new("noisy");
+        let quiet = EffectOwner::new("quiet");
+        let location = location()?;
+        engine.spawn_particle(&quiet, &location, &particle())?;
+        engine.take_packets();
+        engine.advance_ticks(TICKS_PER_SECOND);
+        for _ in 0..20 {
+            engine.spawn_particle(&noisy, &location, &particle())?;
+        }
+        engine.take_packets();
+        engine.spawn_particle(&quiet, &location, &particle())?;
+        assert_eq!(engine.packets().len(), 1);
+        assert_eq!(engine.packets()[0].owner(), "quiet");
         Ok(())
     }
 }

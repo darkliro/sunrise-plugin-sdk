@@ -709,47 +709,69 @@ impl PluginManager {
         FoliaHost::cancel_plugin(server, name);
         // 4. open batches
         if let Some(batches) = server.batch_host() {
-            let _ = batches.revoke_plugin_batches(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                batches.revoke_plugin_batches(&HostTeardownToken::new(), name)
+            }));
         }
         // 5. chunk tickets and pregen jobs
         if let Some(chunks) = server.chunk_world_host() {
-            let _ = chunks.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                chunks.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 6. display objects
         if let Some(display) = server.display_host() {
-            let _ = display.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                display.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 7. hologram TextDisplays
         if let Some(holograms) = server.hologram_host() {
-            let _ = holograms.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                holograms.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 8. plugin effects
         if let Some(effects) = server.effect_host() {
-            let _ = effects.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                effects.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 9. custom entities
         if let Some(entities) = server.custom_entity_host() {
-            let _ = entities.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                entities.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 10. plugin advancements
         if let Some(advancements) = server.advancement_host() {
-            let _ = advancements.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                advancements.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 11. generated loot
         if let Some(loot) = server.loot_host() {
-            let _ = loot.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                loot.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 12. plugin enchantments
         if let Some(enchantments) = server.enchantment_host() {
-            let _ = enchantments.cleanup_plugin(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                enchantments.cleanup_plugin(&HostTeardownToken::new(), name)
+            }));
         }
         // 13. open inventory transactions
         if let Some(txs) = server.inventory_tx_host() {
-            let _ = txs.abort_plugin_transactions(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                txs.abort_plugin_transactions(&HostTeardownToken::new(), name)
+            }));
         }
         // 14. plugin network channels and commands
         if let Some(network) = server.network_host() {
-            let _ = network.unregister_plugin_channels(&HostTeardownToken::new(), name);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                network.unregister_plugin_channels(&HostTeardownToken::new(), name)
+            }));
         }
         server.commands_mut().unregister_plugin(name);
         server.revoke_plugin_generations(name);
@@ -2018,5 +2040,325 @@ mod tests {
         );
         assert_eq!(manager.threading_mode("missing"), None);
         Ok(())
+    }
+    #[test]
+    fn cleanup_plugin_contains_panicking_capability_and_revokes_generations() {
+        use crate::advancement::{
+            AdvancementHandle, AdvancementHost, AdvancementOwner, AdvancementRequest,
+        };
+        use crate::command::CommandDispatcher;
+        use crate::component::Component;
+        use crate::config::ConfigStore;
+        use crate::event::EventBus;
+        use crate::feedback::FeedbackSink;
+        use crate::folia::{
+            AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, GlobalRegionScheduler,
+            RegionScheduler,
+        };
+        use crate::identity::{PlayerId, PlayerRef, WorldId};
+        use crate::lifecycle::PluginLogger;
+        use crate::pdc::NamespacedKey;
+        use crate::permission::PermissionProvider;
+        use crate::player::{OfflinePlayer, Player};
+        use crate::plugin::ServiceRegistry;
+        use crate::progression::AdvancementProgress;
+        use crate::recipe::RecipeRegistry;
+        use crate::scoreboard::Scoreboard;
+        use crate::capabilities::BatchHost;
+        use crate::server::{CommandHost, DynScheduler, ServerContext};
+        use crate::world::World;
+
+        struct PanicAdvancement;
+
+        impl AdvancementHost for PanicAdvancement {
+            fn award_advancement(
+                &mut self,
+                _owner: &AdvancementOwner,
+                _request: AdvancementRequest,
+            ) -> SdkResult<AdvancementHandle> {
+                unimplemented!()
+            }
+
+            fn revoke_advancement(
+                &mut self,
+                _owner: &AdvancementOwner,
+                _handle: AdvancementHandle,
+            ) -> SdkResult<bool> {
+                unimplemented!()
+            }
+
+            fn advancement_progress(
+                &self,
+                _owner: &AdvancementOwner,
+                _player: PlayerId,
+                _advancement: &NamespacedKey,
+            ) -> Option<AdvancementProgress> {
+                unimplemented!()
+            }
+
+            fn advancement_count(&self, _owner: &AdvancementOwner) -> usize {
+                unimplemented!()
+            }
+
+            fn cleanup_plugin(&mut self, _token: &HostTeardownToken, _plugin: &str) -> usize {
+                panic!("host teardown panic");
+            }
+        }
+
+        struct PanicHost {
+            event_bus: EventBus,
+            services: ServiceRegistry,
+            commands: CommandDispatcher,
+            advancement: PanicAdvancement,
+            revoked: Option<String>,
+        }
+
+        impl CommandHost for PanicHost {
+            fn commands_mut(&mut self) -> &mut CommandDispatcher {
+                &mut self.commands
+            }
+        }
+
+        impl FoliaHost for PanicHost {
+            fn cancel_plugin(&mut self, _plugin: &str) -> usize {
+                0
+            }
+        }
+
+        impl PluginHost for PanicHost {
+            fn cancel_plugin_tasks(&mut self, _name: &str) -> usize {
+                0
+            }
+
+            fn revoke_plugin_generations(&mut self, name: &str) {
+                self.revoked = Some(name.to_owned());
+            }
+        }
+
+        impl ServerContext for PanicHost {
+            fn batch_host(&mut self) -> Option<&mut dyn BatchHost> {
+                None
+            }
+
+            fn chunk_world_host(&mut self) -> Option<&mut dyn crate::chunk_world::ChunkWorldHost> {
+                None
+            }
+
+            fn display_host(&mut self) -> Option<&mut dyn crate::display::DisplayHost> {
+                None
+            }
+
+            fn inventory_tx_host(
+                &mut self,
+            ) -> Option<&mut dyn crate::inventory_tx::InventoryTxHost> {
+                None
+            }
+
+            fn network_host(&mut self) -> Option<&mut dyn crate::network::NetworkHost> {
+                None
+            }
+
+            fn custom_entity_host(
+                &mut self,
+            ) -> Option<&mut dyn crate::custom_entity::CustomEntityHost> {
+                None
+            }
+
+            fn effect_host(&mut self) -> Option<&mut dyn crate::effect::EffectHost> {
+                None
+            }
+
+            fn hologram_host(&mut self) -> Option<&mut dyn crate::hologram::HologramHost> {
+                None
+            }
+
+            fn advancement_host(&mut self) -> Option<&mut dyn AdvancementHost> {
+                Some(&mut self.advancement)
+            }
+
+            fn loot_host(&mut self) -> Option<&mut dyn crate::loot::LootHost> {
+                None
+            }
+
+            fn enchantment_host(&mut self) -> Option<&mut dyn crate::enchantment::EnchantmentHost> {
+                None
+            }
+
+            fn player_by_entity(&self, _id: EntityId) -> Option<PlayerId> {
+                None
+            }
+
+            fn is_primary_thread(&self) -> bool {
+                true
+            }
+
+            fn tick_phase(&self) -> crate::server::TickPhase {
+                crate::server::TickPhase::Idle
+            }
+
+            fn with_world(&mut self, _id: &WorldId, _f: &mut dyn FnMut(&mut dyn World)) -> bool {
+                false
+            }
+
+            fn world_ids(&self) -> Vec<WorldId> {
+                Vec::new()
+            }
+
+            fn online_players(&self) -> Vec<PlayerRef> {
+                Vec::new()
+            }
+
+            fn with_player(&mut self, _id: PlayerId, _f: &mut dyn FnMut(&mut dyn Player)) -> bool {
+                false
+            }
+
+            fn player_by_name(&self, _name: &str) -> Option<PlayerId> {
+                None
+            }
+
+            fn online_player_ids(&self) -> Vec<PlayerId> {
+                Vec::new()
+            }
+
+            fn offline_player(&self, _id: PlayerId) -> Option<&dyn OfflinePlayer> {
+                None
+            }
+
+            fn offline_player_by_name(&self, _name: &str) -> Option<&dyn OfflinePlayer> {
+                None
+            }
+
+            fn broadcast(&mut self, _msg: &Component) {}
+
+            fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
+                unimplemented!()
+            }
+
+            fn permissions(&self) -> &dyn PermissionProvider {
+                unimplemented!()
+            }
+
+            fn permissions_mut(&mut self) -> &mut dyn PermissionProvider {
+                unimplemented!()
+            }
+
+            fn config(&self) -> &dyn ConfigStore {
+                unimplemented!()
+            }
+
+            fn logger(&self) -> &dyn PluginLogger {
+                unimplemented!()
+            }
+
+            fn data_dir(&self) -> &Path {
+                unimplemented!()
+            }
+
+            fn folia_handle(&self) -> FoliaSchedulerHandle {
+                unimplemented!()
+            }
+
+            fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
+                unimplemented!()
+            }
+
+            fn services(&self) -> &ServiceRegistry {
+                &self.services
+            }
+
+            fn services_mut(&mut self) -> &mut ServiceRegistry {
+                &mut self.services
+            }
+
+            fn scoreboard(&self) -> &Scoreboard {
+                unimplemented!()
+            }
+
+            fn scoreboard_mut(&mut self) -> &mut Scoreboard {
+                unimplemented!()
+            }
+
+            fn ban_list_mut(&mut self) -> &mut crate::admin::BanList {
+                unimplemented!()
+            }
+
+            fn whitelist_mut(&mut self) -> &mut crate::admin::Whitelist {
+                unimplemented!()
+            }
+
+            fn operators_mut(&mut self) -> &mut crate::admin::OperatorList {
+                unimplemented!()
+            }
+
+            fn register_command(
+                &mut self,
+                _owner: CommandOwner<'_>,
+                _spec: CommandSpec,
+                _handler: CommandHandler,
+            ) -> SdkResult<()> {
+                unimplemented!()
+            }
+
+            fn register_command_with_completer(
+                &mut self,
+                _owner: CommandOwner<'_>,
+                _spec: CommandSpec,
+                _handler: CommandHandler,
+                _completer: TabCompleter,
+            ) -> SdkResult<()> {
+                unimplemented!()
+            }
+
+            fn recipes_mut(&mut self) -> &mut RecipeRegistry {
+                unimplemented!()
+            }
+
+            fn event_bus(&self) -> &EventBus {
+                &self.event_bus
+            }
+
+            fn event_bus_mut(&mut self) -> &mut EventBus {
+                &mut self.event_bus
+            }
+
+            fn global_scheduler_mut(&mut self) -> &mut dyn GlobalRegionScheduler {
+                unimplemented!()
+            }
+
+            fn region_scheduler_mut(&mut self) -> &mut dyn RegionScheduler {
+                unimplemented!()
+            }
+
+            fn entity_scheduler_mut(&mut self) -> &mut dyn EntityScheduler {
+                unimplemented!()
+            }
+
+            fn async_scheduler_mut(&mut self) -> &mut dyn AsyncScheduler {
+                unimplemented!()
+            }
+
+            fn dispatch_depth(&self) -> usize {
+                0
+            }
+
+            fn enter_dispatch(&mut self) -> SdkResult<()> {
+                Ok(())
+            }
+
+            fn exit_dispatch(&mut self) {}
+        }
+
+        let mut host = PanicHost {
+            event_bus: EventBus::new(),
+            services: ServiceRegistry::new(),
+            commands: CommandDispatcher::new(),
+            advancement: PanicAdvancement,
+            revoked: None,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            PluginManager::cleanup_plugin(&mut host, "volatile");
+        }));
+        assert!(result.is_ok());
+        assert_eq!(host.revoked.as_deref(), Some("volatile"));
     }
 }

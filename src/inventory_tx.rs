@@ -70,11 +70,9 @@ impl Ord for InventoryRef {
         }
         match (self, other) {
             (Self::Player(left), Self::Player(right)) => left.cmp(right),
-            (Self::Container(left_world, left), Self::Container(right_world, right)) => {
-                left_world.cmp(right_world).then_with(|| {
-                    (left.x, left.y, left.z).cmp(&(right.x, right.y, right.z))
-                })
-            }
+            (Self::Container(left_world, left), Self::Container(right_world, right)) => left_world
+                .cmp(right_world)
+                .then_with(|| (left.x, left.y, left.z).cmp(&(right.x, right.y, right.z))),
             (Self::Entity(left), Self::Entity(right)) => left.cmp(right),
             _ => Ordering::Equal,
         }
@@ -375,9 +373,7 @@ impl InventoryTxEngine {
     }
 
     fn lock(&self) -> MutexGuard<'_, EngineState> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Maps the non-primary half of a double chest to its primary block position.
@@ -510,20 +506,13 @@ impl InventoryTxEngine {
             .copied()
             .filter(|reference| matches!(reference, InventoryRef::Container(id, _) if *id == world))
             .collect();
-        targets.extend(
-            state
-                .locks
-                .iter()
-                .copied()
-                .filter(|reference| matches!(reference, InventoryRef::Container(id, _) if *id == world)),
-        );
+        targets.extend(state.locks.iter().copied().filter(
+            |reference| matches!(reference, InventoryRef::Container(id, _) if *id == world),
+        ));
         let mut aborted = 0;
         for reference in targets {
             state.stale.insert(reference);
-            aborted += state.abort_matching(
-                |tx| tx.locks.contains(&reference),
-                TxStatus::Stale,
-            );
+            aborted += state.abort_matching(|tx| tx.locks.contains(&reference), TxStatus::Stale);
         }
         aborted
     }
@@ -647,6 +636,11 @@ impl InventoryTxEngine {
     }
 
     /// Test hook: panics after the first slot write during `commit`, exercising rollback.
+    #[doc(hidden)]
+    #[deprecated(
+        since = "8.1.1",
+        note = "test-only fault injection; will be removed in 9.0"
+    )]
     pub fn set_panic_on_commit(&mut self, panic: bool) {
         self.lock().panic_on_commit = panic;
     }
@@ -686,7 +680,11 @@ impl EngineTx {
         };
         match tx.status {
             TxStatus::Open => {
-                if tx.locks.iter().any(|reference| state.stale.contains(reference)) {
+                if tx
+                    .locks
+                    .iter()
+                    .any(|reference| state.stale.contains(reference))
+                {
                     Some(TxError::StaleInventory)
                 } else {
                     None
@@ -939,6 +937,7 @@ impl InventoryTxHost for InventoryTxEngine {
 
 #[cfg(test)]
 mod tests {
+    #![allow(deprecated)]
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use std::collections::{BTreeMap, BTreeSet};
@@ -1286,8 +1285,8 @@ mod tests {
     }
 
     fn engine_item(name: &str, amount: u8) -> ItemStack {
-        let material = crate::item::MaterialId::minecraft(name)
-            .unwrap_or(crate::item::MaterialId::IRON_INGOT);
+        let material =
+            crate::item::MaterialId::minecraft(name).unwrap_or(crate::item::MaterialId::IRON_INGOT);
         ItemStack::new(material, amount).unwrap_or_else(|_| {
             ItemStack::new(crate::item::MaterialId::IRON_INGOT, 1)
                 .unwrap_or_else(|_| unreachable!())
@@ -1313,23 +1312,15 @@ mod tests {
         let player = engine_slot(9, 0);
         let entity = InventorySlot::new(InventoryRef::Entity(EntityId::new(3)), 0);
         let mut tx = engine.begin_transaction(&owner).expect("begin");
-        tx.reserve(&[container, entity, player])
-            .expect("reserve");
+        tx.reserve(&[container, entity, player]).expect("reserve");
         let locked = engine.locked_inventories();
-        let mut expected = vec![
-            player.inventory,
-            container.inventory,
-            entity.inventory,
-        ];
+        let mut expected = vec![player.inventory, container.inventory, entity.inventory];
         expected.sort();
         assert_eq!(locked, expected);
         assert_eq!(engine.open_transaction_count(), 1);
 
         let mut conflict = engine.begin_transaction(&owner).expect("begin");
-        assert_eq!(
-            conflict.reserve(&[player]),
-            Err(TxError::TxConflict)
-        );
+        assert_eq!(conflict.reserve(&[player]), Err(TxError::TxConflict));
         tx.abort();
         assert!(engine.locked_inventories().is_empty());
         assert_eq!(engine.open_transaction_count(), 0);
@@ -1346,10 +1337,7 @@ mod tests {
         let secondary = BlockPos::new(11, 64, 5);
         engine.register_double_chest(world, primary, secondary);
 
-        let secondary_slot = InventorySlot::new(
-            InventoryRef::Container(world, secondary),
-            0,
-        );
+        let secondary_slot = InventorySlot::new(InventoryRef::Container(world, secondary), 0);
         let player_slot = engine_slot(5, 0);
         engine.set_item(secondary_slot, Some(engine_item("diamond", 3)));
         assert_eq!(
@@ -1357,8 +1345,7 @@ mod tests {
             InventoryRef::Container(world, primary)
         );
         let mut tx = engine.begin_transaction(&owner).expect("begin");
-        tx.reserve(&[secondary_slot, player_slot])
-            .expect("reserve");
+        tx.reserve(&[secondary_slot, player_slot]).expect("reserve");
         assert_eq!(
             engine.locked_inventories(),
             vec![
@@ -1366,13 +1353,9 @@ mod tests {
                 InventoryRef::Container(world, primary),
             ]
         );
-        tx.transfer(secondary_slot, player_slot, 2)
-            .expect("stage");
+        tx.transfer(secondary_slot, player_slot, 2).expect("stage");
         tx.commit().expect("commit");
-        let primary_slot = InventorySlot::new(
-            InventoryRef::Container(world, primary),
-            0,
-        );
+        let primary_slot = InventorySlot::new(InventoryRef::Container(world, primary), 0);
         assert_eq!(
             engine.get_item(&primary_slot).map(|item| item.amount),
             Some(1)
@@ -1398,7 +1381,10 @@ mod tests {
         // Still reserved, no escrow: the source stack has not moved yet.
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(8));
         assert_eq!(engine.get_item(&to), None);
-        assert_eq!(engine.on_player_disconnect(&HostTeardownToken::new(), alice), 1);
+        assert_eq!(
+            engine.on_player_disconnect(&HostTeardownToken::new(), alice),
+            1
+        );
         assert_eq!(tx.commit(), Err(TxError::StaleInventory));
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(8));
         assert_eq!(engine.get_item(&to), None);
@@ -1443,10 +1429,7 @@ mod tests {
         let mut full = engine.begin_transaction(&owner).expect("begin");
         full.reserve(&[from, to]).expect("reserve");
         assert_eq!(full.transfer(from, to, 1), Ok(()));
-        assert_eq!(
-            full.transfer(from, to, 1),
-            Err(TxError::CapacityExceeded)
-        );
+        assert_eq!(full.transfer(from, to, 1), Err(TxError::CapacityExceeded));
         full.abort();
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(6));
         assert_eq!(engine.get_item(&to).map(|item| item.amount), Some(63));
@@ -1528,10 +1511,7 @@ mod tests {
         let mut engine = InventoryTxEngine::new();
         let owner = engine_owner("shop");
         let world = WorldUuid::new(4);
-        let chest = InventorySlot::new(
-            InventoryRef::Container(world, BlockPos::new(2, 64, 2)),
-            0,
-        );
+        let chest = InventorySlot::new(InventoryRef::Container(world, BlockPos::new(2, 64, 2)), 0);
         let player = engine_slot(8, 0);
         engine.set_item(chest, Some(engine_item("stone", 12)));
 
@@ -1546,10 +1526,7 @@ mod tests {
         assert!(engine.locked_inventories().is_empty());
 
         let mut rejected = engine.begin_transaction(&owner).expect("begin");
-        assert_eq!(
-            rejected.reserve(&[chest]),
-            Err(TxError::StaleInventory)
-        );
+        assert_eq!(rejected.reserve(&[chest]), Err(TxError::StaleInventory));
         engine.restore(chest.inventory);
         let mut reloaded = engine.begin_transaction(&owner).expect("begin");
         reloaded.reserve(&[chest]).expect("reserve after restore");
@@ -1655,7 +1632,10 @@ mod tests {
         let mut tx = engine.begin_transaction(&old).expect("begin");
         tx.reserve(&[from, to]).expect("reserve");
         tx.transfer(from, to, 2).expect("stage");
-        assert_eq!(engine.abort_plugin_transactions(&HostTeardownToken::new(), "shop"), 1);
+        assert_eq!(
+            engine.abort_plugin_transactions(&HostTeardownToken::new(), "shop"),
+            1
+        );
         assert_eq!(tx.commit(), Err(TxError::OwnerRevoked));
         assert_eq!(engine.get_item(&from).map(|item| item.amount), Some(4));
         assert_eq!(engine.get_item(&to), None);
@@ -1679,7 +1659,8 @@ mod tests {
         let owner = engine_owner("shop");
         let world = WorldUuid::new(99);
         let chest = InventoryRef::Container(world, BlockPos::new(0, 64, 0));
-        let mut inventory = crate::inventory::Inventory::new(crate::inventory::InventoryKind::Chest(1));
+        let mut inventory =
+            crate::inventory::Inventory::new(crate::inventory::InventoryKind::Chest(1));
         let _ = inventory.set(0, Some(engine_item("bread", 3)));
         engine.load_inventory(chest, &inventory);
         assert_eq!(
@@ -1689,7 +1670,8 @@ mod tests {
             Some(3)
         );
         let mut tx = engine.begin_transaction(&owner).expect("begin");
-        tx.reserve(&[InventorySlot::new(chest, 0)]).expect("reserve");
+        tx.reserve(&[InventorySlot::new(chest, 0)])
+            .expect("reserve");
         assert_eq!(engine.on_world_unload(world), 1);
         assert!(engine.is_stale(chest));
         assert_eq!(tx.commit(), Err(TxError::StaleInventory));
