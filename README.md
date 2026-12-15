@@ -9,6 +9,8 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 - **License:** MIT
 - **Default features:** none
 - **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
+- **API stability:** the `8.0` API is frozen; evolution within `8.x` is additive only (no breaking changes until a coordinated major flag day).
+- **Vanilla scope:** vanilla upstream Sunrise ticks one thread per level, so the `FoliaScheduler` is optional and returns `None` there; Folia region/entity scheduling applies only on hosts that provide it.
 
 Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four 4.0 API breaks, the now-required `api_version`, the per-plugin config move, and the 5.0 flag day. Upgrading from 5.x? See [MIGRATING-5.x-TO-6.0.md](MIGRATING-5.x-TO-6.0.md). Upgrading from 6.x? See [MIGRATING-6.x-TO-7.0.md](MIGRATING-6.x-TO-7.0.md) for the 7.0 breaks. Upgrading from 7.x? See [MIGRATING-7.x-TO-8.0.md](MIGRATING-7.x-TO-8.0.md) for the 8.0 breaks.
 
@@ -28,7 +30,7 @@ Release claim for 8.0: "holograms/TextDisplay, typed particles and sounds, and b
 
 **Host owns the runtime.** Plugins only ever receive a `PluginContext`, which is a narrow, owner-bound view over `&mut dyn ServerContext`. Registry mutation, command removal, and cross-plugin cleanup are host-only traits. That makes the security boundary a type-level one, not a convention.
 
-**One seam, many hosts.** `PluginHost: ServerContext + CommandHost + FoliaHost` is the integration point. The in-crate `LiveServerHost` is a complete reference implementation; `sunrise-main` implements the same traits over its live world, players, and schedulers.
+**One seam, many hosts.** `PluginHost: ServerContext + CommandHost + FoliaHost` is the integration point. The in-crate `LiveServerHost` is a complete reference implementation. To run SDK 8.0 plugins on vanilla upstream Sunrise, `sunrise-sdk-bridge` implements the same traits as a `side = "server"` native mod on `sunrise-mod-api`. This is a compile-time registration bridge, not dynamic drop-in loading.
 
 ## Quick start
 
@@ -232,7 +234,7 @@ Command registration is owner-checked across both primary names and aliases:
 
 `with_container_world` is how a plugin reaches containers: `with_world` yields `&mut dyn World`, which cannot be upcast to a capability trait, so the `ContainerWorld` view is handed out on its own. Hosts that cannot reach containers keep the default and report `false`.
 
-`Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in `sunrise-main`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
+`Server` is the host-side superset used by backends. `LiveServerHost` (in `src/live_host.rs`) wires a `MockServer`, `PluginRuntime`, Folia test scheduler, commands, services, lifecycle, and recording feedback into a complete `PluginHost`, and is the template for embedding this crate in a host or bridge such as `sunrise-sdk-bridge`. `MockServer` intentionally does **not** implement `PluginHost`, so mocks cannot be used to bypass the host boundary.
 
 **Logging is a host obligation.** `ServerContext::logger` returns `&dyn PluginLogger`, a trait with a single `log(level, plugin, message)` method, so a host routes plugin output wherever it wants (tracing, a file, the console). `LiveServerHost` answers with the in-memory `RecordingLogger` that `MockServer` owns: that default exists for tests and is not a production log sink, so an embedder that wants durable logs implements `PluginLogger` and returns it from its own `ServerContext`. A host that returns a logger which drops records silently gives plugins no feedback path.
 
@@ -352,17 +354,21 @@ The offline player lookup contract is covered by unit tests in `src/server.rs`: 
 
 There are no `#[ignore]`d tests.
 
-## Integrating with `sunrise-main`
+## Integrating with Sunrise
 
-This repository is the standalone home of the SDK. The intended integration path is:
+This repository is the standalone home of the SDK. Plugins are compiled and registered into the host at build time; there is no runtime loader.
+
+For vanilla upstream Sunrise, `sunrise-sdk-bridge` is a `side = "server"` native mod on `sunrise-mod-api` that implements the host seam. It is the compile-time registration bridge for running SDK 8.0 plugins on vanilla upstream Sunrise — plugins are compiled and registered through the bridge at build time, **not** loaded dynamically as drop-in artifacts.
+
+The intended integration path is:
 
 1. Vendor or depend on this crate at the `v8.0.0` tag.
-2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, logger, and the required capability accessors.
+2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, logger, and the required capability accessors. On vanilla Sunrise, `sunrise-sdk-bridge` provides this implementation.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.
 5. Call `PluginManager::enable_all` at startup and `disable_all` at shutdown, and treat `PluginState::Failed` as quarantined — the manager has already rolled back its registrations.
 
-When the SDK and `sunrise-main` are developed together, changes land here first, are tagged, and then the server bumps its dependency. The `live_host` module is the reference adapter and the first place to look when the server seam changes.
+The SDK and its hosts are developed in lockstep: changes land here first, are tagged, and then hosts and bridges bump their dependency. The `live_host` module is the reference adapter and the first place to look when the host seam changes. Because vanilla Sunrise ticks one thread per level, `FoliaScheduler` is optional there and resolves to `None`; plugins must not assume Folia region or entity scheduling is available.
 
 ## License
 
