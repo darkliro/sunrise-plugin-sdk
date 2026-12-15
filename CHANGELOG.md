@@ -2,6 +2,43 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [8.0.0] - 2026-12-15
+
+Breaking release. Crate version `8.0.0`, `CURRENT_API_VERSION` is `{ major: 8, minor: 0 }`. An 8.0
+host **rejects every 7.x plugin**, so re-pin to `v8.0.0` and re-declare `ApiVersion::new(8, 0)` in
+the same move. Every break has a migration section in
+[MIGRATING-7.x-TO-8.0.md](MIGRATING-7.x-TO-8.0.md).
+
+### Changed (breaking)
+
+- **`ServerContext` gains three required capability accessors.** `custom_entity_host`, `effect_host`,
+  and `hologram_host` have no default bodies, so every host implementation answers explicitly with
+  `Some(host)` or `None`. `LiveServerHost` declares `None` for all three. `capabilities(&mut dyn
+  ServerContext)` derives `custom_entity`, `effect`, and `hologram` from those probes.
+
+### Added
+
+- **Hologram / TextDisplay capability.** `HologramHost`, `HologramOwner`, `HologramEngine`,
+  `HologramPacket`, `TextDisplayHandle`, `TextDisplayTransform`, `TextDisplaySnapshot`, `Billboard`
+  (`BillboardMode` alias), `DEFAULT_TEXT_DISPLAY_LINE_WIDTH`, and `PluginContext::hologram_owner()`.
+  The reference engine supports owned TextDisplays, per-player visibility, dirty-diff coalescing,
+  `PacketBudget` throttling, and plugin/player/chunk teardown.
+- **Typed effect capability.** `EffectHost`, `EffectOwner`, `EffectEngine`, `EffectPacket`,
+  `MAX_EFFECT_PACKETS_PER_SECOND`, `MAX_PENDING_EFFECT_PACKETS`, and `PluginContext::effect_owner()`.
+  Particles and sounds are owner-bound, generation-checked, and throttled per tick window.
+- **Bounded custom-entity capability.** `CustomEntityHost`, `CustomEntityOwner`,
+  `CustomEntityEngine`, `CustomEntityHandle`, `MAX_CUSTOM_ENTITIES_PER_PLUGIN`,
+  `MAX_CUSTOM_ENTITIES_GLOBAL`, `MAX_NBT_ENTITY_BYTES`, and `PluginContext::custom_entity_owner()`.
+  Spawned entities are validated for NBT depth/size and per-plugin/global quota limits.
+- **Prelude exports.** The prelude now exports the three host traits and engines plus their
+  packet/snapshot types, handles, and limits. The three new owned tokens remain module-scoped
+  (`hologram::HologramOwner`, `effect::EffectOwner`, `custom_entity::CustomEntityOwner`) with
+  `pub(crate)` constructors, consistent with the 7.0 owner-token policy.
+- **Public surface smoke test.** `tests/sdk_v8_public_surface_smoke.rs`.
+
+Compatibility corpus coverage and consumer migration counts are tracked in
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and updated separately from this changelog.
+
 ## [7.0.0] - 2026-12-14
 
 Breaking release. Crate version `7.0.0`, `CURRENT_API_VERSION` is `{ major: 7, minor: 0 }`. A 7.0

@@ -4,19 +4,19 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 7.0.0
+- **Version:** 8.0.0
 - **Toolchain:** edition 2024, `rust-version = "1.88"` (MSRV)
 - **License:** MIT
 - **Default features:** none
 - **Optional feature:** `serde` (derives `Serialize`/`Deserialize` on wire-adjacent types)
 
-Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four 4.0 API breaks, the now-required `api_version`, the per-plugin config move, and the 5.0 flag day. Upgrading from 5.x? See [MIGRATING-5.x-TO-6.0.md](MIGRATING-5.x-TO-6.0.md). Upgrading from 6.x? See [MIGRATING-6.x-TO-7.0.md](MIGRATING-6.x-TO-7.0.md) for the 7.0 breaks.
+Upgrading a plugin written against 3.x or 4.x? Work through [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md): the four 4.0 API breaks, the now-required `api_version`, the per-plugin config move, and the 5.0 flag day. Upgrading from 5.x? See [MIGRATING-5.x-TO-6.0.md](MIGRATING-5.x-TO-6.0.md). Upgrading from 6.x? See [MIGRATING-6.x-TO-7.0.md](MIGRATING-6.x-TO-7.0.md) for the 7.0 breaks. Upgrading from 7.x? See [MIGRATING-7.x-TO-8.0.md](MIGRATING-7.x-TO-8.0.md) for the 8.0 breaks.
 
-**7.0 is a coordinated flag day.** A 7.0 host rejects every 6.x plugin, so upgrading the SDK is not a rolling change: every plugin, including third-party plugins, must re-pin to `v7.0.0` and re-declare `ApiVersion::new(7, 0)` in the same move.
+**8.0 is a coordinated flag day.** An 8.0 host rejects every 7.x plugin, so upgrading the SDK is not a rolling change: every plugin, including third-party plugins, must re-pin to `v8.0.0` and re-declare `ApiVersion::new(8, 0)` in the same move.
 
-Release claim for 7.0: "every capability seam is real in 7.0: world lifecycle and chunk tickets, display, inventory transactions, and network channels are owner-bound and generation-checked, and owned tokens stay valid across lifecycle hooks until the plugin is disabled or reloaded."
+Release claim for 8.0: "holograms/TextDisplay, typed particles and sounds, and bounded NBT custom entities join the owner-bound capability surface, generation-checked like every capability before them."
 
-**7.0.0 Release Gate & Scope.** Corpus coverage progressed `71.00% → 74.85%` (`64,422/86,066` call sites), `16/16` consumers migrated, and `M11-live Stage A` passed `5/5`. `Stage B` real-host bot soak has not been run yet; holograms/TextDisplay and the new particle/sound APIs are deferred to `7.1`.
+**8.0.0 Release Gate & Scope.** Corpus coverage and consumer migration measurements live in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and are updated separately from this README.
 
 ## Design philosophy
 
@@ -36,12 +36,12 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v7.0.0" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.0.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v7.0.0", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.0.0", features = ["serde"] }
 ```
 
-Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and a 7.0 host accepts only the `7.x` major (minor no newer than its own): it **rejects every 6.x plugin**, so the ecosystem re-declares `ApiVersion::new(7, 0)` together.
+Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and an 8.0 host accepts only the `8.x` major (minor no newer than its own): it **rejects every 7.x plugin**, so the ecosystem re-declares `ApiVersion::new(8, 0)` together.
 
 ```rust
 use std::sync::Arc;
@@ -55,7 +55,7 @@ struct WelcomePlugin {
 impl WelcomePlugin {
     fn new() -> Self {
         let mut meta = PluginMeta::new("welcome", "1.0.0")
-            .with_api_version(ApiVersion::new(7, 0));
+            .with_api_version(ApiVersion::new(8, 0));
         meta.authors.push("you".to_owned());
         Self { meta }
     }
@@ -127,12 +127,12 @@ fn main() -> SdkResult<()> {
 Sunrise plugins are compiled into the host. A plugin is a Rust crate the server depends on; the host's build produces one server binary that contains the plugin, and the host registers each compiled plugin type with `PluginManager` before `enable_all` (the Sunrise host does this from its built-in plugin list at boot). There is no dynamic library to drop into a plugin folder and no runtime plugin loader:
 
 - **No drop-in install.** A plugin that is not compiled into the host binary and registered there is never loaded. Copying a `.so`, `.dll`, `.dylib`, or a config file next to the server does nothing.
-- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v7.0.0` tag is a build-time dependency, not an artifact a server loads at runtime.
+- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v8.0.0` tag is a build-time dependency, not an artifact a server loads at runtime.
 - **Data and config outlive the binary.** `plugins/<name>/` (data directory) and the per-plugin config store under it survive a rebuild, so a plugin upgrade keeps its state.
 
 ## Scaffold a new plugin
 
-`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(7, 0)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
+`templates/new-sunrise-plugin` is a complete plugin, not a stub: it declares `ApiVersion::new(8, 0)`, reads a greeting from its config store, writes and removes a data-directory marker, registers one command with a required argument, and subscribes to `PlayerJoinEvent`. Render it instead of copying it by hand:
 
 ```sh
 ./tools/scaffold.sh my-plugin              # creates ./my-plugin
@@ -170,11 +170,11 @@ Because `PluginContext::new` is `pub(crate)`, a plugin cannot construct a contex
 
 ## Architecture & Security contract
 
-The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, capability object, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v7.0) without weakening those guarantees.
+The owner-bound model introduced with the v3.3 security release is still the base contract: every registry entry, scheduler task, capability object, and cleanup path is tied to the plugin that created it, and hostile plugins are contained rather than trusted. Later releases add API surface (v3.4 through v8.0) without weakening those guarantees.
 
 ### Unforgeable owner tokens
 
-`EventOwner`, `ServiceOwner`, `CommandOwner`, `SchedulerOwner`, `FoliaOwner`, `BatchOwner`, `ChunkTicketOwner`, `DisplayOwner`, `InventoryTxOwner`, and `NetworkOwner` are tokens with `pub(crate)` constructors and no prelude export. Only `PluginContext` mints them, always with the context's own plugin name and generation. Capability methods take `&Owner`, so:
+`EventOwner`, `ServiceOwner`, `CommandOwner`, `SchedulerOwner`, `FoliaOwner`, `BatchOwner`, `ChunkTicketOwner`, `DisplayOwner`, `HologramOwner`, `EffectOwner`, `CustomEntityOwner`, `InventoryTxOwner`, and `NetworkOwner` are tokens with `pub(crate)` constructors and no prelude export. Only `PluginContext` mints them, always with the context's own plugin name and generation. Capability methods take `&Owner`, so:
 
 - A plugin cannot subscribe, register, schedule, or reach a capability under another plugin's identity. Scheduler `schedule_without_server`, `cancel`, and `cancel_plugin` take a `SchedulerOwner`, so a plugin cannot cancel the tasks of another plugin by id or name, nor book tasks under a name it does not own.
 - A plugin cannot remove, replace, or unregister another plugin's entries from the plugin surface; `EventBus::unsubscribe_plugin`, `ServiceRegistry::unregister_plugin`, `CommandDispatcher::unregister_plugin`, and `FoliaHost::cancel_plugin` are host-only.
@@ -253,6 +253,26 @@ Command registration is owner-checked across both primary names and aliases:
 
 The host still mutates through `&mut` — the tick thread is the single writer — so `Sync` lets other threads share a `&LiveServerHost` (read host state, or clone the interior-mutability handles it exposes), not run the tick loop concurrently. Plugins that captured `Rc`, `RefCell` or `Cell` need `Arc`/`Mutex` instead; see [MIGRATING-3.x-TO-4.0.md](MIGRATING-3.x-TO-4.0.md).
 
+## 8.0 capabilities
+
+- **Holograms / TextDisplay.** `ServerContext::hologram_host()` returns the owner-bound `HologramHost`;
+  `PluginContext::hologram_owner()` mints `HologramOwner`. `HologramHost` and the reference
+  `HologramEngine` spawn, update, and remove TextDisplay holograms with transform, billboard,
+  background, line-width, per-player visibility, `PacketBudget` throttling, and plugin/player/chunk
+  cleanup.
+- **Typed effects.** `ServerContext::effect_host()` exposes `EffectHost`; `PluginContext::effect_owner()`
+  mints `EffectOwner`. `EffectHost` and `EffectEngine` emit budgeted particles and sounds per plugin
+  and player, with tick-window throttling and plugin cleanup. `EffectPacket` is the host-facing output.
+- **Custom entities.** `ServerContext::custom_entity_host()` exposes `CustomEntityHost`;
+  `PluginContext::custom_entity_owner()` mints `CustomEntityOwner`. `CustomEntityHost` and
+  `CustomEntityEngine` spawn, update, count, and remove NBT-backed custom entities within per-plugin
+  and global quotas and `MAX_NBT_ENTITY_BYTES`, with `CustomEntityHandle` and plugin cleanup.
+- **Capabilities and surface.** The three accessors are required on `ServerContext`, so hosts answer
+  explicitly; `capabilities(&mut dyn ServerContext)` reports `hologram`, `effect`, and
+  `custom_entity` when present. The prelude exports the host traits, engines, packet/snapshot types,
+  and limits; the `HologramOwner`, `EffectOwner`, and `CustomEntityOwner` tokens stay module-scoped
+  with `pub(crate)` constructors, minted only by `PluginContext`.
+
 ## 7.0 capabilities
 
 - **Chunk world lifecycle, tickets, and pre-generation.** `ServerContext::chunk_world_host()`
@@ -318,6 +338,7 @@ The suite covers unit tests in every module plus integration tests in `tests/`:
 - `sdk_v38_foreign_host_e2e.rs` — the public host traits implemented from scratch, outside `LiveServerHost` and `MockServer`.
 - `sdk_v6_public_surface_smoke.rs` — prelude and public-surface checks for the 6.0/7.0 contracts.
 - `sdk_v7_public_surface_smoke.rs` — every new 7.0 public symbol: chunk world, display, inventory transactions, network, owned tokens, typed config, events, and `WorldUuid`.
+- `sdk_v8_public_surface_smoke.rs` — the 8.0 public surface: hologram, effect, and custom-entity hosts, engines, owners, accessors, and capability probes.
 - `paper_v2_e2e.rs` — Paper-parity behavior for the v2 surface.
 
 Two opt-in suites sit outside the root package so they never enter the published dependency graph:
@@ -335,7 +356,7 @@ There are no `#[ignore]`d tests.
 
 This repository is the standalone home of the SDK. The intended integration path is:
 
-1. Vendor or depend on this crate at the `v7.0.0` tag.
+1. Vendor or depend on this crate at the `v8.0.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, logger, and the required capability accessors.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.

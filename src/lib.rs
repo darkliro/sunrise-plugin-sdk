@@ -128,7 +128,8 @@ pub mod prelude {
         ScopedConfigStore, load_or_default_raw,
     };
     pub use crate::custom_entity::{
-        CustomEntityHandle, CustomEntityHost, MAX_CUSTOM_ENTITIES_PER_PLUGIN, MAX_NBT_ENTITY_BYTES,
+        CustomEntityEngine, CustomEntityHandle, CustomEntityHost, MAX_CUSTOM_ENTITIES_GLOBAL,
+        MAX_CUSTOM_ENTITIES_PER_PLUGIN, MAX_NBT_ENTITY_BYTES,
     };
     pub use crate::data_components::{DataComponentMap, ItemRarity};
     pub use crate::display::{
@@ -139,7 +140,10 @@ pub mod prelude {
         Entity, EntityId, EntityRef, EntityUuid, Equipment, EquipmentHolder, EquipmentSlot,
         EquipmentSlotGroup, LivingEntity, MountEquipmentHolder, MountSlot, SpawnReason,
     };
-    pub use crate::effect::EffectHost;
+    pub use crate::effect::{
+        EffectEngine, EffectHost, EffectPacket, MAX_EFFECT_PACKETS_PER_SECOND,
+        MAX_PENDING_EFFECT_PACKETS,
+    };
     pub use crate::entity_ext::Projectile;
     pub use crate::environment::{
         Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
@@ -163,7 +167,10 @@ pub mod prelude {
         RecordingMessageDelivery, Sound, SoundCategory, Title,
     };
     pub use crate::geometry::{Aabb, AabbHit};
-    pub use crate::hologram::{HologramHost, TextDisplayHandle};
+    pub use crate::hologram::{
+        Billboard, BillboardMode, DEFAULT_TEXT_DISPLAY_LINE_WIDTH, HologramEngine, HologramHost,
+        HologramPacket, TextDisplayHandle, TextDisplaySnapshot, TextDisplayTransform,
+    };
     pub use crate::level::{LevelContext, LevelServerContext, LevelTask, dispatch_level_event};
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{
