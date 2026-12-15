@@ -2,6 +2,16 @@
 
 All notable changes to `sunrise-plugin-sdk` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate adheres to [Semantic Versioning](https://semver.org/).
 
+## [8.1.0] - 2026-12-15
+
+### Added (100% Additive — Zero Breaking Changes for 8.0 Hosts & Plugins)
+- Optional default-`None` capability accessors on `ServerContext`: `advancement_host()`, `loot_host()`, and `enchantment_host()`.
+- `AdvancementHost` & `AdvancementEngine` (`src/advancement.rs`): custom advancement registration, per-player criteria grant/revoke, progress queries, quotas, and `HostTeardownToken` cleanup.
+- `LootHost` & `LootEngine` (`src/loot.rs`): custom weighted loot tables, deterministic SplitMix64 seeded rolls, quotas, and `HostTeardownToken` cleanup.
+- `EnchantmentHost` & `EnchantmentEngine` (`src/enchantment.rs`): custom enchantment specs, level bounds, item applicability, quotas, and `HostTeardownToken` cleanup.
+- Generation-tagged module-scoped owner tokens (`AdvancementOwner`, `LootOwner`, `EnchantmentOwner`) minted via `PluginContext`.
+- `CURRENT_API_VERSION` remains `ApiVersion::new(8, 0)` so all 8.0 plugins and hosts stay binary/source compatible.
+
 ## [8.0.0] - 2026-12-15
 
 Breaking release. Crate version `8.0.0`, `CURRENT_API_VERSION` is `{ major: 8, minor: 0 }`. An 8.0
