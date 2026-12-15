@@ -348,13 +348,13 @@ mod tests {
     #[test]
     fn api_version_compatibility_matrix() {
         let host = CURRENT_API_VERSION;
-        assert_eq!(host, ApiVersion::new(7, 0));
-        assert!(ApiVersion::new(7, 0).is_compatible_with(host));
+        assert_eq!(host, ApiVersion::new(8, 0));
+        assert!(ApiVersion::new(8, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(6, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(6, 1).is_compatible_with(host));
         assert!(!ApiVersion::new(5, 0).is_compatible_with(host));
         assert!(!ApiVersion::new(4, 0).is_compatible_with(host));
-        assert!(!ApiVersion::new(7, 1).is_compatible_with(host));
+        assert!(!ApiVersion::new(8, 1).is_compatible_with(host));
         assert!(!ApiVersion::new(3, 8).is_compatible_with(host));
         assert!(!ApiVersion::new(2, 4).is_compatible_with(host));
     }

@@ -898,7 +898,7 @@ mod tests {
                     authors: Vec::new(),
                     soft_depends: soft_depends.iter().map(|s| (*s).to_string()).collect(),
                     threading: ThreadingMode::Serialized,
-                    api_version: Some(ApiVersion::new(7, 0)),
+                    api_version: Some(ApiVersion::new(8, 0)),
                 },
                 depends: depends.iter().map(|s| (*s).to_string()).collect(),
                 log,
@@ -1164,7 +1164,7 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(EnvPlugin {
-            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("env", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
         }))?;
 
         let mut host = LiveServerHost::new();
@@ -1219,12 +1219,12 @@ mod tests {
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(ConfigPlugin {
-            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("alpha", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             contents: "who = \"alpha\"\n",
             seen: Arc::clone(&alpha_seen),
         }))?;
         manager.register(Box::new(ConfigPlugin {
-            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("beta", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             contents: "who = \"beta\"\n",
             seen: Arc::clone(&beta_seen),
         }))?;
@@ -1300,7 +1300,7 @@ mod tests {
             Arc::new(Mutex::new((None, None)));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SharedPlugin {
-            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("shared", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             observed: Arc::clone(&observed),
         }))?;
 
@@ -1357,7 +1357,7 @@ mod tests {
         let greeting = Arc::new(Mutex::new(None));
         let mut manager = PluginManager::new();
         manager.register(Box::new(HelperPlugin {
-            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("helper", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             greeting: Arc::clone(&greeting),
         }))?;
 
@@ -1395,7 +1395,7 @@ mod tests {
         assert_eq!(
             manager.state("legacy"),
             Some(&PluginState::Failed(
-                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(7, 0)) to its PluginMeta"
+                "plugin error: 'legacy' does not declare an api_version; add .with_api_version(ApiVersion::new(8, 0)) to its PluginMeta"
                     .to_owned()
             ))
         );
@@ -1411,14 +1411,14 @@ mod tests {
         assert!(matches!(
             manager.enable_plugin("legacy", &mut host),
             Err(SdkError::PluginError(message))
-                if message.contains("with_api_version(ApiVersion::new(7, 0))")
+                if message.contains("with_api_version(ApiVersion::new(8, 0))")
         ));
         Ok(())
     }
 
     #[test]
-    fn host_rejects_6x_plugins_and_accepts_7_0() -> SdkResult<()> {
-        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(7, 0));
+    fn host_rejects_6x_plugins_and_accepts_8_0() -> SdkResult<()> {
+        assert_eq!(CURRENT_API_VERSION, ApiVersion::new(8, 0));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
@@ -1427,7 +1427,7 @@ mod tests {
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("current", &[], &[], Arc::new(Mutex::new(Vec::new())))
-                .requiring_api(ApiVersion::new(7, 0)),
+                .requiring_api(ApiVersion::new(8, 0)),
         ))?;
 
         let mut host = LiveServerHost::new();
@@ -1435,11 +1435,11 @@ mod tests {
         assert_eq!(manager.state("current"), Some(&PluginState::Enabled));
         let Some(PluginState::Failed(reason)) = manager.state("legacy") else {
             return Err(SdkError::PluginError(
-                "a 6.0 plugin must be refused on a 7.0 host".to_owned(),
+                "a 6.0 plugin must be refused on an 8.0 host".to_owned(),
             ));
         };
         assert!(reason.contains("requires API 6.0"));
-        assert!(reason.contains("host provides 7.0"));
+        assert!(reason.contains("host provides 8.0"));
         Ok(())
     }
 
@@ -1475,11 +1475,11 @@ mod tests {
         let sibling_hits = Arc::new(AtomicU32::new(0));
         let mut manager = PluginManager::new();
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("retired", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             hits: Arc::clone(&retired_hits),
         }))?;
         manager.register(Box::new(SubmitPlugin {
-            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("sibling", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             hits: Arc::clone(&sibling_hits),
         }))?;
 
@@ -1524,7 +1524,7 @@ mod tests {
         let mut manager = PluginManager::new();
         manager.register(Box::new(CapturePlugin {
             meta: PluginMeta::new("captured", "1.0.0")
-                .with_api_version(ApiVersion::new(7, 0)),
+                .with_api_version(ApiVersion::new(8, 0)),
             latest: Arc::clone(&latest),
         }))?;
 
@@ -1623,7 +1623,7 @@ mod tests {
     impl HookPlugin {
         fn new(name: &str, depends: &[&str]) -> Self {
             Self {
-                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+                meta: PluginMeta::new(name, "1.0.0").with_api_version(ApiVersion::new(8, 0)),
                 depends: depends.iter().map(|dep| (*dep).to_owned()).collect(),
                 fail_enable: false,
                 panic_disable: false,
@@ -1803,7 +1803,7 @@ mod tests {
         ))?;
         manager.register(Box::new(
             RecordingPlugin::new("compat", &[], &[], Arc::clone(&log))
-                .requiring_api(ApiVersion::new(7, 0)),
+                .requiring_api(ApiVersion::new(8, 0)),
         ))?;
 
         let mut host = LiveServerHost::new();
@@ -1811,15 +1811,15 @@ mod tests {
         assert_eq!(enabled, vec!["compat"]);
         let Some(PluginState::Failed(reason)) = manager.state("future") else {
             return Err(SdkError::PluginError(
-                "a 4.1 plugin must be refused on a 7.0 host".to_owned(),
+                "a 4.1 plugin must be refused on an 8.0 host".to_owned(),
             ));
         };
         assert!(reason.contains("requires API 4.1"));
-        assert!(reason.contains("host provides 7.0"));
+        assert!(reason.contains("host provides 8.0"));
 
         let mut manager = PluginManager::new();
         manager.register(Box::new(
-            HookPlugin::new("future", &[]).requiring(ApiVersion::new(7, 1)),
+            HookPlugin::new("future", &[]).requiring(ApiVersion::new(8, 1)),
         ))?;
         let mut host = LiveServerHost::new();
         assert!(matches!(
@@ -1882,7 +1882,7 @@ mod tests {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
             meta: PluginMeta::new("hot", "1.0.0")
-                .with_api_version(ApiVersion::new(7, 0))
+                .with_api_version(ApiVersion::new(8, 0))
                 .with_threading(ThreadingMode::Concurrent),
             log: Arc::clone(&log),
             panic_restore: false,
@@ -1905,7 +1905,7 @@ mod tests {
     fn reload_plugin_contains_a_panicking_restore() -> SdkResult<()> {
         let mut manager = PluginManager::new();
         manager.register(Box::new(StatefulPlugin {
-            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("volatile", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             log: Arc::new(Mutex::new(Vec::new())),
             panic_restore: true,
         }))?;
@@ -1944,7 +1944,7 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut manager = PluginManager::new();
         manager.register(Box::new(EmitterPlugin {
-            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(7, 0)),
+            meta: PluginMeta::new("emitter", "1.0.0").with_api_version(ApiVersion::new(8, 0)),
             received: Arc::clone(&received),
         }))?;
 

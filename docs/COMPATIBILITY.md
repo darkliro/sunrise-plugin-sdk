@@ -74,7 +74,7 @@ never used as a denominator and never cross-checked against `refs`.
 
 ### Artefacts this report was generated from
 
-Measured against SDK `b2c600b`. Mapping verdicts were derived from that tagged tree; later work that adds new APIs is not part of these numbers, and the taxonomy digest below pins what was read.
+Measured against SDK `48e1b34`. Mapping verdicts were derived from that tagged tree; later work that adds new APIs is not part of these numbers, and the taxonomy digest below pins what was read.
 
 | Artefact | SHA-256 |
 |---|---|
@@ -1936,4 +1936,4 @@ This lane re-ran the static corpus study and replayed the four frozen probes aga
   `ServerContext` method with no default body, so omitting one breaks the host at compile time;
   taxonomy symbols and `--sdk` verification are run by this lane.
 - **(d) No plugin regresses by more than one point vs 6.0.0:** PASSED - 29 plugins
-  compared with the 6.0.0 baseline report; worst delta +0.00 points (`libertybans`: 62.50% -> 62.50%), best delta +19.91 points (`deluxemenus`).
+  compared with the 6.0.0 baseline report; worst delta -0.00 points (`viaversion`: 91.01% -> 91.01%), best delta +0.00 points (`coreprotect`).

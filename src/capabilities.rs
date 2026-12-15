@@ -1463,7 +1463,7 @@ mod wave0_contracts {
         let mut manager = PluginManager::new();
         manager.register(Box::new(TokenPlugin {
             meta: crate::plugin::PluginMeta::new("alpha", "1.0.0")
-                .with_api_version(ApiVersion::new(7, 0))
+                .with_api_version(ApiVersion::new(8, 0))
                 .with_threading(ThreadingMode::Serialized),
             tokens: std::sync::Arc::clone(&tokens),
             disables: std::sync::Arc::clone(&disables),
@@ -1517,7 +1517,7 @@ mod wave0_contracts {
         let mut manager = PluginManager::new();
         manager.register(Box::new(TokenPlugin {
             meta: crate::plugin::PluginMeta::new("alpha", "1.0.0")
-                .with_api_version(ApiVersion::new(7, 0)),
+                .with_api_version(ApiVersion::new(8, 0)),
             tokens: std::sync::Arc::clone(&tokens),
             disables: std::sync::Arc::clone(&disables),
         }))?;

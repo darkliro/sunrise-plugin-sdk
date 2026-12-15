@@ -17,12 +17,12 @@ use sunrise_plugin_sdk::scheduler::SchedulerOwner;
 
 #[test]
 fn prelude_exposes_the_v7_public_surface() -> SdkResult<()> {
-    assert_eq!(CURRENT_API_VERSION, ApiVersion::new(7, 0));
+    assert_eq!(CURRENT_API_VERSION, ApiVersion::new(8, 0));
     assert_eq!(
         PluginMeta::new("smoke", "1.0.0")
-            .with_api_version(ApiVersion::new(7, 0))
+            .with_api_version(ApiVersion::new(8, 0))
             .api_version,
-        Some(ApiVersion::new(7, 0))
+        Some(ApiVersion::new(8, 0))
     );
     assert_eq!(DEFAULT_MAX_TICKETS_PER_PLUGIN, 256);
     assert_eq!(DEFAULT_GLOBAL_TICKET_CAP, 4096);

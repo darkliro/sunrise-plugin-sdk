@@ -20,12 +20,12 @@ use sunrise_plugin_sdk::server::DynScheduler;
 
 #[test]
 fn prelude_exposes_legacy_and_6_0_surface() -> SdkResult<()> {
-    assert_eq!(CURRENT_API_VERSION, ApiVersion::new(7, 0));
+    assert_eq!(CURRENT_API_VERSION, ApiVersion::new(8, 0));
     assert_eq!(
         PluginMeta::new("smoke", "1.0.0")
-            .with_api_version(ApiVersion::new(7, 0))
+            .with_api_version(ApiVersion::new(8, 0))
             .api_version,
-        Some(ApiVersion::new(7, 0))
+        Some(ApiVersion::new(8, 0))
     );
 
     let mut sink = VecMessageSink::new();

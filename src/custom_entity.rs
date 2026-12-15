@@ -326,7 +326,7 @@ mod tests {
     use crate::nbt::NbtValue;
 
     fn world() -> WorldId {
-        WorldId::new("world").expect("valid world id")
+        WorldId::new("world").unwrap_or_else(|_| unreachable!("world is a valid id"))
     }
 
     fn location() -> Location {
