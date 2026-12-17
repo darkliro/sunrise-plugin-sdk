@@ -190,7 +190,7 @@ impl FoliaSchedulerHandle {
 
     /// Handle whose submissions are attributed to `plugin` and `generation` for revocation on
     /// disable.
-    pub(crate) fn owned_by(&self, plugin: &str, generation: u64) -> Self {
+    pub fn owned_by(&self, plugin: &str, generation: u64) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             owner: Some(plugin.to_owned()),
@@ -245,7 +245,7 @@ impl FoliaSchedulerHandle {
     }
 
     /// Drops queued submissions owned by `plugin`, returning how many were withdrawn.
-    pub(crate) fn cancel_plugin(&self, plugin: &str) -> usize {
+    pub fn cancel_plugin(&self, plugin: &str) -> usize {
         let mut queue = lock_queue(&self.inner.queue);
         let before = queue.len();
         queue.retain(|task| task.owner.as_deref() != Some(plugin));
@@ -260,7 +260,7 @@ impl FoliaSchedulerHandle {
         self.pending_len() == 0
     }
 
-    pub(crate) fn drain(&self) -> Vec<PendingFoliaTask> {
+    pub fn drain(&self) -> Vec<PendingFoliaTask> {
         lock_queue(&self.inner.queue).drain(..).collect()
     }
 
