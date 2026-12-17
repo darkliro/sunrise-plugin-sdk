@@ -37,11 +37,7 @@ fn prelude_exposes_the_v8_public_surface() -> SdkResult<()> {
     let mut hologram = HologramEngine::new();
     let mut effect = EffectEngine::new();
     let mut custom_entity = CustomEntityEngine::new();
-    fn object_safe(
-        _: &mut dyn HologramHost,
-        _: &mut dyn EffectHost,
-        _: &mut dyn CustomEntityHost,
-    ) {
+    fn object_safe(_: &mut dyn HologramHost, _: &mut dyn EffectHost, _: &mut dyn CustomEntityHost) {
     }
     object_safe(&mut hologram, &mut effect, &mut custom_entity);
     assert_eq!(hologram.budget().bytes_per_second, 65_536);
@@ -151,13 +147,8 @@ fn hologram_effect_and_custom_entity_engines_run_the_v8_seams() -> SdkResult<()>
 
     let mut entities = CustomEntityEngine::new();
     let nbt = NbtCompound::new();
-    let entity = CustomEntityHost::spawn_nbt_entity(
-        &mut entities,
-        &entity_owner,
-        &world,
-        &location,
-        &nbt,
-    )?;
+    let entity =
+        CustomEntityHost::spawn_nbt_entity(&mut entities, &entity_owner, &world, &location, &nbt)?;
     assert_eq!(
         CustomEntityHost::custom_entity_count(&entities, &entity_owner),
         1

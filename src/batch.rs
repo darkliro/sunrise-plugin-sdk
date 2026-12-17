@@ -37,8 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use crate::capabilities::{
-    BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport,
-    HostTeardownToken,
+    BatchHandle, BatchHost, BatchOptions, BatchOwner, BatchRegion, BatchReport, HostTeardownToken,
 };
 use crate::error::{SdkError, SdkResult};
 use crate::event::{BatchDiff, BatchEvent, dispatch_batch};
@@ -592,8 +591,7 @@ fn validate_region(region: &BatchRegion) -> SdkResult<()> {
         let span = i64::from(high) - i64::from(low) + 1;
         if span <= 0 || span >= MAX_REGION_AXIS_SPAN {
             return Err(SdkError::InvalidArgument(format!(
-                "batch region axis {} spans {span} blocks; the limit is below {MAX_REGION_AXIS_SPAN}",
-                index
+                "batch region axis {index} spans {span} blocks; the limit is below {MAX_REGION_AXIS_SPAN}"
             )));
         }
         spans[index] = span;
@@ -2025,11 +2023,22 @@ mod tests {
                 BatchOptions::default(),
             )
             .expect("opens");
-        assert_eq!(host.revoke_plugin_batches(&HostTeardownToken::new(), "worldedit"), 2);
+        assert_eq!(
+            host.revoke_plugin_batches(&HostTeardownToken::new(), "worldedit"),
+            2
+        );
         let mut old_batch = old_batch;
         let mut new_batch = new_batch;
-        assert!(old_batch.set_block(BlockPos::new(0, 64, 0), stone()).is_err());
-        assert!(new_batch.set_block(BlockPos::new(10, 64, 0), stone()).is_err());
+        assert!(
+            old_batch
+                .set_block(BlockPos::new(0, 64, 0), stone())
+                .is_err()
+        );
+        assert!(
+            new_batch
+                .set_block(BlockPos::new(10, 64, 0), stone())
+                .is_err()
+        );
         assert!(matches!(
             host.flush_batch(&old, old_batch),
             Err(SdkError::PluginError(_))
@@ -2038,7 +2047,10 @@ mod tests {
             host.flush_batch(&new, new_batch),
             Err(SdkError::PluginError(_))
         ));
-        assert_eq!(host.revoke_plugin_batches(&HostTeardownToken::new(), "worldedit"), 0);
+        assert_eq!(
+            host.revoke_plugin_batches(&HostTeardownToken::new(), "worldedit"),
+            0
+        );
         Ok(())
     }
 

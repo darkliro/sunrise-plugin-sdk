@@ -346,8 +346,14 @@ mod tests {
         engine.register_channel(&owner, "alpha:one")?;
         engine.register_channel(&owner, "alpha:two")?;
         engine.register_channel(&other, "beta:one")?;
-        assert_eq!(engine.unregister_plugin_channels(&HostTeardownToken::new(), "alpha"), 2);
-        assert_eq!(engine.unregister_plugin_channels(&HostTeardownToken::new(), "alpha"), 0);
+        assert_eq!(
+            engine.unregister_plugin_channels(&HostTeardownToken::new(), "alpha"),
+            2
+        );
+        assert_eq!(
+            engine.unregister_plugin_channels(&HostTeardownToken::new(), "alpha"),
+            0
+        );
         assert!(!engine.is_channel_registered("alpha:one"));
         assert!(!engine.is_channel_registered("alpha:two"));
         assert!(engine.is_channel_registered("beta:one"));

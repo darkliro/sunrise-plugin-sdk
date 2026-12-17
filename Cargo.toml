@@ -9,8 +9,14 @@ repository = "https://github.com/darkliro/sunrise-plugin-sdk"
 readme = "README.md"
 keywords = ["minecraft", "sunrise", "plugin", "sdk", "folia"]
 categories = ["game-development", "api-bindings"]
+documentation = "https://docs.rs/sunrise-plugin-sdk"
+homepage = "https://github.com/darkliro/sunrise-plugin-sdk"
 # Opt-in loom/stress package; keeps `loom` out of the root dependency graph.
 exclude = ["tests/loom"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []

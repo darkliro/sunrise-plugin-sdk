@@ -1343,8 +1343,7 @@ pub fn dispatch_batch(
     let guard = DispatchGuard(ctx);
     let ctx: &mut dyn ServerContext = &mut *guard.0;
 
-    if per_block_veto
-        && let Some(interests) = ctx.event_bus().block_change_snapshot(event.region())
+    if per_block_veto && let Some(interests) = ctx.event_bus().block_change_snapshot(event.region())
     {
         if event.len() > MAX_VETO_EVENTS {
             return Err(SdkError::PluginError(format!(
@@ -1363,8 +1362,7 @@ pub fn dispatch_batch(
                 if !entry.interest.contains(pos) {
                     continue;
                 }
-                let outcome =
-                    catch_unwind(AssertUnwindSafe(|| (entry.handler)(&mut change, ctx)));
+                let outcome = catch_unwind(AssertUnwindSafe(|| (entry.handler)(&mut change, ctx)));
                 if let Err(payload) = outcome {
                     change.set_cancelled(true);
                     ctx.event_bus().report_fault::<BlockChangeEvent>(
@@ -1428,7 +1426,11 @@ pub fn dispatch_batch(
                             let payload = format!(
                                 "Monitor listener '{}' {} a batch; the veto was discarded",
                                 handler.plugin,
-                                if cancelled != before.0 { "cancelled" } else { "vetoed" }
+                                if cancelled != before.0 {
+                                    "cancelled"
+                                } else {
+                                    "vetoed"
+                                }
                             );
                             ctx.event_bus().report_fault::<BatchEvent>(
                                 Some(ctx.logger()),

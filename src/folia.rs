@@ -992,8 +992,7 @@ impl TestFoliaScheduler {
                 TickTaskCallback::Repeating(mut cb) => {
                     let mut handle = FoliaTaskHandle::new(id);
                     let started = Instant::now();
-                    let panicked =
-                        catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut handle))).is_err();
+                    let panicked = catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut handle))).is_err();
                     self.budget.record_run(&task.plugin, started.elapsed());
                     if panicked {
                         self.clear_task(id);

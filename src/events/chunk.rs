@@ -83,9 +83,13 @@ mod tests {
         let world = WorldId::new("overworld")?;
         let chunk = ChunkPos::new(2, -3);
         let mut host = LiveServerHost::new();
-        host.subscribe("chunky", EventPriority::Normal, |e: &mut ChunkLoadEvent, _| {
-            e.is_new_chunk = false;
-        });
+        host.subscribe(
+            "chunky",
+            EventPriority::Normal,
+            |e: &mut ChunkLoadEvent, _| {
+                e.is_new_chunk = false;
+            },
+        );
 
         let mut load = ChunkLoadEvent::new(world.clone(), chunk, true);
         let _ = dispatch_event_observe(&mut host, &mut load);

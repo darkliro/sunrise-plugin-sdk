@@ -472,7 +472,11 @@ impl LiveServerHost {
 
         for (id, mut task) in due_tasks {
             let plugin = task.plugin().to_owned();
-            if !self.runtime.folia.generation_valid(&plugin, task.generation()) {
+            if !self
+                .runtime
+                .folia
+                .generation_valid(&plugin, task.generation())
+            {
                 self.runtime.folia.clear_task(id);
                 continue;
             }
@@ -548,10 +552,7 @@ impl LiveServerHost {
             self.runtime.folia.finish_once_task(id);
         }
         if !deferred.is_empty() {
-            self.runtime
-                .folia
-                .folia_handle()
-                .requeue_front(deferred);
+            self.runtime.folia.folia_handle().requeue_front(deferred);
         }
 
         self.runtime.folia.finish_batch();
@@ -1103,10 +1104,9 @@ impl ServerContext for LiveServerHost {
 
 impl LiveServerHost {
     fn owner_is_live(&self, plugin: &str, generation: u64) -> bool {
-        !self
-            .revoked_before
+        self.revoked_before
             .get(plugin)
-            .is_some_and(|cutoff| generation <= *cutoff)
+            .is_none_or(|cutoff| generation > *cutoff)
     }
 
     fn check_owner(&self, plugin: &str, generation: u64) -> SdkResult<()> {
@@ -1503,10 +1503,11 @@ mod tests {
     #[test]
     fn live_server_host_tick_folia_enforces_tick_budget_and_telemetry() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
-        host.folia_mut().set_tick_budget(crate::folia::TickBudget::new(
-            Duration::from_micros(500),
-            Duration::from_millis(1),
-        ));
+        host.folia_mut()
+            .set_tick_budget(crate::folia::TickBudget::new(
+                Duration::from_micros(500),
+                Duration::from_millis(1),
+            ));
         let hot = FoliaOwner::new("hot");
         let cool = FoliaOwner::new("cool");
         let hot_hits = Arc::new(AtomicU32::new(0));

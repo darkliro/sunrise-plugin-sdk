@@ -11,7 +11,7 @@ pub trait Projectile: Entity {
 mod tests {
     use super::*;
     use crate::component::Component;
-    use crate::entity::{Equipment, EquipmentHolder, EquipmentSlot, EntityUuid};
+    use crate::entity::{EntityUuid, Equipment, EquipmentHolder, EquipmentSlot};
     use crate::error::SdkResult;
     use crate::identity::{PlayerId, WorldId};
     use crate::item::{ItemStack, MaterialId};
@@ -25,17 +25,20 @@ mod tests {
     }
 
     fn location() -> SdkResult<Location> {
-        Ok(Location::new(WorldId::new("world")?, 1.0, 64.0, 2.0, 0.0, 0.0))
+        Ok(Location::new(
+            WorldId::new("world")?,
+            1.0,
+            64.0,
+            2.0,
+            0.0,
+            0.0,
+        ))
     }
 
     #[test]
     fn mock_world_entity_metadata_flags_round_trip() -> SdkResult<()> {
         let mut world = MockWorld::new(WorldId::new("world")?);
-        let id = World::spawn_entity(
-            &mut world,
-            NamespacedKey::minecraft("zombie")?,
-            location()?,
-        )?;
+        let id = World::spawn_entity(&mut world, NamespacedKey::minecraft("zombie")?, location()?)?;
         assert!(world.with_entity(id, &mut |entity| {
             assert!(!entity.is_glowing());
             assert!(!entity.is_invulnerable());
@@ -77,11 +80,7 @@ mod tests {
 
     #[test]
     fn player_hand_and_armor_helpers_round_trip() -> SdkResult<()> {
-        let mut player = MockPlayer::new(
-            PlayerId::new(7),
-            "alice",
-            location()?,
-        );
+        let mut player = MockPlayer::new(PlayerId::new(7), "alice", location()?);
         let sword = item("diamond_sword", 1)?;
         let shield = item("shield", 1)?;
         let boots = item("diamond_boots", 1)?;
@@ -117,12 +116,7 @@ mod tests {
             ]
         );
 
-        let replacement = vec![
-            None,
-            Some(leggings.clone()),
-            None,
-            Some(helmet.clone()),
-        ];
+        let replacement = vec![None, Some(leggings.clone()), None, Some(helmet.clone())];
         player.set_armor_contents(replacement.clone())?;
         assert_eq!(player.armor_contents(), replacement);
         assert!(player.set_armor_contents(vec![None; 3]).is_err());
@@ -215,11 +209,7 @@ mod tests {
             true
         }
 
-        fn set_equipment(
-            &mut self,
-            slot: EquipmentSlot,
-            item: Option<ItemStack>,
-        ) -> SdkResult<()> {
+        fn set_equipment(&mut self, slot: EquipmentSlot, item: Option<ItemStack>) -> SdkResult<()> {
             self.equipment.set(slot, item);
             Ok(())
         }

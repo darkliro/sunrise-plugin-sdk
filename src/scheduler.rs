@@ -88,10 +88,8 @@ impl BudgetTracker {
             *spent = spent.saturating_add(elapsed);
             *spent
         };
-        let hit_soft =
-            total >= self.budget.soft && self.soft_hit.insert(plugin.to_owned());
-        let hit_hard =
-            total >= self.budget.hard && self.over_budget.insert(plugin.to_owned());
+        let hit_soft = total >= self.budget.soft && self.soft_hit.insert(plugin.to_owned());
+        let hit_hard = total >= self.budget.hard && self.over_budget.insert(plugin.to_owned());
         let nanos = u64::try_from(total.as_nanos()).unwrap_or(u64::MAX);
         let telemetry = self.telemetry.entry(plugin.to_owned()).or_default();
         if nanos > telemetry.max_tick_nanos {
@@ -281,10 +279,9 @@ impl TestScheduler {
     }
 
     fn generation_valid(&self, plugin: &str, generation: u64) -> bool {
-        !self
-            .revoked_before
+        self.revoked_before
             .get(plugin)
-            .is_some_and(|cutoff| generation <= *cutoff)
+            .is_none_or(|cutoff| generation > *cutoff)
     }
 
     fn ensure_owner(&self, owner: &SchedulerOwner) -> SdkResult<()> {

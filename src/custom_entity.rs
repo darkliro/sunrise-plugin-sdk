@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::capabilities::HostTeardownToken;
 use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::identity::WorldId;
-use crate::nbt::{NbtCompound, MAX_DEPTH, MAX_STRING_BYTES};
+use crate::nbt::{MAX_DEPTH, MAX_STRING_BYTES, NbtCompound};
 use crate::plugin::owner_generation_ceiling;
 use crate::spatial::{ChunkPos, Location};
 
@@ -473,9 +473,11 @@ mod tests {
             Err(SdkError::Schedule(ScheduleError::OwnerRevoked))
         ));
         let fresh = CustomEntityOwner::new("plugin-a");
-        assert!(engine
-            .spawn_nbt_entity(&fresh, &world(), &location(), &sample_nbt())
-            .is_ok());
+        assert!(
+            engine
+                .spawn_nbt_entity(&fresh, &world(), &location(), &sample_nbt())
+                .is_ok()
+        );
         Ok(())
     }
 

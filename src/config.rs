@@ -135,10 +135,7 @@ fn render_value(value: &ConfigValue) -> String {
     }
 }
 
-fn collect_child_keys<'a>(
-    keys: impl Iterator<Item = &'a str>,
-    parent: &str,
-) -> BTreeSet<String> {
+fn collect_child_keys<'a>(keys: impl Iterator<Item = &'a str>, parent: &str) -> BTreeSet<String> {
     let parent = parent.trim_end_matches('/');
     let prefix = if parent.is_empty() {
         String::new()
@@ -644,10 +641,7 @@ impl ConfigStore for FileConfigStore {
                 ))
             })?;
             let name = entry.file_name().into_string().map_err(|_| {
-                SdkError::ConfigError(format!(
-                    "non-UTF-8 config key in {}",
-                    full_path.display()
-                ))
+                SdkError::ConfigError(format!("non-UTF-8 config key in {}", full_path.display()))
             })?;
             children.insert(name);
         }
@@ -1033,10 +1027,7 @@ mod tests {
         alpha.set("settings/name", ConfigValue::String("alpha".to_owned()))?;
         beta.set("settings/name", ConfigValue::String("beta".to_owned()))?;
         alpha.set("settings/port", ConfigValue::I64(25565))?;
-        assert_eq!(
-            alpha.get_string("settings/name")?,
-            Some("alpha".to_owned())
-        );
+        assert_eq!(alpha.get_string("settings/name")?, Some("alpha".to_owned()));
         assert_eq!(beta.get_string("settings/name")?, Some("beta".to_owned()));
         assert_eq!(alpha.get_i64("settings/port")?, Some(25565));
         assert_eq!(beta.get_i64("settings/port")?, None);
@@ -1059,10 +1050,7 @@ mod tests {
             alpha.get_keys("../escape"),
             Err(SdkError::ConfigError(_))
         ));
-        assert!(matches!(
-            alpha.get_keys("."),
-            Err(SdkError::ConfigError(_))
-        ));
+        assert!(matches!(alpha.get_keys("."), Err(SdkError::ConfigError(_))));
         Ok(())
     }
 
@@ -1156,18 +1144,9 @@ mod tests {
             store.get_string("a"),
             Err(SdkError::Unsupported(_))
         ));
-        assert!(matches!(
-            store.get_bool("a"),
-            Err(SdkError::Unsupported(_))
-        ));
-        assert!(matches!(
-            store.get_i64("a"),
-            Err(SdkError::Unsupported(_))
-        ));
-        assert!(matches!(
-            store.get_f64("a"),
-            Err(SdkError::Unsupported(_))
-        ));
+        assert!(matches!(store.get_bool("a"), Err(SdkError::Unsupported(_))));
+        assert!(matches!(store.get_i64("a"), Err(SdkError::Unsupported(_))));
+        assert!(matches!(store.get_f64("a"), Err(SdkError::Unsupported(_))));
         assert!(matches!(
             store.set("a", ConfigValue::Bool(true)),
             Err(SdkError::Unsupported(_))
@@ -1176,10 +1155,7 @@ mod tests {
             store.add_default("a", ConfigValue::Bool(true)),
             Err(SdkError::Unsupported(_))
         ));
-        assert!(matches!(
-            store.get_keys("a"),
-            Err(SdkError::Unsupported(_))
-        ));
+        assert!(matches!(store.get_keys("a"), Err(SdkError::Unsupported(_))));
     }
 
     #[test]
@@ -1203,9 +1179,6 @@ mod tests {
             store.add_default("a", ConfigValue::Bool(true)),
             Err(SdkError::ConfigError(_))
         ));
-        assert!(matches!(
-            store.get_keys("a"),
-            Err(SdkError::ConfigError(_))
-        ));
+        assert!(matches!(store.get_keys("a"), Err(SdkError::ConfigError(_))));
     }
 }

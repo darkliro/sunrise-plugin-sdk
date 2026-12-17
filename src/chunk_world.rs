@@ -374,11 +374,7 @@ impl ChunkWorldEngine {
     }
 
     /// Player-driven chunk load; it preempts all pregen work for the next tick.
-    pub fn load_chunk_for_player(
-        &mut self,
-        world_id: &WorldId,
-        chunk: ChunkPos,
-    ) -> SdkResult<()> {
+    pub fn load_chunk_for_player(&mut self, world_id: &WorldId, chunk: ChunkPos) -> SdkResult<()> {
         if !self.worlds.contains_key(world_id) {
             return Err(SdkError::InvalidArgument(format!(
                 "chunk world {world_id} is not loaded"
@@ -529,9 +525,7 @@ impl ChunkWorldEngine {
             };
             order
                 .iter()
-                .filter(|((x, z), _)| {
-                    !self.ticket_pins(world_id, ChunkPos::new(*x, *z))
-                })
+                .filter(|((x, z), _)| !self.ticket_pins(world_id, ChunkPos::new(*x, *z)))
                 .min_by_key(|(_, seq)| **seq)
                 .map(|((x, z), _)| ChunkPos::new(*x, *z))
         };
@@ -795,9 +789,7 @@ impl ChunkWorldHost for ChunkWorldEngine {
                 "chunk world {world_id} is not loaded"
             )));
         }
-        if self.plugin_ticket_count(owner.plugin_name())
-            >= self.config.max_tickets_per_plugin
-        {
+        if self.plugin_ticket_count(owner.plugin_name()) >= self.config.max_tickets_per_plugin {
             return Err(SdkError::InvalidArgument(format!(
                 "chunk ticket quota {} reached for plugin {}",
                 self.config.max_tickets_per_plugin,
@@ -998,9 +990,9 @@ mod tests {
 
     use super::*;
     use crate::error::ScheduleError;
-    use crate::world::BlockState;
     use crate::item::MaterialId;
     use crate::spatial::BlockPos;
+    use crate::world::BlockState;
 
     fn world(name: &str) -> WorldId {
         WorldId::new(name).expect("a valid world id")
@@ -1024,10 +1016,16 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<ChunkWorldEngine>();
         let config = ChunkWorldConfig::default();
-        assert_eq!(config.max_tickets_per_plugin, DEFAULT_MAX_TICKETS_PER_PLUGIN);
+        assert_eq!(
+            config.max_tickets_per_plugin,
+            DEFAULT_MAX_TICKETS_PER_PLUGIN
+        );
         assert_eq!(config.global_ticket_cap, DEFAULT_GLOBAL_TICKET_CAP);
         assert_eq!(config.chunk_gen_tick_budget, DEFAULT_CHUNK_GEN_TICK_BUDGET);
-        assert_eq!(config.max_queued_pregen_jobs, DEFAULT_MAX_QUEUED_PREGEN_JOBS);
+        assert_eq!(
+            config.max_queued_pregen_jobs,
+            DEFAULT_MAX_QUEUED_PREGEN_JOBS
+        );
         assert_eq!(
             config.max_loaded_chunks_per_world,
             DEFAULT_MAX_LOADED_CHUNKS_PER_WORLD
@@ -1080,7 +1078,10 @@ mod tests {
             );
             state = Some(w.get_block(BlockPos::new(1, 2, 3)).material);
         }));
-        assert_eq!(state, Some(MaterialId::minecraft("stone").expect("material")));
+        assert_eq!(
+            state,
+            Some(MaterialId::minecraft("stone").expect("material"))
+        );
     }
 
     #[test]
@@ -1089,11 +1090,7 @@ mod tests {
         let owner = token("multiverse");
         let overworld = world("overworld");
         let creative = world("creative");
-        let uuid = engine.create_world(
-            &owner,
-            &overworld,
-            WorldCreateOptions::new(),
-        )?;
+        let uuid = engine.create_world(&owner, &overworld, WorldCreateOptions::new())?;
         assert_eq!(engine.world_uuid(&overworld), Some(uuid));
 
         let creative_uuid = engine.create_world(
@@ -1166,9 +1163,11 @@ mod tests {
             engine.load_world(&owner, &missing),
             Err(SdkError::InvalidArgument(_))
         ));
-        assert!(engine
-            .create_world(&owner, &missing, WorldCreateOptions::new())
-            .is_ok());
+        assert!(
+            engine
+                .create_world(&owner, &missing, WorldCreateOptions::new())
+                .is_ok()
+        );
         Ok(())
     }
 
@@ -1194,7 +1193,10 @@ mod tests {
 
         assert!(engine.unload_world(&owner, &creative)?);
         assert_eq!(engine.evacuated_player_count(), 1);
-        assert_eq!(engine.player_location(player_a).map(|l| &l.world), Some(&overworld));
+        assert_eq!(
+            engine.player_location(player_a).map(|l| &l.world),
+            Some(&overworld)
+        );
         assert_eq!(engine.player_location(player_b), Some(&overworld_loc));
         assert!(engine.players_in_world(&creative).is_empty());
         assert_eq!(engine.ticket_count(&owner), 0);
@@ -1359,11 +1361,8 @@ mod tests {
         let overworld = world("overworld");
         engine.create_world(&owner, &overworld, WorldCreateOptions::new())?;
 
-        let request = PregenRequest::new(
-            overworld.clone(),
-            ChunkPos::new(0, 0),
-            ChunkPos::new(1, 2),
-        )?;
+        let request =
+            PregenRequest::new(overworld.clone(), ChunkPos::new(0, 0), ChunkPos::new(1, 2))?;
         let job = engine.start_pregen(&owner, request)?;
         assert_eq!(engine.pregen_status(job), Some(PregenStatus::Queued));
 
@@ -1420,7 +1419,11 @@ mod tests {
         assert_eq!(engine.tick_pregen().processed, 2);
 
         engine.load_chunk_for_player(&overworld, ChunkPos::new(2, 0))?;
-        assert!(engine.loaded_chunks(&overworld).contains(&ChunkPos::new(2, 0)));
+        assert!(
+            engine
+                .loaded_chunks(&overworld)
+                .contains(&ChunkPos::new(2, 0))
+        );
         assert!(engine.is_chunk_generated(&overworld, ChunkPos::new(2, 0)));
         let preempted = engine.tick_pregen();
         assert!(preempted.preempted);
@@ -1439,7 +1442,11 @@ mod tests {
         assert_eq!(resumed.processed, 2);
         assert_eq!(resumed.completed_jobs, vec![job]);
         assert_eq!(engine.pregen_status(job), Some(PregenStatus::Completed));
-        assert!(engine.loaded_chunks(&overworld).contains(&ChunkPos::new(2, 0)));
+        assert!(
+            engine
+                .loaded_chunks(&overworld)
+                .contains(&ChunkPos::new(2, 0))
+        );
         Ok(())
     }
 
@@ -1480,10 +1487,7 @@ mod tests {
 
         engine.cancel_pregen(&owner, first)?;
         assert_eq!(engine.pregen_status(first), Some(PregenStatus::Cancelled));
-        assert!(matches!(
-            engine.cancel_pregen(&owner, first),
-            Ok(())
-        ));
+        assert!(matches!(engine.cancel_pregen(&owner, first), Ok(())));
         let tick = engine.tick_pregen();
         assert_eq!(tick.processed, 1);
         assert_eq!(
@@ -1494,10 +1498,7 @@ mod tests {
             })
         );
         let third = engine.start_pregen(&owner, make())?;
-        assert_eq!(
-            engine.tick_pregen().completed_jobs,
-            vec![second]
-        );
+        assert_eq!(engine.tick_pregen().completed_jobs, vec![second]);
         assert_eq!(engine.pregen_status(third), Some(PregenStatus::Queued));
         assert!(matches!(
             engine.cancel_pregen(&owner, second),
@@ -1557,8 +1558,15 @@ mod tests {
         assert_eq!(engine.loaded_chunks(&overworld).len(), 2);
         engine.load_chunk_for_player(&overworld, ChunkPos::new(21, 0))?;
         assert_eq!(engine.loaded_chunks(&overworld).len(), 2);
-        assert_eq!(engine.loaded_chunks(&overworld), vec![ChunkPos::new(11, 0), ChunkPos::new(21, 0)]);
-        assert!(!engine.loaded_chunks(&overworld).contains(&ChunkPos::new(20, 0)));
+        assert_eq!(
+            engine.loaded_chunks(&overworld),
+            vec![ChunkPos::new(11, 0), ChunkPos::new(21, 0)]
+        );
+        assert!(
+            !engine
+                .loaded_chunks(&overworld)
+                .contains(&ChunkPos::new(20, 0))
+        );
 
         let ticket_c = engine.add_chunk_ticket(&owner, &overworld, ChunkPos::new(30, 0))?;
         let loaded = engine.loaded_chunks(&overworld);
