@@ -1,6 +1,6 @@
 [package]
 name = "sunrise-plugin-macros"
-version = "8.2.0-rc.1"
+version = "8.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Procedural macros for sunrise-plugin-sdk plugins (plugin, listener, command, service)"
