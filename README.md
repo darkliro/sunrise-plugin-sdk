@@ -4,7 +4,7 @@ Shared core types, traits, text formatting, and service registry for Sunrise Min
 
 `sunrise-plugin-sdk` is the plugin-facing surface of [Sunrise](https://github.com/sunrise-org/sunrise), a Paper/Folia-style Minecraft server written in Rust. It defines the contracts plugins compile against — lifecycle, events, commands, world/player access, scheduling, services, persistence, and feedback — while the server host owns the runtime. The crate has no required dependencies, denies `unwrap`/`expect`, and ships a reference host (`LiveServerHost`) that implements the same seams the real server uses.
 
-- **Version:** 8.1.2
+- **Version:** 8.2.0
 - **Toolchain:** edition 2024, `rust-version = "1.88"` (MSRV)
 - **License:** MIT
 - **Default features:** none
@@ -40,9 +40,9 @@ Add the crate:
 
 ```toml
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
 # or, with optional serde support:
-# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2", features = ["serde"] }
+# sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0", features = ["serde"] }
 ```
 
 Implement `Plugin`. Only `meta` is required; `on_load`, `on_enable`, and `on_disable` default to `Ok(())`. `meta` must declare an `api_version` — a plugin that leaves it `None` is refused at enable time — and an 8.0 host accepts only the `8.x` major (minor no newer than its own): it **rejects every 7.x plugin**, so the ecosystem re-declares `ApiVersion::new(8, 0)` together.
@@ -131,7 +131,7 @@ fn main() -> SdkResult<()> {
 Sunrise plugins are compiled into the host. A plugin is a Rust crate the server depends on; the host's build produces one server binary that contains the plugin, and the host registers each compiled plugin type with `PluginManager` before `enable_all` (the Sunrise host does this from its built-in plugin list at boot). There is no dynamic library to drop into a plugin folder and no runtime plugin loader:
 
 - **No drop-in install.** A plugin that is not compiled into the host binary and registered there is never loaded. Copying a `.so`, `.dll`, `.dylib`, or a config file next to the server does nothing.
-- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v8.1.2` tag is a build-time dependency, not an artifact a server loads at runtime.
+- **Install and update mean rebuilding the host.** Adding, upgrading, or removing a plugin changes the host's `Cargo.toml`, followed by a host rebuild and redeploy. The `v8.2.0` tag is a build-time dependency, not an artifact a server loads at runtime.
 - **Data and config outlive the binary.** `plugins/<name>/` (data directory) and the per-plugin config store under it survive a rebuild, so a plugin upgrade keeps its state.
 
 ## Scaffold a new plugin
@@ -378,7 +378,7 @@ For vanilla upstream Sunrise, `sunrise-sdk-bridge` is a `side = "server"` native
 
 The intended integration path is:
 
-1. Vendor or depend on this crate at the `v8.1.2` tag.
+1. Vendor or depend on this crate at the `v8.2.0` tag.
 2. Implement `PluginHost` (and its `ServerContext`, `CommandHost`, `FoliaHost` supertraits) over the live server: world/player views, real schedulers, feedback, config, logger, and the required capability accessors. On vanilla Sunrise, `sunrise-sdk-bridge` provides this implementation.
 3. Create `PluginContext` values through `LiveServerHost::plugin_context` or an equivalent host method, never for a plugin name the host did not register.
 4. Drive ticks from the server loop (`tick_scheduler`); a host that never ticks leaves scheduled work silent.
