@@ -290,11 +290,23 @@ pub trait BatchHost {
 /// never become a feature gate that diverges from the seam.
 pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     let mut names = Vec::new();
+    if host.actor_provenance_host().is_some() {
+        names.push("actor_provenance");
+    }
+    if host.admin_console_host().is_some() {
+        names.push("admin_console");
+    }
     if host.advancement_host().is_some() {
         names.push("advancement");
     }
+    if host.audit_sink().is_some() {
+        names.push("audit_sink");
+    }
     if host.batch_host().is_some() {
         names.push("batch");
+    }
+    if host.chat_delivery_host().is_some() {
+        names.push("chat_delivery");
     }
     if host.chunk_world_host().is_some() {
         names.push("chunk_world");
@@ -311,6 +323,12 @@ pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     if host.enchantment_host().is_some() {
         names.push("enchantment");
     }
+    if host.escrow_host().is_some() {
+        names.push("escrow");
+    }
+    if host.fault_governor().is_some() {
+        names.push("fault_governor");
+    }
     if host.hologram_host().is_some() {
         names.push("hologram");
     }
@@ -322,6 +340,21 @@ pub fn capabilities(host: &mut dyn ServerContext) -> Vec<&'static str> {
     }
     if host.network_host().is_some() {
         names.push("network");
+    }
+    if host.player_profile_host().is_some() {
+        names.push("player_profile");
+    }
+    if host.registry_lookup().is_some() {
+        names.push("registry_lookup");
+    }
+    if host.server_metrics_host().is_some() {
+        names.push("server_metrics");
+    }
+    if host.world_lifecycle_host().is_some() {
+        names.push("world_lifecycle");
+    }
+    if host.world_snapshot_host().is_some() {
+        names.push("world_snapshot");
     }
     names
 }
@@ -340,11 +373,23 @@ const _: fn() = || {
     assert_owned::<LootOwner>();
     assert_owned::<EnchantmentOwner>();
 
+    #[allow(clippy::too_many_arguments)]
     fn object_safe(
+        _actor_provenance: Option<&mut dyn crate::provenance::ActorProvenanceHost>,
+        _admin_console: Option<&mut dyn crate::admin_panel::AdminConsoleHost>,
         _advancement: Option<&mut dyn crate::advancement::AdvancementHost>,
+        _audit_sink: Option<&mut dyn crate::ops::AuditSink>,
         _batch: Option<&mut dyn BatchHost>,
+        _chat_delivery: Option<&mut dyn crate::chat::ChatDeliveryHost>,
         _enchantment: Option<&mut dyn crate::enchantment::EnchantmentHost>,
+        _escrow: Option<&mut dyn crate::escrow::EscrowHost>,
+        _fault_governor: Option<&mut dyn crate::ops::FaultGovernor>,
         _loot: Option<&mut dyn crate::loot::LootHost>,
+        _player_profile: Option<&mut dyn crate::profile::PlayerProfileHost>,
+        _registry_lookup: Option<&mut dyn crate::tags::RegistryLookup>,
+        _server_metrics: Option<&mut dyn crate::server_metrics::ServerMetricsHost>,
+        _world_lifecycle: Option<&mut dyn crate::world_snapshot::WorldLifecycleHost>,
+        _world_snapshot: Option<&mut dyn crate::world_snapshot::WorldSnapshotHost>,
     ) {
     }
     let _ = object_safe;

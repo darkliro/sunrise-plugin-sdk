@@ -76,10 +76,11 @@ fn hopper_move_payload_carries_both_holders() -> SdkResult<()> {
         pos: BlockPos::new(0, 64, 0),
     };
     let chest = InventoryHolder::Block {
-        world,
+        world: world.clone(),
         pos: BlockPos::new(0, 64, 1),
     };
     let mut event = InventoryMoveItemEvent {
+        world,
         source_kind: InventoryKind::Hopper,
         destination_kind: InventoryKind::Chest(3),
         item: ItemStack::new(MaterialId::minecraft("iron_ingot")?, 2)?,

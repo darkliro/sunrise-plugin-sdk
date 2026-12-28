@@ -33,6 +33,7 @@ pub enum InventoryKind {
     EnderChest,
     Dropper,
     Lectern,
+    Custom { size: u16 },
 }
 
 impl InventoryKind {
@@ -54,6 +55,7 @@ impl InventoryKind {
             Self::Beacon | Self::Lectern => 1,
             Self::ShulkerBox | Self::Barrel | Self::EnderChest => 27,
             Self::Loom | Self::Smithing => 4,
+            Self::Custom { size } => usize::from(size),
         }
     }
 }

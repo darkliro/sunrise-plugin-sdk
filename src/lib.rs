@@ -38,12 +38,14 @@
 
 pub mod actor;
 pub mod admin;
+pub mod admin_panel;
 pub mod advancement;
 pub mod attribute;
 pub mod batch;
 pub mod block_data;
 pub mod brigadier;
 pub mod capabilities;
+pub mod chat;
 pub mod chunk_world;
 pub mod combat;
 pub mod command;
@@ -59,6 +61,7 @@ pub mod entity;
 pub mod entity_ext;
 pub mod environment;
 pub mod error;
+pub mod escrow;
 pub mod event;
 pub mod events;
 pub mod feedback;
@@ -79,25 +82,35 @@ pub mod manager;
 pub mod material;
 pub mod nbt;
 pub mod network;
+pub mod ops;
 mod panic;
 pub mod pdc;
 pub mod permission;
 pub mod player;
 pub mod plugin;
 pub mod potion;
+pub mod profile;
 pub mod progression;
+pub mod provenance;
 pub mod recipe;
 pub mod scheduler;
 pub mod scoreboard;
 pub mod server;
+pub mod server_metrics;
+pub mod smp;
 pub mod spatial;
+pub mod tags;
 pub mod text;
 pub mod world;
 pub mod world_services;
+pub mod world_snapshot;
 
 pub mod prelude {
     pub use crate::actor::{CommandActor, MessageSink, VecMessageSink};
     pub use crate::admin::{BanEntry, BanList, BanType, OperatorList, ServerStatus, Whitelist};
+    pub use crate::admin_panel::{
+        AdminConsoleHost, EvidenceRef, PanelAction, PanelDescriptor, PanelLink, PanelWidget,
+    };
     pub use crate::advancement::{AdvancementHandle, AdvancementHost, AdvancementRequest};
     pub use crate::attribute::{
         Attribute, AttributeInstance, AttributeModifier, AttributeOperation,
@@ -113,6 +126,7 @@ pub mod prelude {
     pub use crate::capabilities::{
         BatchHandle, BatchHost, BatchOptions, BatchRegion, BatchReport, capabilities,
     };
+    pub use crate::chat::{ChatChannel, ChatDelivery, ChatDeliveryHost};
     pub use crate::chunk_world::{
         ChunkTicketId, ChunkWorldConfig, ChunkWorldEngine, ChunkWorldHost,
         DEFAULT_CHUNK_GEN_TICK_BUDGET, DEFAULT_GLOBAL_TICKET_CAP,
@@ -154,6 +168,7 @@ pub mod prelude {
         Difficulty, Environment, GameRuleMap, GameRuleValue, WeatherState, WorldBorder,
     };
     pub use crate::error::{ScheduleError, SdkError, SdkResult};
+    pub use crate::escrow::{EscrowHost, EscrowState, EscrowTx};
     pub use crate::event::{
         BatchChange, BatchChanges, BatchDiff, BatchEvent, BlockChangeEvent, Cancellable,
         CustomPluginEvent, EventBus, EventOwner, EventPriority, MAX_VETO_EVENTS, MAX_VETO_REPORT,
@@ -161,11 +176,14 @@ pub mod prelude {
         dispatch_sub_event, dispatch_sub_event_observe,
     };
     pub use crate::events::{
-        AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent, ChatRenderer,
-        ChunkLoadEvent, ChunkPopulateEvent, ChunkUnloadEvent, EntityDamageEvent, EntityDeathEvent,
-        EntitySpawnEvent, EventResult, InteractAction, InventoryClickEvent, InventoryCloseEvent,
-        InventoryDragEvent, InventoryInteractEvent, InventoryOpenEvent, PlayerInteractEvent,
-        PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent, SignChangeEvent,
+        ActionSource, AsyncChatEvent, AsyncPlayerPreLoginEvent, BlockBreakEvent, BlockPlaceEvent,
+        ChatRenderer, ChunkLoadEvent, ChunkPopulateEvent, ChunkUnloadEvent, CraftItemEvent,
+        CriticalHitEvent, EntityDamageEvent, EntityDeathEvent, EntityLeaveLevelEvent,
+        EntitySpawnEvent, EventResult, ExplosionKnockbackEvent, FurnaceSmeltEvent, InteractAction,
+        InventoryClickEvent, InventoryCloseEvent, InventoryDragEvent, InventoryInteractEvent,
+        InventoryMoveItemEvent, InventoryOpenEvent, KnockbackEvent, PlayerInteractEvent,
+        PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent, PlayerVelocityEvent, PrepareAnvilEvent,
+        PrepareItemCraftEvent, SignChangeEvent, SweepAttackEvent,
     };
     pub use crate::feedback::{
         BossBar, BossBarColor, BossBarFlag, BossBarStyle, FeedbackSink, MessageDelivery, Particle,
@@ -206,6 +224,10 @@ pub mod prelude {
         DEBUG_DEPTH, MAX_DEPTH, MAX_STRING_BYTES, NbtCompound, NbtError, NbtValue,
     };
     pub use crate::network::{NetworkEngine, NetworkHost, PlayerTransfer, PluginMessage};
+    pub use crate::ops::{
+        AuditRecord, AuditSink, DrainPhase, FaultGovernor, FaultKind, LoadPlan, MetricSnapshot,
+        PluginHealth, ServiceContract,
+    };
     pub use crate::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
     pub use crate::permission::{
         AllowAll, DenyAll, MapPermissionProvider, PermissionProvider, Tristate,
@@ -216,9 +238,11 @@ pub mod prelude {
         ThreadingMode, owner_generation_ceiling,
     };
     pub use crate::potion::{PotionEffect, PotionEffectType};
+    pub use crate::profile::{PlayerProfile, PlayerProfileHost, ProfileProperty};
     pub use crate::progression::{
         AdvancementProgress, StatisticKey, StatisticQualifier, StatisticStore,
     };
+    pub use crate::provenance::{ActorProvenance, ActorProvenanceHost};
     pub use crate::recipe::{
         CookingKind, CookingRecipe, Recipe, RecipeChoice, RecipeRegistry, ShapedRecipe,
         ShapelessRecipe, SmithingTransformRecipe, SmithingTrimRecipe, StonecuttingRecipe,
@@ -234,7 +258,12 @@ pub mod prelude {
         CommandHost, DEFAULT_WORLD_ID, MAX_DISPATCH_DEPTH, MockServer, PluginHost, Server,
         ServerContext, TickPhase,
     };
+    pub use crate::server_metrics::{
+        ChunkCensus, MemoryStats, ServerMetricsHost, ServerTickSample, TickPhaseKind,
+        TickPhaseSample, TickStats, WorldCensus, WorldCensusEntry,
+    };
     pub use crate::spatial::{BlockPos, ChunkPos, Location, Vec3};
+    pub use crate::tags::{MobCategory, RegistryLookup};
     pub use crate::text::{strip_color_codes, translate_alternate_color_codes};
     pub use crate::world::{
         BlockState, ContainerWorld, EntitySnapshot, MAX_RAY_TRACE_DISTANCE, MockWorld, RayTraceHit,
@@ -242,5 +271,10 @@ pub mod prelude {
     };
     pub use crate::world_services::{
         BoundingBox, CuboidRegion, EconomyProvider, GameMode, PlaceholderResolver,
+    };
+    pub use crate::world_snapshot::{
+        ResetPlan, SnapshotArtifact, SnapshotError, SnapshotFormat, SnapshotJobId, SnapshotOutcome,
+        SnapshotOwner, SnapshotRequest, SnapshotResult, WorldLifecycleHost, WorldSnapshotHost,
+        WorldSpec,
     };
 }

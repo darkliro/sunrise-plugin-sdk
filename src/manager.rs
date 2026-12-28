@@ -30,6 +30,7 @@ use crate::plugin::{
 };
 use crate::scheduler::SchedulerOwner;
 use crate::server::{HOST_OWNER, PluginHost, ServerContext};
+use crate::world_snapshot::SnapshotOwner;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -196,6 +197,11 @@ impl<'a> PluginContext<'a> {
     /// Owner token for [`ServerContext::network_host`].
     pub fn network_owner(&self) -> NetworkOwner {
         NetworkOwner::with_generation(self.plugin_name, self.generation)
+    }
+
+    /// Owner token for [`ServerContext::world_snapshot_host`].
+    pub fn snapshot_owner(&self) -> SnapshotOwner {
+        SnapshotOwner::with_generation(self.plugin_name, self.generation)
     }
 
     /// Registers `service` owned by this plugin.

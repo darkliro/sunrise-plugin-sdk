@@ -450,6 +450,22 @@ pub trait Entity {
     }
 
     fn set_persistent(&mut self, _persistent: bool) {}
+
+    fn scoreboard_tags(&self) -> &[String] {
+        &[]
+    }
+
+    fn is_tamed(&self) -> bool {
+        false
+    }
+
+    fn owner_uuid(&self) -> Option<EntityUuid> {
+        None
+    }
+
+    fn dropped_item(&self) -> Option<&ItemStack> {
+        None
+    }
 }
 
 pub trait LivingEntity: Entity {

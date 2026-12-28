@@ -2,6 +2,7 @@
 
 pub mod block;
 pub mod chunk;
+pub mod combat;
 pub mod entity;
 pub mod inventory;
 pub mod misc;
@@ -15,10 +16,18 @@ pub use block::{
     SignChangeEvent,
 };
 pub use chunk::{ChunkLoadEvent, ChunkPopulateEvent, ChunkUnloadEvent};
-pub use entity::{EntityChangeBlockEvent, EntityDamageEvent, EntityDeathEvent, EntitySpawnEvent};
+pub use combat::{
+    ActionSource, CriticalHitEvent, ExplosionKnockbackEvent, KnockbackEvent, PlayerVelocityEvent,
+    SweepAttackEvent,
+};
+pub use entity::{
+    EntityChangeBlockEvent, EntityDamageEvent, EntityDeathEvent, EntityLeaveLevelEvent,
+    EntitySpawnEvent,
+};
 pub use inventory::{
-    InventoryClickEvent, InventoryCloseEvent, InventoryDragEvent, InventoryInteractEvent,
-    InventoryMoveItemEvent, InventoryOpenEvent,
+    CraftItemEvent, FurnaceSmeltEvent, InventoryClickEvent, InventoryCloseEvent,
+    InventoryDragEvent, InventoryInteractEvent, InventoryMoveItemEvent, InventoryOpenEvent,
+    PrepareAnvilEvent, PrepareItemCraftEvent,
 };
 pub use player::{
     AsyncChatEvent, AsyncPlayerPreLoginEvent, ChatRenderer, EventResult, InteractAction,

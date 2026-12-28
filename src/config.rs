@@ -303,7 +303,7 @@ impl ConfigStore for ScopedConfigStore<'_> {
 ///
 /// Shared by [`ScopedConfigStore`] and [`FileConfigStore`] so scoping and filesystem resolution
 /// reject exactly the same inputs: this is the isolation the SDK owns, not the host's.
-fn validate_relative_path(path: &str) -> SdkResult<PathBuf> {
+pub fn validate_relative_path(path: &str) -> SdkResult<PathBuf> {
     if path.is_empty() || path.contains('\0') {
         return Err(SdkError::ConfigError(format!(
             "invalid config path: {path:?}"

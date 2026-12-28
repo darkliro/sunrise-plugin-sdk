@@ -13,6 +13,7 @@ use crate::data_components::{
 };
 use crate::error::{SdkError, SdkResult};
 use crate::item_meta::{ArmorTrim, ItemFlag, ItemMetaData};
+use crate::nbt::NbtCompound;
 use crate::pdc::NamespacedKey;
 
 pub const MAX_STACK_SIZE: u8 = 99;
@@ -180,6 +181,8 @@ pub struct ItemStack {
     pub amount: u8,
     #[cfg_attr(feature = "serde", serde(default))]
     pub components: DataComponentMap,
+    #[cfg_attr(feature = "serde", serde(default, skip))]
+    pub raw_components: NbtCompound,
 }
 
 impl ItemStack {
@@ -193,11 +196,29 @@ impl ItemStack {
             material,
             amount,
             components: DataComponentMap::default(),
+            raw_components: NbtCompound::new(),
         })
     }
 
     pub fn is_empty(&self) -> bool {
         self.amount == 0
+    }
+
+    pub fn raw_components(&self) -> &NbtCompound {
+        &self.raw_components
+    }
+
+    pub fn raw_components_mut(&mut self) -> &mut NbtCompound {
+        &mut self.raw_components
+    }
+
+    pub fn set_raw_components(&mut self, raw_components: NbtCompound) {
+        self.raw_components = raw_components;
+    }
+
+    pub fn with_raw_components(mut self, raw_components: NbtCompound) -> Self {
+        self.raw_components = raw_components;
+        self
     }
 
     pub fn max_stack_size(&self) -> u8 {
@@ -285,7 +306,9 @@ impl ItemStack {
     }
 
     pub fn can_stack_with(&self, other: &Self) -> bool {
-        self.material == other.material && self.components == other.components
+        self.material == other.material
+            && self.components == other.components
+            && self.raw_components == other.raw_components
     }
 }
 

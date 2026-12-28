@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::component::Component;
 use crate::event::Cancellable;
-use crate::identity::{InventoryId, PlayerId};
+use crate::identity::{InventoryId, PlayerId, WorldId};
 use crate::inventory::{
     ClickType, InventoryAction, InventoryHolder, InventoryKind, InventorySection,
 };
@@ -96,6 +96,7 @@ pub struct InventoryInteractEvent {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InventoryMoveItemEvent {
+    pub world: WorldId,
     pub source_kind: InventoryKind,
     pub destination_kind: InventoryKind,
     pub item: ItemStack,
@@ -125,9 +126,11 @@ pub struct CraftItemEvent {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PrepareItemCraftEvent {
+    pub player: PlayerId,
     pub recipe_key: Option<NamespacedKey>,
     pub result: Option<ItemStack>,
     pub is_repair: bool,
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +143,7 @@ pub struct PrepareAnvilEvent {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FurnaceSmeltEvent {
+    pub world: WorldId,
     pub block: BlockPos,
     pub source: ItemStack,
     pub result: ItemStack,
@@ -153,6 +157,7 @@ impl_cancellable!(
     InventoryInteractEvent,
     InventoryMoveItemEvent,
     CraftItemEvent,
+    PrepareItemCraftEvent,
     FurnaceSmeltEvent,
 );
 
@@ -252,6 +257,7 @@ mod tests {
             pos: BlockPos::new(0, 64, 1),
         });
         let moved = InventoryMoveItemEvent {
+            world: WorldId::new("minecraft:overworld")?,
             source_kind: InventoryKind::Hopper,
             destination_kind: InventoryKind::Chest(3),
             item: iron.clone(),
@@ -277,12 +283,13 @@ mod tests {
             cancelled: false,
         });
 
-        let prepare_craft = PrepareItemCraftEvent {
+        assert_cancellable_roundtrip(PrepareItemCraftEvent {
+            player,
             recipe_key: Some(NamespacedKey::new("minecraft", "iron_sword")?),
             result: Some(sword.clone()),
             is_repair: false,
-        };
-        assert!(!prepare_craft.is_repair);
+            cancelled: false,
+        });
 
         let mut prepare_anvil = PrepareAnvilEvent {
             result: Some(sword),
@@ -292,6 +299,7 @@ mod tests {
         assert_eq!(prepare_anvil.repair_cost, 10);
 
         assert_cancellable_roundtrip(FurnaceSmeltEvent {
+            world: WorldId::new("minecraft:overworld")?,
             block: BlockPos::new(10, 64, -5),
             source: raw_iron,
             result: iron,

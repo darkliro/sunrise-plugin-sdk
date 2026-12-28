@@ -4,8 +4,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::admin::{BanList, OperatorList, Whitelist};
+use crate::admin_panel::AdminConsoleHost;
 use crate::advancement::AdvancementHost;
 use crate::capabilities::BatchHost;
+use crate::chat::ChatDeliveryHost;
 use crate::chunk_world::ChunkWorldHost;
 use crate::command::{CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter};
 use crate::component::Component;
@@ -16,6 +18,7 @@ use crate::effect::EffectHost;
 use crate::enchantment::EnchantmentHost;
 use crate::entity::EntityId;
 use crate::error::{SdkError, SdkResult};
+use crate::escrow::EscrowHost;
 use crate::event::EventBus;
 use crate::feedback::FeedbackSink;
 use crate::folia::{
@@ -28,16 +31,22 @@ use crate::inventory_tx::InventoryTxHost;
 use crate::lifecycle::{PluginLogger, RecordingLogger};
 use crate::loot::LootHost;
 use crate::network::NetworkHost;
+use crate::ops::{AuditSink, FaultGovernor};
 use crate::permission::{AllowAll, PermissionProvider};
 use crate::player::{MockOfflinePlayer, MockPlayer, OfflinePlayer, Player};
 use crate::plugin::{ServiceOwner, ServiceRegistry};
+use crate::profile::PlayerProfileHost;
+use crate::provenance::ActorProvenanceHost;
 use crate::recipe::RecipeRegistry;
 use crate::scheduler::{
     Scheduler, SchedulerOwner, TaskHandle, TaskId, TaskSchedule, TestScheduler,
 };
 use crate::scoreboard::Scoreboard;
+use crate::server_metrics::ServerMetricsHost;
 use crate::spatial::ChunkPos;
+use crate::tags::RegistryLookup;
 use crate::world::{ContainerWorld, MockWorld, World, WorldUuid};
+use crate::world_snapshot::{WorldLifecycleHost, WorldSnapshotHost};
 
 pub const MAX_DISPATCH_DEPTH: usize = 16;
 
@@ -313,6 +322,61 @@ pub trait ServerContext {
 
     /// Additive 8.x enchantment capability accessor; defaults to `None` for 8.0 hosts.
     fn enchantment_host(&mut self) -> Option<&mut dyn EnchantmentHost> {
+        None
+    }
+
+    /// Additive 8.2 metrics capability accessor; defaults to `None` for 8.0 hosts.
+    fn server_metrics_host(&mut self) -> Option<&mut dyn ServerMetricsHost> {
+        None
+    }
+
+    /// Additive 8.2 world snapshot capability accessor; defaults to `None` for 8.0 hosts.
+    fn world_snapshot_host(&mut self) -> Option<&mut dyn WorldSnapshotHost> {
+        None
+    }
+
+    /// Additive 8.2 world lifecycle capability accessor; defaults to `None` for 8.0 hosts.
+    fn world_lifecycle_host(&mut self) -> Option<&mut dyn WorldLifecycleHost> {
+        None
+    }
+
+    /// Additive 8.2 registry lookup accessor; defaults to `None` for 8.0 hosts.
+    fn registry_lookup(&mut self) -> Option<&mut dyn RegistryLookup> {
+        None
+    }
+
+    /// Additive 8.2 chat delivery accessor; defaults to `None` for 8.0 hosts.
+    fn chat_delivery_host(&mut self) -> Option<&mut dyn ChatDeliveryHost> {
+        None
+    }
+
+    /// Additive 8.2 escrow accessor; defaults to `None` for 8.0 hosts.
+    fn escrow_host(&mut self) -> Option<&mut dyn EscrowHost> {
+        None
+    }
+
+    /// Additive 8.2 player profile accessor; defaults to `None` for 8.0 hosts.
+    fn player_profile_host(&mut self) -> Option<&mut dyn PlayerProfileHost> {
+        None
+    }
+
+    /// Additive 8.2 actor provenance accessor; defaults to `None` for 8.0 hosts.
+    fn actor_provenance_host(&mut self) -> Option<&mut dyn ActorProvenanceHost> {
+        None
+    }
+
+    /// Additive 8.2 fault governor accessor; defaults to `None` for 8.0 hosts.
+    fn fault_governor(&mut self) -> Option<&mut dyn FaultGovernor> {
+        None
+    }
+
+    /// Additive 8.2 audit sink accessor; defaults to `None` for 8.0 hosts.
+    fn audit_sink(&mut self) -> Option<&mut dyn AuditSink> {
+        None
+    }
+
+    /// Additive 8.2 admin console accessor; defaults to `None` for 8.0 hosts.
+    fn admin_console_host(&mut self) -> Option<&mut dyn AdminConsoleHost> {
         None
     }
 

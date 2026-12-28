@@ -8,6 +8,7 @@ use crate::error::{ScheduleError, SdkError, SdkResult};
 use crate::feedback::BossBar;
 use crate::identity::PlayerId;
 use crate::plugin::owner_generation_ceiling;
+use crate::scoreboard::TeamOptionStatus;
 
 crate::plugin::define_owned_owner!(
     /// Owned, generation-tagged display token; only
@@ -89,6 +90,11 @@ pub struct TeamSpec {
     pub color: Option<NamedColor>,
     pub sort_order: TeamSortOrder,
     pub entries: Vec<String>,
+    pub friendly_fire: bool,
+    pub see_friendly_invisibles: bool,
+    pub name_tag_visibility: TeamOptionStatus,
+    pub collision_rule: TeamOptionStatus,
+    pub death_message_visibility: TeamOptionStatus,
 }
 
 impl TeamSpec {
@@ -102,6 +108,11 @@ impl TeamSpec {
             color: None,
             sort_order: TeamSortOrder::default(),
             entries: Vec::new(),
+            friendly_fire: true,
+            see_friendly_invisibles: false,
+            name_tag_visibility: TeamOptionStatus::Always,
+            collision_rule: TeamOptionStatus::Always,
+            death_message_visibility: TeamOptionStatus::Always,
         }
     }
 }
@@ -142,6 +153,45 @@ pub trait DisplayHost {
     ) -> SdkResult<()>;
 
     fn remove_boss_bar(&mut self, owner: &DisplayOwner, handle: BossBarHandle) -> SdkResult<()>;
+
+    /// Adds one viewer to an owned boss bar. Defaults to unsupported for older hosts.
+    fn add_viewer(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        player: PlayerId,
+    ) -> SdkResult<()> {
+        let _ = (owner, handle, player);
+        Err(SdkError::Unsupported(
+            "boss bar viewers are not supported by this host".to_owned(),
+        ))
+    }
+
+    /// Removes one viewer from an owned boss bar. Defaults to unsupported for older hosts.
+    fn remove_viewer(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        player: PlayerId,
+    ) -> SdkResult<()> {
+        let _ = (owner, handle, player);
+        Err(SdkError::Unsupported(
+            "boss bar viewers are not supported by this host".to_owned(),
+        ))
+    }
+
+    /// Replaces the viewer set of an owned boss bar. Defaults to unsupported for older hosts.
+    fn set_viewers(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        players: &[PlayerId],
+    ) -> SdkResult<()> {
+        let _ = (owner, handle, players);
+        Err(SdkError::Unsupported(
+            "boss bar viewers are not supported by this host".to_owned(),
+        ))
+    }
 
     /// BossBar shim used by [`crate::feedback::FeedbackSink::show_boss_bar`] when a host owns a
     /// display surface; takes precedence over the server-global scoreboard.
@@ -213,6 +263,7 @@ struct TeamEntry {
 struct BossBarEntry {
     owner: String,
     bar: BossBar,
+    viewers: BTreeSet<PlayerId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -380,6 +431,10 @@ impl DisplayEngine {
 
     pub fn boss_bar(&self, handle: BossBarHandle) -> Option<&BossBar> {
         self.boss_bars.get(&handle).map(|entry| &entry.bar)
+    }
+
+    pub fn boss_bar_viewers(&self, handle: BossBarHandle) -> Option<&BTreeSet<PlayerId>> {
+        self.boss_bars.get(&handle).map(|entry| &entry.viewers)
     }
 
     pub fn boss_bar_owner(&self, handle: BossBarHandle) -> Option<&str> {
@@ -1028,6 +1083,7 @@ impl DisplayHost for DisplayEngine {
             BossBarEntry {
                 owner: owner.plugin_name().to_owned(),
                 bar: bar.clone(),
+                viewers: BTreeSet::new(),
             },
         );
         self.plugin_object_added(owner.plugin_name());
@@ -1075,6 +1131,72 @@ impl DisplayHost for DisplayEngine {
         self.plugin_object_removed(owner.plugin_name());
         self.clear_boss_bar(handle);
         self.emit_removal(DisplayPacket::RemoveBossBar { handle });
+        Ok(())
+    }
+
+    fn add_viewer(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        player: PlayerId,
+    ) -> SdkResult<()> {
+        self.ensure_owner(owner)?;
+        let Some(entry) = self.boss_bars.get_mut(&handle) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "unknown boss bar handle {}",
+                handle.0
+            )));
+        };
+        if entry.owner != owner.plugin_name() {
+            return Err(SdkError::PermissionDenied {
+                node: format!("display.boss_bar.{}", handle.0),
+            });
+        }
+        entry.viewers.insert(player);
+        Ok(())
+    }
+
+    fn remove_viewer(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        player: PlayerId,
+    ) -> SdkResult<()> {
+        self.ensure_owner(owner)?;
+        let Some(entry) = self.boss_bars.get_mut(&handle) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "unknown boss bar handle {}",
+                handle.0
+            )));
+        };
+        if entry.owner != owner.plugin_name() {
+            return Err(SdkError::PermissionDenied {
+                node: format!("display.boss_bar.{}", handle.0),
+            });
+        }
+        entry.viewers.remove(&player);
+        Ok(())
+    }
+
+    fn set_viewers(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        players: &[PlayerId],
+    ) -> SdkResult<()> {
+        self.ensure_owner(owner)?;
+        let Some(entry) = self.boss_bars.get_mut(&handle) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "unknown boss bar handle {}",
+                handle.0
+            )));
+        };
+        if entry.owner != owner.plugin_name() {
+            return Err(SdkError::PermissionDenied {
+                node: format!("display.boss_bar.{}", handle.0),
+            });
+        }
+        entry.viewers = players.iter().copied().collect();
         Ok(())
     }
 

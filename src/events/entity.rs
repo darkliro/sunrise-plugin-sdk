@@ -68,6 +68,16 @@ pub struct EntitySpawnEvent {
     pub entity_id: EntityId,
     pub entity_type: NamespacedKey,
     pub location: Location,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loaded_from_disk: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EntityLeaveLevelEvent {
+    pub entity_id: EntityId,
+    pub world: WorldId,
     pub cancelled: bool,
 }
 
@@ -287,6 +297,7 @@ impl SubEvent for EntityDamageByBlockEvent {
 
 impl_cancellable!(
     EntitySpawnEvent,
+    EntityLeaveLevelEvent,
     CreatureSpawnEvent,
     EntityDeathEvent,
     EntityDamageEvent,
@@ -337,6 +348,7 @@ mod tests {
             entity_id: EntityId(1),
             entity_type: NamespacedKey::new("minecraft", "zombie")?,
             location: loc.clone(),
+            loaded_from_disk: false,
             cancelled: false,
         });
         assert_cancellable_roundtrip(CreatureSpawnEvent {
