@@ -355,7 +355,7 @@ def load_sdk(root: Path, errors: list[str]) -> Sdk | None:
             errors.append(f"{plugin}: CURRENT_API_VERSION::new takes two numeric arguments")
             return None
         api = (int(parts[0]), int(parts[1]))
-    if (version.core[0], version.core[1]) != api:
+    if version.core[0] != api[0] or version.core[1] < api[1]:
         errors.append(
             f"cannot derive one expected version: Cargo.toml is {version}, "
             f"CURRENT_API_VERSION is {api[0]}.{api[1]}"
