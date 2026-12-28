@@ -1,0 +1,18 @@
+[package]
+name = "sunrise-plugin-macros"
+version = "8.2.0-rc.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Procedural macros for sunrise-plugin-sdk plugins (plugin, listener, command, service)"
+license = "MIT"
+repository = "https://github.com/darkliro/sunrise-plugin-sdk"
+keywords = ["minecraft", "sunrise", "plugin", "macros", "proc-macro"]
+categories = ["game-development", "api-bindings"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "3", features = ["full"] }

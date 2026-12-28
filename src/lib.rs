@@ -36,6 +36,11 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+extern crate self as sunrise_plugin_sdk;
+
+#[cfg(feature = "macros")]
+pub use sunrise_plugin_macros::{command, listener, plugin, service};
+
 pub mod actor;
 pub mod admin;
 pub mod admin_panel;
@@ -195,6 +200,8 @@ pub mod prelude {
         HologramPacket, TextDisplayHandle, TextDisplaySnapshot, TextDisplayTransform,
     };
     pub use crate::level::{LevelContext, LevelServerContext, LevelTask, dispatch_level_event};
+    #[cfg(feature = "macros")]
+    pub use sunrise_plugin_macros::{command, listener, plugin, service};
     // Folia scheduler traits are omitted from prelude to avoid method ambiguity across GlobalRegion/Region/Entity/Async.
     pub use crate::folia::{
         AsyncOnceTask, AsyncRepeatingTask, FoliaHost, FoliaSchedulerHandle, FoliaTaskHandle,

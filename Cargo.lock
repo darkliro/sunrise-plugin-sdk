@@ -51,10 +51,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-plugin-macros"
+version = "8.2.0-rc.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "sunrise-plugin-sdk"
 version = "8.2.0-rc.1"
 dependencies = [
  "serde",
+ "sunrise-plugin-macros",
 ]
 
 [[package]]

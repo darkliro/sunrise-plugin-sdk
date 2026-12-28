@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/sunrise-plugin-macros"]
+exclude = ["tests/loom"]
+resolver = "3"
+
 [package]
 name = "sunrise-plugin-sdk"
 version = "8.2.0-rc.1"
@@ -21,9 +26,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 serde = ["dep:serde"]
+macros = ["dep:sunrise-plugin-macros"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
+sunrise-plugin-macros = { version = "=8.2.0-rc.1", path = "crates/sunrise-plugin-macros", optional = true }
 
 [lints.clippy]
 unwrap_used = "deny"
